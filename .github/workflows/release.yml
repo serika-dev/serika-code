@@ -164,7 +164,7 @@ jobs:
           cd sums
           gh release download "${TAG}" -p "*.sha256" -p "install.sh" -p "install.ps1"
           # Some .sha256 files end without a newline; give every entry its own line.
-          for f in *.sha256; do cat "$f"; [ -n "$(tail -c1 "$f")" ] && echo; done > SHA256SUMS
+          for f in *.sha256; do cat "$f"; if [ -n "$(tail -c1 "$f")" ]; then echo; fi; done > SHA256SUMS
           sha256sum install.sh install.ps1 >> SHA256SUMS
           cat SHA256SUMS
           gh release upload "${TAG}" SHA256SUMS --clobber
