@@ -12,6 +12,19 @@ Item {
     width: size
     height: size
 
+    // The software renderer (--software) cannot run MultiEffect. There the SVG is recolored
+    // before it is drawn, by the "icon" image provider in main.cpp.
+    readonly property bool soft: GraphicsInfo.api === GraphicsInfo.Software
+    Image {
+        anchors.fill: parent
+        visible: root.soft
+        source: root.soft && root.name.length > 0
+                ? "image://icon/" + root.name + "/" + Math.round(root.color.r * 255) + "," + Math.round(root.color.g * 255) + "," + Math.round(root.color.b * 255)
+                : ""
+        opacity: root.color.a
+        sourceSize: Qt.size(Math.ceil(root.size * 2), Math.ceil(root.size * 2))
+        smooth: true
+    }
     Image {
         id: glyph
         anchors.fill: parent
@@ -23,6 +36,7 @@ Item {
     }
     MultiEffect {
         anchors.fill: parent
+        visible: !root.soft
         source: glyph
         colorization: 1.0
         colorizationColor: root.color

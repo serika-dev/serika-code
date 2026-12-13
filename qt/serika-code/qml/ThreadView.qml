@@ -6,7 +6,7 @@ ListView {
     // Wheel up leaves the bottom; the next streamed token will not drag the view back.
     SmoothWheel {
         flickable: thread
-        onScrolled: (dy) => { if (dy > 0) thread.stick = false }
+        onScrolled: (dy) => { if (dy > 0) { follow.stop(); thread.stick = false } }
         onSettled: thread.stick = thread.atYEnd
     }
     property bool stick: true
@@ -42,8 +42,32 @@ ListView {
 
     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; width: 8 }
 
-    onContentHeightChanged: if (stick) Qt.callLater(positionViewAtEnd)
-    onMovementEnded: stick = atYEnd
+    // While a reply streams the view eases after the newest line instead of snapping to it
+    // on every batch of tokens. Anything else (a chat opened, a turn folded) still snaps.
+    readonly property real endY: Math.max(originY - topMargin, originY + contentHeight + bottomMargin - height)
+    onContentHeightChanged: {
+        if (!stick) return
+        if (ipc.running && !Theme.reduceMotion && count > 0 && !dragging && !flicking) Qt.callLater(followEnd)
+        else Qt.callLater(positionViewAtEnd)
+    }
+    function followEnd() {
+        if (!stick) return
+        const to = endY
+        if (Math.abs(to - contentY) < 1) return
+        // Far behind (a big paste, a long tool result): jump most of the way, then ease.
+        if (to - contentY > height) contentY = to - height * 0.25
+        follow.to = to
+        follow.restart()
+    }
+    NumberAnimation {
+        id: follow
+        target: thread
+        property: "contentY"
+        duration: 140
+        easing.type: Easing.OutQuad
+    }
+    onDraggingChanged: if (dragging) follow.stop()
+    onMovementEnded: stick = atYEnd || Math.abs(contentY - endY) < 4
     onCountChanged: if (count > 0 && ipc.running) { stick = true }
 
     function glideToEnd() {
@@ -68,8 +92,12 @@ ListView {
 
     Connections {
         target: ipc
-        function onTurnsReloaded() { thread.openTurns = ({}); thread.stick = true; Qt.callLater(thread.positionViewAtEnd) }
-        function onRunningChanged() { if (ipc.running) thread.stick = true }
+        function onTurnsReloaded() { follow.stop(); thread.openTurns = ({}); thread.stick = true; Qt.callLater(thread.positionViewAtEnd) }
+        function onRunningChanged() {
+            if (ipc.running) thread.stick = true
+            // The reply is done: settle exactly on the end once its footer has been laid out.
+            else if (thread.stick) Qt.callLater(thread.followEnd)
+        }
     }
 
 

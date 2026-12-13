@@ -1171,7 +1171,7 @@ fn tool_icon(name: &str) -> &'static str {
         "delete_file" => "🗑",
         "move_file" => "↪",
         n if n.starts_with("git_") => "⎇",
-        n if n.starts_with("browser_") || n == "WebFetch" || n == "WebSearch" => "🌐",
+        n if n.starts_with("browser_") || n == "WebFetch" || n == "WebSearch" || n == "web_search" || n == "websearch" => "🌐",
         _ => "⚙",
     }
 }
@@ -1207,7 +1207,7 @@ fn tool_header(name: &str, arguments: &str) -> (String, String) {
         "browser_back" => ("Went back".into(), String::new()),
         "browser_switch_tab" => ("Switched tab".into(), args.get("tab").map(|v| v.to_string()).unwrap_or_default()),
         "WebFetch" => ("Fetched".into(), s("url")),
-        "WebSearch" => ("Searched the web".into(), s("query")),
+        "WebSearch" | "web_search" | "websearch" => ("Searched the web".into(), s("query").if_empty(s("text"))),
         other => ("Called".into(), other.to_string()),
     }
 }

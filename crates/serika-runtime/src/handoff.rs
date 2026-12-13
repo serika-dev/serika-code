@@ -32,8 +32,14 @@ fn clip(text: &str, max: usize) -> String {
 
 fn entry(message: &StoredMessage, original: bool) -> Option<String> {
     if is_tool_result(&message.role, &message.content) {
-        let body = message.content.trim_start_matches("Tool results:\n").trim();
-        return (!body.is_empty()).then(|| format!("Tool results (abridged):\n{}", clip(body, TOOL_MAX)));
+        let continued = message.content.starts_with("Continue:\n");
+        let body = message
+            .content
+            .trim_start_matches("Tool results:\n")
+            .trim_start_matches("Continue:\n")
+            .trim();
+        let label = if continued { "Continue" } else { "Tool results (abridged)" };
+        return (!body.is_empty()).then(|| format!("{label}:\n{}", clip(body, TOOL_MAX)));
     }
     let (text, _) = crate::protocol::extract_tool_calls(&message.content);
     let text = text.trim();

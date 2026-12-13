@@ -110,6 +110,7 @@ async fn dispatch(name: &str, args: &Value, ctx: &ToolContext<'_>, id: &str) -> 
                 Err(message) => Ok((message, false, None)),
             }
         }
+        "web_search" | "websearch" => web_search(args, ctx).await,
         name if name.starts_with("mcp__") => mcp_tool(name, args, ctx).await,
         "browser_open" | "browser_snapshot" | "browser_click" | "browser_type" | "browser_press"
         | "browser_scroll" | "browser_back" | "browser_new_tab" | "browser_switch_tab" => {
@@ -131,6 +132,20 @@ async fn mcp_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Result<Don
         Ok(result) => Ok((crate::mcp_hub::result_text(&result), !result.is_error, None)),
         Err(message) => Ok((message, false, None)),
     }
+}
+
+async fn web_search(args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {
+    let query = args
+        .get("query")
+        .or_else(|| args.get("text"))
+        .or_else(|| args.get("q"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim();
+    ensure(ctx, ActionKind::Read, query, "search the web", false).await?;
+    let timeout = ctx.timeout.clamp(Duration::from_secs(45), Duration::from_secs(180));
+    let text = crate::search::run(args, ctx.cancel, timeout).await?;
+    Ok((text, true, None))
 }
 
 async fn browser_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {
@@ -443,7 +458,12 @@ async fn move_file(args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {
 }
 
 async fn run_shell(args: &Value, ctx: &ToolContext<'_>, id: &str) -> Result<Done, Error> {
-    let command = arg_str(args, "command")?;
+    let Some(command) = args.get("command").and_then(|value| value.as_str()).filter(|text| !text.trim().is_empty()) else {
+        return Err(Error::msg(format!(
+            "missing string argument \"command\". {}",
+            crate::shell::command_hint()
+        )));
+    };
     let timeout = args
         .get("timeout_secs")
         .and_then(|v| v.as_u64())

@@ -365,6 +365,7 @@ fn render_event(
         AgentEvent::ReasoningChunk { .. } => {
             renderer.set_status("Thinking");
         }
+        AgentEvent::RoundReset => renderer.set_status("Asking again"),
         AgentEvent::MessageCompleted { .. } => renderer.message_completed(),
         AgentEvent::ToolRequested {
             id,

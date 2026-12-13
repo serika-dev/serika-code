@@ -372,6 +372,49 @@ QtObject {
         return Math.max(1, n)
     }
 
+    function attr(source, name) {
+        var match = new RegExp(name + "\\s*=\\s*\"([^\"]*)\"", "i").exec(source || "")
+        return match ? match[1] : ""
+    }
+
+    // Website <artifact> tags become their own card. A half-written tag still
+    // counts, so the card grows while the reply streams instead of dumping raw XML.
+    function splitRich(md) {
+        var blocks = []
+        var text = md || ""
+        var re = /<artifact\b([^>]*)>([\s\S]*?)(<\/artifact>|$)/gi
+        var last = 0
+        var match
+        while ((match = re.exec(text)) !== null) {
+            if (match.index > last)
+                appendBlocks(blocks, text.substring(last, match.index))
+            var body = match[2] || ""
+            if (body.charAt(0) === "\n") body = body.substring(1)
+            if (body.charAt(body.length - 1) === "\n") body = body.substring(0, body.length - 1)
+            var kind = attr(match[1], "type") || "code"
+            blocks.push({
+                artifact: true,
+                id: attr(match[1], "identifier"),
+                kind: kind,
+                title: attr(match[1], "title") || "Artifact",
+                lang: attr(match[1], "language") || kind,
+                closed: /<\/artifact>\s*$/i.test(match[0]),
+                text: body
+            })
+            last = match.index + match[0].length
+            if (match[0].length === 0) re.lastIndex++
+        }
+        if (last < text.length)
+            appendBlocks(blocks, text.substring(last))
+        return blocks
+    }
+
+    function appendBlocks(blocks, text) {
+        var parts = splitBlocks(text)
+        for (var i = 0; i < parts.length; ++i)
+            blocks.push(parts[i])
+    }
+
     // Split markdown into prose and fenced code so code gets its own card with a copy button.
     function splitBlocks(md) {
         var blocks = []

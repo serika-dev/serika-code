@@ -34,6 +34,7 @@ pub mod paths;
 pub mod permissions;
 pub mod protocol;
 pub mod providers;
+pub mod search;
 pub mod sessions;
 pub mod terminal;
 pub mod setup;

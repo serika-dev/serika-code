@@ -537,39 +537,38 @@ static bool mergeAgent(QVariantList &agents, const QJsonObject &obj) {
     return true;
 }
 
-// Text for a new round of the same reply: keep rounds apart with a blank line.
-static void nextRound(TurnModel *model) {
+// Text for a new round of the same reply: keep rounds apart with a blank line. A round that
+// picks up a reply that was cut off ("turn N continued") goes on in the same sentence.
+static void nextRound(TurnModel *model, const QString &status) {
     int row = -1;
     if (Turn *turn = model->lastAssistant(&row)) {
-        if (!turn->raw.trimmed().isEmpty())
+        const bool continued = status.endsWith(QLatin1String("continued"));
+        if (!continued && !turn->raw.trimmed().isEmpty())
             turn->raw += QStringLiteral("\n\n");
         if (!turn->reasoning.trimmed().isEmpty())
             turn->reasoning += QStringLiteral("\n\n");
+        turn->roundStart = int(turn->raw.size());
+        turn->reasoningStart = int(turn->reasoning.size());
         turn->content = TurnModel::stripToolFences(turn->raw);
         model->changed(row, {TurnModel::ContentRole, TurnModel::ReasoningRole});
     }
 }
 
-static void appendStream(TurnModel *model, const QString &event, const QString &text) {
+// The model call failed part-way and is asked again: take back what this round wrote,
+// so the new answer does not land after half of the old one.
+static void resetRound(TurnModel *model) {
     int row = -1;
-    Turn *turn = model->lastAssistant(&row);
-    if (!turn)
-        return;
-    if (event == QLatin1String("chunk")) {
-        const int before = int(turn->content.size());
-        turn->raw += text;
+    if (Turn *turn = model->lastAssistant(&row)) {
+        turn->raw.truncate(qMin(turn->roundStart, int(turn->raw.size())));
+        turn->reasoning.truncate(qMin(turn->reasoningStart, int(turn->reasoning.size())));
         turn->content = TurnModel::stripToolFences(turn->raw);
-        // A closed tool fence can make the text shorter: show that at once.
-        if (turn->content.size() < before)
-            turn->shown = -1;
-        if (turn->content.size() > before)
-            model->reveal(row, before);
-        else
-            model->changed(row, {TurnModel::ContentRole});
-    } else {
-        turn->reasoning += text;
-        model->changed(row, {TurnModel::ReasoningRole});
+        turn->shown = -1;
+        model->changed(row, {TurnModel::ContentRole, TurnModel::ReasoningRole, TurnModel::StreamingRole});
     }
+}
+
+static void appendStream(TurnModel *model, const QString &event, const QString &text) {
+    model->stream(event != QLatin1String("chunk"), text);
 }
 
 static void setToolOutput(TurnModel *model, const QJsonObject &obj) {
@@ -626,11 +625,21 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
                                        QStringLiteral("reasoning"), QStringLiteral("tool"), QStringLiteral("toolOutput"),
                                        QStringLiteral("approval"), QStringLiteral("diff"), QStringLiteral("subagent"),
                                        QStringLiteral("handoff"), QStringLiteral("completed"), QStringLiteral("failed"),
-                                       QStringLiteral("cancelled")};
+                                       QStringLiteral("cancelled"), QStringLiteral("reset")};
     const QString runId = obj.value(QStringLiteral("runId")).toString();
     if (!runId.isEmpty() && runId != m_viewRun && perChat.contains(event)) {
         auto it = m_runs.find(runId);
-        if (it != m_runs.end())
+        if (it != m_runs.end() && it->stopped) {
+            // You pressed Stop on this one. Its last words must not land in the next reply,
+            // which may already be streaming into the same view.
+            if (event == QLatin1String("completed") || event == QLatin1String("failed") || event == QLatin1String("cancelled")) {
+                if (it->model && it->model != m_view)
+                    it->model->deleteLater();
+                m_runs.erase(it);
+                emit liveChatsChanged();
+                request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
+            }
+        } else if (it != m_runs.end())
             handleBackgroundEvent(*it, event, obj);
         else if (event == QLatin1String("completed") || event == QLatin1String("failed") || event == QLatin1String("cancelled"))
             request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
@@ -644,23 +653,34 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
         emit liveChatsChanged();
         request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
         m_roundsSeen = 0;
-        setRunning(true);
-        beginAssistantTurn();
+        // Stop already froze this turn. A late start must not bring the dots back.
+        if (!m_stopping) {
+            setRunning(true);
+            beginAssistantTurn();
+        }
     } else if (event == QLatin1String("status")) {
+        if (m_stopping)
+            return;
         const QString text = obj.value(QStringLiteral("text")).toString();
         if (text.startsWith(QLatin1String("turn "))) {
             ++m_roundsSeen;
             if (m_roundsSeen > 1)
-                nextRound(m_view);
+                nextRound(m_view, text);
         } else if (text.contains(QLatin1String("needed approval"))) {
             setNotice(text);
         }
     } else if (event == QLatin1String("chunk") || event == QLatin1String("reasoning")) {
-        appendStream(m_view, event, obj.value(QStringLiteral("text")).toString());
+        if (!m_stopping)
+            appendStream(m_view, event, obj.value(QStringLiteral("text")).toString());
+    } else if (event == QLatin1String("reset")) {
+        if (!m_stopping)
+            resetRound(m_view);
     } else if (event == QLatin1String("tool")) {
-        updateTool(obj, m_view);
+        if (!m_stopping)
+            updateTool(obj, m_view);
     } else if (event == QLatin1String("toolOutput")) {
-        setToolOutput(m_view, obj);
+        if (!m_stopping)
+            setToolOutput(m_view, obj);
     } else if (event == QLatin1String("approval")) {
         m_approval = obj.toVariantMap();
         emit approvalChanged();
@@ -709,6 +729,7 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
         }
         emit providersChanged();
     } else if (event == QLatin1String("completed") || event == QLatin1String("failed") || event == QLatin1String("cancelled")) {
+        m_stopping = false;
         if (event == QLatin1String("completed")) {
             const QString id = obj.value(QStringLiteral("sessionId")).toString();
             if (!id.isEmpty() && id != m_activeSession) {
@@ -753,6 +774,7 @@ void IpcClient::beginAssistantTurn() {
 
 void IpcClient::setRunning(bool on) {
     if (!on) {
+        m_view->showAll();
         int row = -1;
         if (Turn *turn = m_view->lastAssistant(&row)) {
             if (turn->streaming) {
@@ -814,8 +836,12 @@ void IpcClient::updateTool(const QJsonObject &obj, TurnModel *model) {
     }
     if (index >= 0)
         turn->tools[index] = tool;
-    else
+    else {
+        // Where the reply had got to when this tool ran, so it sits in the text
+        // instead of in a pile at the top.
+        tool.insert(QStringLiteral("at"), int(turn->content.size()));
         turn->tools.append(tool);
+    }
     model->changed(row, {TurnModel::ToolsRole});
 }
 
@@ -1082,6 +1108,7 @@ void IpcClient::startSend(const QString &trimmed, const QVariantList &files) {
     user.attachments = files;
     m_view->append(user);
     setStatus(QString());
+    m_stopping = false;
     setRunning(true);
     QJsonObject params{{QStringLiteral("prompt"), trimmed},
                        {QStringLiteral("model"), m_selectedModel},
@@ -1181,10 +1208,13 @@ void IpcClient::handleBackgroundEvent(LiveRun &run, const QString &event, const 
         request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
         emit liveChatsChanged();
     } else if (event == QLatin1String("status")) {
-        if (obj.value(QStringLiteral("text")).toString().startsWith(QLatin1String("turn ")) && ++run.rounds > 1)
-            nextRound(model);
+        const QString text = obj.value(QStringLiteral("text")).toString();
+        if (text.startsWith(QLatin1String("turn ")) && ++run.rounds > 1)
+            nextRound(model, text);
     } else if (event == QLatin1String("chunk") || event == QLatin1String("reasoning")) {
         appendStream(model, event, obj.value(QStringLiteral("text")).toString());
+    } else if (event == QLatin1String("reset")) {
+        resetRound(model);
     } else if (event == QLatin1String("tool")) {
         updateTool(obj, model);
     } else if (event == QLatin1String("toolOutput")) {
@@ -1408,6 +1438,11 @@ void IpcClient::clearAttachments() {
 void IpcClient::cancel() {
     if (m_viewRun.isEmpty() && m_activeSession.isEmpty())
         return;
+    // Freeze the bubble now. The agent is told to stop; the screen does not wait for it.
+    m_stopping = true;
+    setRunning(false);
+    if (auto it = m_runs.find(m_viewRun); it != m_runs.end())
+        it->stopped = true;
     QJsonObject params;
     if (!m_viewRun.isEmpty())
         params.insert(QStringLiteral("runId"), m_viewRun);

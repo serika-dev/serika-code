@@ -29,8 +29,24 @@ pub struct ChatTurn {
 pub enum SseItem {
     Content(String),
     Reasoning(String),
+    /// The provider stopped because it hit its output limit.
+    Limit,
+    /// A desktop run id. The body can be reattached when Cloudflare closes it.
+    Run(String),
+    /// The run is gone.
+    Idle,
+    /// An SSE comment or keepalive. It keeps the connection up and carries no text.
+    Ping,
     Done,
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatReply {
+    pub text: String,
+    /// The reply stopped early: the provider hit its output limit, or the
+    /// stream went quiet or closed before it finished.
+    pub truncated: bool,
 }
 
 #[derive(Debug)]
@@ -280,10 +296,11 @@ impl SerikaClient {
         message: &str,
         history: &[ChatTurn],
         attachments: &[String],
+        stream: bool,
         cancel: &CancellationToken,
         mut on_content: impl FnMut(&str),
         mut on_reasoning: impl FnMut(&str),
-    ) -> Result<String> {
+    ) -> Result<ChatReply> {
         let image_list = |urls: &[String]| -> Vec<Value> {
             urls.iter().map(|url| json!({ "url": url, "type": "image" })).collect()
         };
@@ -303,7 +320,7 @@ impl SerikaClient {
         let mut body = json!({
             "message": message,
             "modelID": model_id,
-            "stream": false,
+            "stream": stream,
             "temporary": true,
             "conversationHistory": history_json,
             "webSearch": false,
@@ -318,7 +335,7 @@ impl SerikaClient {
         let request = self
             .http
             .post(url)
-            .headers(common_headers(Some(token)))
+            .headers(stream_headers(Some(token)))
             .json(&body)
             .timeout(Duration::from_secs(600));
         let response = tokio::select! {
@@ -330,35 +347,153 @@ impl SerikaClient {
             let text = response.text().await.unwrap_or_default();
             return Err(error_from_status(status.as_u16(), &text));
         }
-        let mut stream = response.bytes_stream();
+        // Cloudflare's free plan closes a proxied response around 100 seconds.
+        // A desktop run id lets us drop this socket and attach again, instead of
+        // waiting on dots until that timeout kills the reply.
+        const CF_BUDGET: Duration = Duration::from_secs(85);
+        let mut pending_bytes = Vec::new();
         let mut buffer = String::new();
         let mut full = String::new();
         let mut splitter = crate::protocol::ThinkStreamSplitter::new();
+        let mut truncated = false;
+        let mut saw_sse = false;
+        let mut run_id: Option<String> = None;
+        let mut after: u64 = 0;
+        let mut first = Some(response);
+        let mut polls = 0u32;
         loop {
-            let next = tokio::select! {
-                _ = cancel.cancelled() => return Err(Error::Cancelled),
-                chunk = stream.next() => chunk,
+            let current = if let Some(opened) = first.take() {
+                opened
+            } else {
+                let Some(id) = run_id.clone() else {
+                    truncated = true;
+                    break;
+                };
+                polls += 1;
+                if polls > 20 {
+                    truncated = true;
+                    break;
+                }
+                match self.open_run(token, &id, after, cancel).await {
+                    Ok(opened) => opened,
+                    Err(_) if full.trim().is_empty() => {
+                        return Err(Error::msg("Serika closed the reply before any text arrived."));
+                    }
+                    Err(_) => {
+                        truncated = true;
+                        break;
+                    }
+                }
             };
-            let Some(chunk) = next else { break };
-            let bytes = chunk?;
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
-            for item in drain_sse(&mut buffer) {
-                match item {
-                    SseItem::Content(text) => {
-                        full.push_str(&text);
-                        splitter.feed(&text, &mut on_content, &mut on_reasoning);
+            let mut incoming = current.bytes_stream();
+            buffer.clear();
+            pending_bytes.clear();
+            let mut heard = tokio::time::Instant::now();
+            let opened_at = heard;
+            let mut frames = 0u64;
+            let mut resume = false;
+            let mut stop = false;
+            loop {
+                let quiet = if !stream {
+                    Duration::from_secs(600)
+                } else if full.is_empty() {
+                    Duration::from_secs(180)
+                } else {
+                    Duration::from_secs(75)
+                };
+                let budget = run_id.is_some() && stream;
+                let next = tokio::select! {
+                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = tokio::time::sleep_until(heard + quiet) => {
+                        if run_id.is_some() && stream {
+                            resume = true;
+                        } else if full.trim().is_empty() {
+                            return Err(Error::msg("Serika stopped sending the reply before any text arrived."));
+                        } else {
+                            truncated = true;
+                        }
+                        break;
                     }
-                    SseItem::Reasoning(text) => on_reasoning(&text),
-                    SseItem::Done => {
-                        splitter.flush(&mut on_content, &mut on_reasoning);
-                        return Ok(full);
+                    _ = tokio::time::sleep_until(opened_at + CF_BUDGET), if budget => {
+                        resume = true;
+                        break;
                     }
-                    SseItem::Error(message) => return Err(Error::msg(message)),
+                    chunk = incoming.next() => chunk,
+                };
+                let Some(chunk) = next else {
+                    if run_id.is_some() && stream && frames > 0 {
+                        resume = true;
+                    } else if frames == 0 && run_id.is_some() {
+                        truncated = true;
+                    }
+                    break;
+                };
+                let bytes = match chunk {
+                    Ok(bytes) => bytes,
+                    Err(_) if run_id.is_some() && stream => {
+                        resume = true;
+                        break;
+                    }
+                    Err(_) if !full.trim().is_empty() => {
+                        truncated = true;
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                heard = tokio::time::Instant::now();
+                pending_bytes.extend_from_slice(&bytes);
+                append_utf8(&mut pending_bytes, &mut buffer);
+                let drained = take_sse(&mut buffer);
+                // `after` counts stored frames only. A keepalive comment is not
+                // stored, and one frame can carry both text and a length stop.
+                frames += u64::try_from(drained.items.len()).unwrap_or(0);
+                after += drained.cursor;
+                for item in drained.items {
+                    match item {
+                        SseItem::Content(text) => {
+                            saw_sse = true;
+                            full.push_str(&text);
+                            splitter.feed(&text, &mut on_content, &mut on_reasoning);
+                        }
+                        SseItem::Reasoning(text) => {
+                            saw_sse = true;
+                            on_reasoning(&text);
+                        }
+                        SseItem::Run(id) => run_id = Some(id),
+                        SseItem::Ping => {}
+                        SseItem::Idle => {
+                            truncated = true;
+                            stop = true;
+                            break;
+                        }
+                        SseItem::Limit => truncated = true,
+                        SseItem::Done => {
+                            splitter.flush(&mut on_content, &mut on_reasoning);
+                            return Ok(ChatReply { text: full, truncated });
+                        }
+                        SseItem::Error(message) => {
+                            if full.trim().is_empty() {
+                                return Err(Error::msg(message));
+                            }
+                            truncated = true;
+                            stop = true;
+                            break;
+                        }
+                    }
+                }
+                if stop {
+                    break;
                 }
             }
+            if !resume || !stream {
+                break;
+            }
+        }
+        if !pending_bytes.is_empty() {
+            buffer.push_str(&String::from_utf8_lossy(&pending_bytes));
         }
         splitter.flush(&mut on_content, &mut on_reasoning);
-        if full.is_empty() && !buffer.trim().is_empty() {
+        if !saw_sse && !buffer.trim().is_empty() {
             if let Ok(value) = serde_json::from_str::<Value>(&buffer) {
                 if value.get("error").is_some() {
                     return Err(Error::msg(message_of(&value)));
@@ -375,11 +510,48 @@ impl SerikaClient {
                     let mut json_splitter = crate::protocol::ThinkStreamSplitter::new();
                     json_splitter.feed(content, &mut on_content, &mut on_reasoning);
                     json_splitter.flush(&mut on_content, &mut on_reasoning);
-                    return Ok(content.to_string());
+                    return Ok(ChatReply {
+                        text: content.to_string(),
+                        truncated: is_length_stop(&value),
+                    });
                 }
             }
         }
-        Ok(full)
+        if full.trim().is_empty() {
+            return Err(Error::msg("Serika closed the reply before any text arrived."));
+        }
+        // [DONE] already returned above. Reaching here after SSE text means
+        // the stream closed or went quiet first.
+        Ok(ChatReply {
+            text: full,
+            truncated: truncated || saw_sse,
+        })
+    }
+
+    /// Reattach to a desktop run after Cloudflare closes the first stream.
+    async fn open_run(
+        &self,
+        token: &str,
+        run_id: &str,
+        after: u64,
+        cancel: &CancellationToken,
+    ) -> Result<reqwest::Response> {
+        let url = self.api(&format!("/api/chat/runs/{run_id}/live?after={after}"));
+        let request = self
+            .http
+            .get(url)
+            .headers(stream_headers(Some(token)))
+            .timeout(Duration::from_secs(100));
+        let response = tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            response = send_retrying(request) => response?,
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(error_from_status(status.as_u16(), &text));
+        }
+        Ok(response)
     }
 
     fn api(&self, path: &str) -> String {
@@ -472,6 +644,16 @@ async fn send_retrying(builder: reqwest::RequestBuilder) -> std::result::Result<
             Err(err) => return Err(err),
         }
     }
+}
+
+/// SSE must not be gzip-buffered. Identity makes each token leave the proxy as it is written.
+fn stream_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
+    let mut headers = common_headers(token);
+    headers.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
+    headers
 }
 
 fn common_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
@@ -604,15 +786,87 @@ fn looks_like_secret(token: &str) -> bool {
         || token.matches('.').count() == 2 && token.len() > 40
 }
 
+/// Decode `pending` into `text`, keeping a trailing incomplete UTF-8 sequence
+/// so a token split across packets is not turned into a replacement character.
+fn append_utf8(pending: &mut Vec<u8>, text: &mut String) {
+    loop {
+        if pending.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(pending) {
+            Ok(chunk) => {
+                text.push_str(chunk);
+                pending.clear();
+                return;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    text.push_str(std::str::from_utf8(&pending[..valid]).unwrap());
+                    pending.drain(..valid);
+                }
+                match err.error_len() {
+                    Some(len) => {
+                        let skip = len.max(1).min(pending.len());
+                        pending.drain(..skip);
+                        text.push('\u{FFFD}');
+                    }
+                    None => return,
+                }
+            }
+        }
+    }
+}
+
+struct Drained {
+    items: Vec<SseItem>,
+    /// Frames a run log would keep. Comment keepalives are delivered and then
+    /// left out, so a reconnect does not skip the text that followed them.
+    cursor: u64,
+}
+
 /// Pull complete SSE events out of `buffer`, leaving a partial event in place.
 pub fn drain_sse(buffer: &mut String) -> Vec<SseItem> {
+    take_sse(buffer).items
+}
+
+fn take_sse(buffer: &mut String) -> Drained {
+    // SSE allows CRLF and lone CR line ends. A proxy can rewrite them, so normalise
+    // before looking for the blank line that ends an event.
+    if buffer.contains('\r') {
+        *buffer = buffer.replace("\r\n", "\n");
+        // A lone CR at the very end may be the first half of a CRLF still in flight.
+        let keep_cr = buffer.ends_with('\r');
+        if keep_cr {
+            buffer.pop();
+        }
+        *buffer = buffer.replace('\r', "\n");
+        if keep_cr {
+            buffer.push('\r');
+        }
+    }
     let mut items = Vec::new();
+    let mut cursor = 0u64;
     while let Some(index) = buffer.find("\n\n") {
         let raw = buffer[..index].to_string();
         buffer.replace_range(..index + 2, "");
+        // The run log on the server keeps every write that is not a comment, one
+        // frame per write: text, typed events (`sources`, `image`), an empty
+        // `finish_reason` frame. `after` must count exactly those, or a reattach
+        // replays a frame we already showed and the reply repeats itself.
+        let stored = raw
+            .lines()
+            .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with(':'));
+        if stored {
+            cursor += 1;
+        }
+        let before = items.len();
         parse_sse_events(&raw, &mut items);
+        if items.len() == before {
+            items.push(SseItem::Ping);
+        }
     }
-    items
+    Drained { items, cursor }
 }
 
 fn parse_sse_events(raw: &str, out: &mut Vec<SseItem>) {
@@ -641,6 +895,16 @@ fn parse_sse_events(raw: &str, out: &mut Vec<SseItem>) {
     let Some(value) = serde_json::from_str::<Value>(data).ok() else {
         return;
     };
+    if value.get("type").and_then(Value::as_str) == Some("run") {
+        if let Some(id) = value.get("runID").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            out.push(SseItem::Run(id.to_string()));
+        }
+        return;
+    }
+    if value.get("type").and_then(Value::as_str) == Some("idle") {
+        out.push(SseItem::Idle);
+        return;
+    }
     if let Some(message) = value.get("error").and_then(value_message) {
         let details = value
             .get("details")
@@ -668,6 +932,16 @@ fn parse_sse_events(raw: &str, out: &mut Vec<SseItem>) {
     if !content.is_empty() {
         out.push(SseItem::Content(content.to_string()));
     }
+    if is_length_stop(&value) {
+        out.push(SseItem::Limit);
+    }
+}
+
+fn is_length_stop(value: &Value) -> bool {
+    matches!(
+        value.get("finish_reason").and_then(Value::as_str),
+        Some("length") | Some("max_tokens") | Some("MAX_TOKENS")
+    )
 }
 
 #[cfg(test)]
@@ -706,6 +980,7 @@ mod tests {
         let (base, _task) = crate::testsupport::spawn(|request| {
             assert!(request.body.contains("temporary"));
             assert!(request.body.contains("\"mcp\":false"));
+            assert!(request.body.contains("\"stream\":true"));
             crate::testsupport::Response {
                 status: 200,
                 content_type: "text/event-stream",
@@ -722,13 +997,148 @@ mod tests {
                 "hi",
                 &[],
                 &[],
+                true,
                 &CancellationToken::new(),
                 |chunk| seen.push_str(chunk),
                 |_| {},
             )
             .await
             .unwrap();
-        assert_eq!(full, "Hello there");
-        assert_eq!(seen, full);
+        assert_eq!(full.text, "Hello there");
+        assert!(!full.truncated);
+        assert_eq!(seen, full.text);
+    }
+
+    #[test]
+    fn a_length_stop_is_a_cut_reply() {
+        let mut buffer = "data: {\"content\":\"partial\"}\n\ndata: {\"content\":\"\",\"finish_reason\":\"length\"}\n\ndata: [DONE]\n\n".to_string();
+        let items = drain_sse(&mut buffer);
+        assert_eq!(
+            items,
+            vec![
+                SseItem::Content("partial".into()),
+                SseItem::Limit,
+                SseItem::Done,
+            ]
+        );
+        let mut commented = ": ping\n\ndata: {\"content\":\"Hi\"}\n\ndata: [DONE]\n\n".to_string();
+        assert_eq!(
+            drain_sse(&mut commented),
+            vec![SseItem::Ping, SseItem::Content("Hi".into()), SseItem::Done]
+        );
+        // One stored frame, even though it is both text and a length stop.
+        // The ping is not a stored frame.
+        let mut mixed = "data: {\"content\":\"partial\",\"finish_reason\":\"length\"}\n\n: ping\n\n".to_string();
+        let drained = take_sse(&mut mixed);
+        assert_eq!(drained.cursor, 1);
+        assert_eq!(
+            drained.items,
+            vec![SseItem::Content("partial".into()), SseItem::Limit, SseItem::Ping]
+        );
+    }
+
+    #[test]
+    fn typed_and_empty_frames_count_toward_the_reattach_cursor() {
+        // The server stores these; skipping them in `after` would replay text.
+        let mut buffer = concat!(
+            "data: {\"type\":\"run\",\"runID\":\"r1\"}\n\n",
+            "data: {\"content\":\"Hi\"}\n\n",
+            ": ping\n\n",
+            "data: {\"type\":\"sources\",\"sources\":[]}\n\n",
+            "data: {\"content\":\"\",\"finish_reason\":\"stop\"}\n\n",
+        )
+        .to_string();
+        let drained = take_sse(&mut buffer);
+        assert_eq!(drained.cursor, 4);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn crlf_frames_are_split() {
+        let mut buffer = "data: {\"content\":\"a\"}\r\n\r\ndata: {\"content\":\"b\"}\r".to_string();
+        assert_eq!(drain_sse(&mut buffer), vec![SseItem::Content("a".into())]);
+        buffer.push_str("\n\r\n");
+        assert_eq!(drain_sse(&mut buffer), vec![SseItem::Content("b".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_cloudflare_cutoff_is_polled() {
+        let (base, _task) = crate::testsupport::spawn(|request| {
+            if request.path.contains("/runs/r1/live") {
+                assert!(request.path.contains("after=2"));
+                return crate::testsupport::Response {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: "data: {\"content\":\" there\"}\n\ndata: [DONE]\n\n".into(),
+                };
+            }
+            crate::testsupport::Response {
+                status: 200,
+                content_type: "text/event-stream",
+                body: "data: {\"type\":\"run\",\"runID\":\"r1\"}\n\ndata: {\"content\":\"Hello\"}\n\n".into(),
+            }
+        })
+        .await;
+        let client = SerikaClient::new(base, "http://127.0.0.1:1").unwrap();
+        let mut seen = String::new();
+        let reply = client
+            .chat(
+                "token",
+                "deepseek/deepseek-v4.1-flash",
+                "hi",
+                &[],
+                &[],
+                true,
+                &CancellationToken::new(),
+                |chunk| seen.push_str(chunk),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "Hello there");
+        assert!(!reply.truncated);
+        assert_eq!(seen, "Hello there");
+    }
+
+    #[test]
+    fn a_utf8_token_split_across_packets_stays_intact() {
+        let mut pending = Vec::new();
+        let mut text = String::new();
+        let snowman = "☃".as_bytes();
+        pending.extend_from_slice(&snowman[..1]);
+        append_utf8(&mut pending, &mut text);
+        assert!(text.is_empty());
+        assert_eq!(pending.len(), 1);
+        pending.extend_from_slice(&snowman[1..]);
+        append_utf8(&mut pending, &mut text);
+        assert_eq!(text, "☃");
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_closes_early_is_truncated() {
+        let (base, _task) = crate::testsupport::spawn(|_request| crate::testsupport::Response {
+            status: 200,
+            content_type: "text/event-stream",
+            body: "data: {\"content\":\"Hello\"}\n\n".into(),
+        })
+        .await;
+        let client = SerikaClient::new(base, "http://127.0.0.1:1").unwrap();
+        let reply = client
+            .chat(
+                "token",
+                "deepseek/deepseek-v4.1-flash",
+                "hi",
+                &[],
+                &[],
+                true,
+                &CancellationToken::new(),
+                |_| {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "Hello");
+        assert!(reply.truncated);
     }
 }

@@ -54,32 +54,12 @@ pub struct TerminalHost {
     terms: Mutex<HashMap<String, Arc<Term>>>,
 }
 
-fn find_on_path(names: &[&str]) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
 fn pick_shell() -> (Shell, PathBuf) {
-    if cfg!(windows) {
-        let program = find_on_path(&["pwsh.exe"])
-            .or_else(|| find_on_path(&["powershell.exe"]))
-            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
-        (Shell::PowerShell, program)
+    let host = crate::shell::host_shell();
+    if host.family == crate::shell::ShellFamily::Posix {
+        (Shell::Posix, host.program)
     } else {
-        let program = std::env::var_os("SHELL")
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| find_on_path(&["bash", "sh"]))
-            .unwrap_or_else(|| PathBuf::from("/bin/sh"));
-        (Shell::Posix, program)
+        (Shell::PowerShell, host.program)
     }
 }
 

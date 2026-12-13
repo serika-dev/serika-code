@@ -391,6 +391,7 @@ private:
         QVariantMap approval;
         QVariantList queue;
         int rounds = 0;
+        bool stopped = false;   // Stop was pressed: its late events are dropped
     };
     QHash<QString, LiveRun> m_runs;   // by run id
     QString m_viewRun;                // the run on screen, if it is running
@@ -484,6 +485,7 @@ private:
     int userIndexFor(int row) const;
     void turnRequest(const QString &method, int row, int offset, const QString &action);
     bool m_running = false;
+    bool m_stopping = false;
     bool m_planMode = false;
     int m_roundsSeen = 0;
     QString m_status, m_notice;

@@ -584,6 +584,7 @@ impl<'a> Chat<'a> {
             AgentEvent::Status(text) => renderer.set_status(&text),
             AgentEvent::MessageChunk { text } => renderer.message_chunk(&text),
             AgentEvent::ReasoningChunk { .. } => renderer.set_status("Thinking"),
+            AgentEvent::RoundReset => renderer.set_status("Asking again"),
             AgentEvent::MessageCompleted { .. } => renderer.message_completed(),
             AgentEvent::ToolRequested { id, name, arguments } => renderer.tool_requested(&id, &name, &arguments),
             AgentEvent::ApprovalRequired { id, .. } => {
@@ -737,46 +738,33 @@ impl<'a> Chat<'a> {
             tui::note_line(&term, "Type a command after !, for example !git status");
             return;
         }
-        let mut cmd = if cfg!(windows) {
-            let mut c = tokio::process::Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-            c
-        } else {
-            let mut c = tokio::process::Command::new("sh");
-            c.args(["-c", command]);
-            c
-        };
-        cmd.current_dir(&self.project).kill_on_drop(true);
         let started = std::time::Instant::now();
-        let output = match tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ran = serika_runtime::shell::run_command(
+            command,
+            &self.project,
+            Duration::from_secs(120),
+            &CancellationToken::new(),
+            &tx,
+            "bang",
+        )
+        .await;
+        let (ok, code, text) = match ran {
+            Ok(output) => (output.exit_code == 0, output.exit_code, output.output),
+            Err(err) => {
                 tui::error_line(&term, &format!("could not run it: {err}"));
                 return;
             }
-            Err(_) => {
-                tui::error_line(&term, "Stopped after 2 minutes.");
-                return;
-            }
         };
-        let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-        let err = String::from_utf8_lossy(&output.stderr);
-        if !err.trim().is_empty() {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&err);
-        }
-        let ok = output.status.success();
         let args = serde_json::json!({ "command": command }).to_string();
         let mut renderer = TurnRenderer::new(term);
         renderer.tool_requested("shell", "run_command", &args);
         renderer.tool_output("shell", &text);
-        let summary = format!("exit {}", output.status.code().unwrap_or(-1));
+        let summary = format!("exit {code}");
         renderer.tool_finished("shell", "run_command", ok, &summary);
         drop(renderer);
         let clipped: String = text.chars().take(8_000).collect();
-        self.shell_notes.push(format!("$ {command}  (exit {}, {:.1}s)\n{}", output.status.code().unwrap_or(-1), started.elapsed().as_secs_f32(), clipped.trim_end()));
+        self.shell_notes.push(format!("$ {command}  (exit {code}, {:.1}s)\n{}", started.elapsed().as_secs_f32(), clipped.trim_end()));
         tui::info_line(&term, "This output goes along with your next message.");
     }
 

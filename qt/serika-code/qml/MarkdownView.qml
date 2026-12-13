@@ -24,8 +24,10 @@ ColumnLayout {
     // Code fences first, then each prose part split into its own blocks.
     readonly property var blocks: {
         const out = []
-        Format.splitBlocks(view.text).forEach(function (part) {
-            if (part.code) out.push({ type: "code", lang: part.lang, text: part.text })
+        Format.splitRich(view.text).forEach(function (part) {
+            if (part.artifact)
+                out.push({ type: "artifact", title: part.title, lang: part.lang, kind: part.kind, text: part.text, closed: part.closed })
+            else if (part.code) out.push({ type: "code", lang: part.lang, text: part.text })
             else Format.mdBlocks(part.text).forEach(function (b) { out.push(b) })
         })
         return out
@@ -74,13 +76,20 @@ ColumnLayout {
             required property int index
             readonly property var modelData: JSON.parse(json)
             Layout.fillWidth: true
-            Component.onCompleted: if (view.live) appear.start()
-            NumberAnimation { id: appear; target: block; property: "opacity"; from: 0; to: 1; duration: Theme.motionSlow; easing.type: Theme.easeOut }
+            // A new block, while the reply streams, fades in and settles up into place.
+            transform: Translate { id: rise }
+            Component.onCompleted: if (view.live && !Theme.reduceMotion) appear.start()
+            ParallelAnimation {
+                id: appear
+                NumberAnimation { target: block; property: "opacity"; from: 0; to: 1; duration: Theme.motionSlow; easing.type: Theme.easeOut }
+                NumberAnimation { target: rise; property: "y"; from: 6; to: 0; duration: Theme.motionSlow; easing.type: Theme.easeEmphasis }
+            }
             // Headings breathe a little more above, except at the very top.
             Layout.topMargin: modelData.type === "heading" && index > 0 ? (modelData.level <= 2 ? 10 : 4) : 0
             sourceComponent: {
                 switch (kind) {
                 case "code": return codeBlock
+                case "artifact": return artifactCard
                 case "heading": return heading
                 case "list": return list
                 case "quote": return quote
@@ -342,6 +351,51 @@ ColumnLayout {
                 CodeBlock {
                     language: block.modelData.lang
                     code: block.modelData.text
+                }
+            }
+
+            Component {
+                id: artifactCard
+                ColumnLayout {
+                    width: block.width
+                    spacing: 8
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Rectangle {
+                            Layout.preferredWidth: 22
+                            Layout.preferredHeight: 22
+                            radius: 6
+                            color: Format.tintSoft("accent")
+                            Icon {
+                                anchors.centerIn: parent
+                                name: "code"
+                                size: 13
+                                color: Theme.accentSecondary
+                            }
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: block.modelData.title || "Artifact"
+                            elide: Text.ElideRight
+                            color: Theme.text
+                            font.family: Theme.sans
+                            font.pixelSize: 14
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            visible: (block.modelData.kind || "").length > 0
+                            text: block.modelData.kind
+                            color: Theme.textDim
+                            font.family: Theme.sans
+                            font.pixelSize: 12
+                        }
+                    }
+                    CodeBlock {
+                        Layout.fillWidth: true
+                        language: block.modelData.lang || ""
+                        code: block.modelData.text || ""
+                    }
                 }
             }
         }

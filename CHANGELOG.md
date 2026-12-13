@@ -4,6 +4,59 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Agents can search the web with `web_search`. It uses [OpenSERP](https://github.com/karust/openserp):
+  a local server on port 7000, the `openserp` program on PATH, or a copy Serika downloads
+  into its app data folder on the first search. The result is titles, links, snippets, and
+  the text of the top page.
+
+### Fixed
+- The end of a reply is no longer lost. The app was told a reply had finished before the
+  last streamed words reached it, so they were dropped or landed in the wrong chat.
+- A Serika reply that reattaches after Cloudflare closes the stream no longer repeats a
+  piece of text. The app now counts stream frames the way the server stores them.
+- A reply that was cut off and continued goes on in the same sentence, instead of after a
+  blank line in the middle of a word.
+- When a model call fails part-way and is asked again, the half reply is taken back first,
+  so the new answer does not land after it.
+- After Stop, the stopped reply's last words no longer show up in the next message.
+- Streaming is smoother. Tokens are drawn once per frame instead of one redraw each. A
+  reply's paragraphs and tool cards are no longer rebuilt (and faded in again) on every
+  token, so they no longer flicker and a text selection stays put. The view eases after
+  the newest line instead of jumping, and new paragraphs settle into place.
+- Linux: the app starts on native Wayland when the session is Wayland and falls back to
+  X11 by itself if the Wayland plugin cannot start. `--x11` or `SERIKA_X11=1` forces X11.
+  If the GPU cannot draw (a VM without 3D, a remote desktop, a broken driver), the app
+  restarts with software drawing instead of showing a blank window; `--software` or
+  `SERIKA_SOFTWARE_RENDER=1` asks for it directly. Both are also launcher actions. The
+  AppImage ships the X11 plugin alongside Wayland, and the `.deb` depends on the Wayland
+  client libraries.
+- A Serika `<artifact>` tag is drawn as a titled code card, including while it is still streaming, instead of as raw markup. Stop freezes the reply immediately. A tool call sits in the reply where it ran. Serika streams ask for uncompressed events, and when the server names the run the app reattaches before Cloudflare's free-plan timeout.
+- Serika model replies show each token as it arrives. A reply that the provider
+  cuts off, or a stream that goes quiet after text has started, continues from
+  the last word instead of ending the turn. A stream that never starts is asked
+  again instead of sitting on an empty bubble.
+- `run_command` uses the shell that matches this computer. On Windows that is PowerShell 7
+  when it is installed, otherwise Windows PowerShell. macOS and Linux use the login shell.
+  The prompt names that shell and the commands to copy. A PowerShell `$variable` is not
+  handed to `cmd.exe`. A command that is already cmd syntax (`%NAME%`, `dir /b`) still
+  runs in `cmd.exe`. `&&` works on Windows PowerShell 5.1, and `curl` runs `curl.exe`.
+- Claude Code's model list includes Mythos and the other models your account can use,
+  including older ones. The CLI's first answer is only its built-in lineup while that
+  catalog is still loading; Serika waits for it and fills in anything left out.
+- A tool call that a model ends with a literal `\n` is accepted. Long `write_file`
+  calls were rejected as invalid JSON, so the file was never written.
+- A reply that says it will try, append, or split the work, then stops without calling
+  a tool, no longer ends the turn. Serika sends the model back to do the work.
+- Tool instructions match the model. Solar is shown its own tool-call tokens, and
+  those calls run. Other models get one fenced example and the commands for this
+  computer's shell. A reply that stops short is sent back with that same shape. A tool call
+  inside an unclosed think block still runs.
+- Solar's tool tokens are not shown in the chat and are not sent back on the next
+  request. Repeating them made the following model call fail, so the turn stopped
+  after a tool ran. While a reply is streaming, a half-written `<|tool_call|>` is
+  left out of the bubble so the markdown does not draw it.
+
 ## [0.2.1] - 2026-11-16
 
 ### Added

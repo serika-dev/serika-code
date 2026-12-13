@@ -42,9 +42,10 @@ pub fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// Tool results travel back to the model as user messages; they are not turns the user wrote.
+/// Tool results, and a nudge to keep going, travel back to the model as user messages.
+/// They are not turns the user wrote.
 pub fn is_tool_result(role: &str, content: &str) -> bool {
-    role == "user" && content.starts_with("Tool results:\n")
+    role == "user" && (content.starts_with("Tool results:\n") || content.starts_with("Continue:\n"))
 }
 
 #[derive(Debug, Clone)]
@@ -568,7 +569,9 @@ impl SessionStore {
             let raw_content: String = row.get(2)?;
             let db_reasoning: Option<String> = row.get(4)?;
             let (content, reasoning) = if role == "assistant" {
-                let (without_think, inline_think) = crate::protocol::extract_think_blocks(&raw_content);
+                let (_visible, inline_think, _calls) =
+                    crate::protocol::extract_reasoning_and_tool_calls(&raw_content);
+                let without_think = crate::protocol::sanitize_for_model("assistant", &raw_content);
                 let combined_reasoning = match (
                     db_reasoning.filter(|s| !s.trim().is_empty()),
                     (!inline_think.is_empty()).then_some(inline_think),

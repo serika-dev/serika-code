@@ -25,6 +25,49 @@ Item {
     }
     readonly property real laneWidth: Math.min(width - 48, Theme.laneMax)
     readonly property bool waiting: streaming && content.length === 0 && reasoning.length === 0 && tools.length === 0
+    // Text, then the tool that ran there, then the text that followed it.
+    readonly property var segments: {
+        const text = item.content || ""
+        const calls = item.tools || []
+        const ordered = []
+        for (let i = 0; i < calls.length; i++) {
+            const at = calls[i].at
+            ordered.push({ tool: calls[i], index: i, at: typeof at === "number" ? at : text.length })
+        }
+        ordered.sort(function (a, b) { return a.at - b.at || a.index - b.index })
+        const out = []
+        let cursor = 0
+        for (let i = 0; i < ordered.length; i++) {
+            // Past the text on screen (the typewriter has not reached it yet).
+            if (ordered[i].at > text.length) break
+            const at = Math.max(cursor, ordered[i].at)
+            if (at > cursor) out.push({ kind: "text", text: text.substring(cursor, at) })
+            out.push({ kind: "tool", tool: ordered[i].tool })
+            cursor = at
+        }
+        if (cursor < text.length) out.push({ kind: "text", text: text.substring(cursor) })
+        return out
+    }
+    // The segments live in a model that is patched, not replaced. A plain array as the
+    // Repeater model rebuilt every piece of the reply on each streamed token: the markdown was
+    // parsed again, every block faded in again (a flicker), and a text selection was lost.
+    ListModel { id: segModel }
+    function syncSegments() {
+        const list = item.segments
+        for (let i = 0; i < list.length; i++) {
+            const kind = list[i].kind
+            const payload = kind === "tool" ? JSON.stringify(list[i].tool) : list[i].text
+            if (i >= segModel.count) segModel.append({ kind: kind, payload: payload })
+            else {
+                const cur = segModel.get(i)
+                if (cur.kind !== kind) segModel.set(i, { kind: kind, payload: payload })
+                else if (cur.payload !== payload) segModel.setProperty(i, "payload", payload)
+            }
+        }
+        if (segModel.count > list.length) segModel.remove(list.length, segModel.count - list.length)
+    }
+    onSegmentsChanged: syncSegments()
+    Component.onCompleted: syncSegments()
     readonly property bool hovered: hover.hovered || menu.opened
     readonly property bool idle: !ipc.running && !streaming
     readonly property var dict: ipc.strings
@@ -308,16 +351,30 @@ Item {
                 streaming: item.streaming
                 autoOpen: item.streaming && item.content.length === 0
             }
-            ToolList {
-                Layout.fillWidth: true
-                visible: item.tools.length > 0
-                tools: item.tools
-            }
-            MarkdownView {
-                Layout.fillWidth: true
-                visible: item.content.length > 0
-                text: item.content
-                live: item.streaming
+            Repeater {
+                model: segModel
+                delegate: Item {
+                    id: piece
+                    required property string kind
+                    required property string payload
+                    readonly property bool isTool: kind === "tool"
+                    Layout.fillWidth: true
+                    implicitWidth: item.laneWidth
+                    implicitHeight: isTool ? pieceTool.implicitHeight : pieceText.implicitHeight
+                    MarkdownView {
+                        id: pieceText
+                        visible: !piece.isTool
+                        width: parent.width
+                        text: piece.isTool ? "" : piece.payload
+                        live: item.streaming
+                    }
+                    ToolList {
+                        id: pieceTool
+                        visible: piece.isTool
+                        width: parent.width
+                        tools: piece.isTool ? [JSON.parse(piece.payload)] : []
+                    }
+                }
             }
 
             // Waiting for the first token

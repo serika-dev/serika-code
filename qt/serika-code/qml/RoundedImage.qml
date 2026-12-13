@@ -10,6 +10,8 @@ Item {
     readonly property bool gif: source.toString().toLowerCase().indexOf(".gif") >= 0
     readonly property Item picture: gif ? animated : still
     readonly property bool ready: picture.status === Image.Ready
+    // The software renderer (--software) has no shader effects: show the picture uncropped.
+    readonly property bool soft: GraphicsInfo.api === GraphicsInfo.Software
 
     Rectangle {
         anchors.fill: parent
@@ -21,7 +23,7 @@ Item {
     Image {
         id: still
         anchors.fill: parent
-        visible: false
+        visible: root.soft && !root.gif && root.ready
         source: root.gif ? "" : root.source
         fillMode: root.fillMode
         asynchronous: true
@@ -31,7 +33,7 @@ Item {
     AnimatedImage {
         id: animated
         anchors.fill: parent
-        visible: false
+        visible: root.soft && root.gif && root.ready
         source: root.gif ? root.source : ""
         fillMode: root.fillMode
         playing: true
@@ -49,7 +51,7 @@ Item {
         source: root.picture
         maskEnabled: true
         maskSource: mask
-        visible: root.ready
+        visible: root.ready && !root.soft
     }
     Rectangle {
         anchors.fill: parent

@@ -1090,6 +1090,17 @@ fn synthesize_local_workspace_turn(
     message: &str,
     history: &[ChatTurn],
 ) -> String {
+    if let Some(prior) = message.strip_prefix("Continue:\n") {
+        let _ = prior;
+        if let Some(earlier) = history.iter().rev().find(|turn| {
+            turn.role == "user"
+                && !turn.content.starts_with("Tool results:\n")
+                && !turn.content.starts_with("Continue:\n")
+        }) {
+            return synthesize_local_workspace_turn(project, profile, &earlier.content, history);
+        }
+    }
+
     if message.starts_with("Tool results:\n") {
         let body = message.trim_start_matches("Tool results:\n").trim();
         return format!(

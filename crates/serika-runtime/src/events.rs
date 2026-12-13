@@ -21,6 +21,9 @@ pub enum AgentEvent {
     Status(String),
     MessageChunk { text: String },
     ReasoningChunk { text: String },
+    /// Drop the text and reasoning this round streamed so far: the model call failed
+    /// part-way and is being asked again, so the retry must not land after a half reply.
+    RoundReset,
     MessageCompleted { text: String },
     ToolRequested { id: String, name: String, arguments: String },
     ApprovalRequired { id: String, title: String, detail: String, destructive: bool },

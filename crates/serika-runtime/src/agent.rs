@@ -112,24 +112,41 @@ impl Runtime {
         let max_rounds = self.config.max_tool_rounds;
         let mut accumulated_reasoning = String::new();
         let mut retried_empty = false;
+        // One retry when the provider rejects the request. Tool tokens in an
+        // earlier reply are already removed before this call.
+        let mut retried_model_error = false;
+        // Times the model said it would act and then stopped with no tool call.
+        let mut preamble_nudges = 0;
+        // Times in a row a Serika reply stopped early (output limit, or the stream died).
+        let mut cut_continues = 0;
+        // The last round's reply was cut off and this round picks it up mid-sentence.
+        // The UI then joins the two without the blank line it puts between rounds.
+        let mut continuing = false;
 
         for round in 1..=max_rounds {
             if request.cancel.is_cancelled() {
                 emit(&request.events, AgentEvent::Cancelled);
                 return Err(Error::Cancelled);
             }
-            emit(&request.events, AgentEvent::Status(format!("turn {round}")));
+            let round_status = if continuing {
+                format!("turn {round} continued")
+            } else {
+                format!("turn {round}")
+            };
+            continuing = false;
+            emit(&request.events, AgentEvent::Status(round_status));
             let stored = self.sessions.messages(&session_id)?;
             let brief = clip_chars(&context::brief(&project, &files, &changed), 12_000);
+            let shell_note = crate::shell::agent_note();
             let instructions = format!(
-                "{}{}{}\n\nPermission mode: {permission}.\n{brief}",
-                protocol::tool_instructions(),
+                "{}\n\n{shell_note}{}{}\n\nPermission mode: {permission}.\n{brief}",
+                protocol::tool_instructions_for(&model),
                 if is_child { String::new() } else { format!("\n\n{}", crate::subagents::instructions()) },
                 if extras.is_empty() { String::new() } else { format!("\n\n{extras}") }
             );
             let (history, message, message_images) =
                 pack_history(&stored, &instructions, self.config.max_context_chars);
-            let (reply, streamed_reasoning) = self
+            let (reply, streamed_reasoning, truncated) = match self
                 .complete(
                     &project,
                     &model,
@@ -139,11 +156,58 @@ impl Runtime {
                     &request.cancel,
                     &request.events,
                 )
-                .await?;
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) if !retried_model_error && retryable_model_error(&err) => {
+                    retried_model_error = true;
+                    // Whatever streamed before the failure is about to be written again.
+                    emit(&request.events, AgentEvent::RoundReset);
+                    emit(
+                        &request.events,
+                        AgentEvent::Status(format!("The model call failed. Trying again. {err}")),
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let (visible, inline_reasoning, calls) = extract_reasoning_and_tool_calls(&reply);
+            let named_call = calls.iter().any(|call| !call.name.is_empty());
+            // A cut reply is not a finished answer. Keep what arrived and ask
+            // the model to go on, instead of ending the turn on a half sentence.
+            // The "Continue:" prefix keeps this nudge out of the chat transcript.
+            if truncated && !named_call && !reply.trim().is_empty() && cut_continues < 4 {
+                cut_continues += 1;
+                let stored_text = if visible.is_empty() { &reply } else { &visible };
+                self.sessions.append_message_with_reasoning(
+                    &session_id,
+                    "assistant",
+                    stored_text,
+                    Some(&streamed_reasoning),
+                )?;
+                if !visible.is_empty() {
+                    emit(
+                        &request.events,
+                        AgentEvent::MessageCompleted { text: visible.clone() },
+                    );
+                }
+                self.sessions.append_message(
+                    &session_id,
+                    "user",
+                    "Continue:\nThe reply was cut off. Continue from the last word. Do not repeat what is already written. If a tool call was cut off, send that call again in full.",
+                )?;
+                emit(
+                    &request.events,
+                    AgentEvent::Status("The reply was cut off. Continuing it.".into()),
+                );
+                continuing = true;
+                continue;
+            }
+            cut_continues = 0;
             // A model that answers with nothing at all gets one more try before the turn ends.
             if reply.trim().is_empty() && calls.is_empty() && !retried_empty {
                 retried_empty = true;
+                emit(&request.events, AgentEvent::RoundReset);
                 emit(&request.events, AgentEvent::Status("Empty reply, asking again".into()));
                 continue;
             }
@@ -216,6 +280,35 @@ impl Runtime {
 
             if calls.is_empty() {
                 let stored_text = if visible.is_empty() { &reply } else { &visible };
+                // "Let me retry" with no tool call used to finish the turn. The work was
+                // still ahead, so send the model back in to do it.
+                if preamble_nudges < 2 && promises_to_act(stored_text) {
+                    preamble_nudges += 1;
+                    self.sessions.append_message_with_reasoning(
+                        &session_id,
+                        "assistant",
+                        stored_text,
+                        Some(&accumulated_reasoning),
+                    )?;
+                    if !visible.is_empty() {
+                        emit(
+                            &request.events,
+                            AgentEvent::MessageCompleted {
+                                text: visible.clone(),
+                            },
+                        );
+                    }
+                    self.sessions.append_message(
+                        &session_id,
+                        "user",
+                        continue_nudge(&model),
+                    )?;
+                    emit(
+                        &request.events,
+                        AgentEvent::Status("Continuing, the reply did not call a tool".into()),
+                    );
+                    continue;
+                }
                 self.sessions.append_message_with_reasoning(
                     &session_id,
                     "assistant",
@@ -244,10 +337,19 @@ impl Runtime {
                 });
             }
 
+            // Tool tokens are not sent back to the model. A later request that
+            // repeats <|tool_call:start|> is rejected, and the turn stops.
+            let transcript = protocol::sanitize_for_model("assistant", &reply);
+            if visible.is_empty() && calls.iter().any(|call| !call.name.is_empty()) {
+                emit(
+                    &request.events,
+                    AgentEvent::MessageChunk { text: transcript.clone() },
+                );
+            }
             self.sessions.append_message_with_reasoning(
                 &session_id,
                 "assistant",
-                &reply,
+                &transcript,
                 Some(&round_reasoning),
             )?;
             if !visible.is_empty() {
@@ -437,7 +539,7 @@ impl Runtime {
         message_images: &[String],
         cancel: &CancellationToken,
         events: &EventSender,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, bool)> {
         use crate::providers::{
             complete_anthropic, complete_gemini, complete_local, complete_openai, ProviderKind,
         };
@@ -483,7 +585,7 @@ impl Runtime {
                         },
                     )
                     .await?;
-                    return Ok((reply, reasoning_buf));
+                    return Ok((reply, reasoning_buf, false));
                 }
                 ProviderKind::OpenAi => {
                     let reply = complete_openai(
@@ -512,7 +614,7 @@ impl Runtime {
                         },
                     )
                     .await?;
-                    return Ok((reply, reasoning_buf));
+                    return Ok((reply, reasoning_buf, false));
                 }
                 ProviderKind::Anthropic => {
                     let reply = complete_anthropic(
@@ -541,7 +643,7 @@ impl Runtime {
                         },
                     )
                     .await?;
-                    return Ok((reply, reasoning_buf));
+                    return Ok((reply, reasoning_buf, false));
                 }
                 ProviderKind::Gemini => {
                     let reply = complete_gemini(
@@ -570,7 +672,7 @@ impl Runtime {
                         },
                     )
                     .await?;
-                    return Ok((reply, reasoning_buf));
+                    return Ok((reply, reasoning_buf, false));
                 }
                 ProviderKind::Serika => {}
             }
@@ -606,7 +708,7 @@ impl Runtime {
                     },
                 )
                 .await?;
-                return Ok((reply, reasoning_buf));
+                return Ok((reply, reasoning_buf, false));
             }
             return Err(Error::AuthRequired);
         };
@@ -621,6 +723,7 @@ impl Runtime {
                     message,
                     history,
                     message_images,
+                    self.config.stream,
                     cancel,
                     |chunk| {
                         emit(
@@ -647,7 +750,7 @@ impl Runtime {
                     session = refresh_session(&self.client, session).await?;
                     self.secrets.save(&session)?;
                 }
-                Ok(reply) => return Ok((reply, reasoning_buf)),
+                Ok(reply) => return Ok((reply.text, reasoning_buf, reply.truncated)),
                 Err(err) => return Err(err),
             }
         }
@@ -768,6 +871,39 @@ fn pack_history(
         });
     }
     (trim_history(turns, max_chars), current, current_images)
+}
+
+/// True when the reply announces more work and then stops, instead of doing it or
+/// asking the user something. "Let me know" is a finished answer, not a promise.
+fn retryable_model_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Message(_) | Error::Api { .. } | Error::Http(_) | Error::Io(_) | Error::Json(_)
+    )
+}
+
+fn continue_nudge(model: &str) -> &'static str {
+    if protocol::prefers_native_tools(model) {
+        "Continue:\nNothing ran. Send the tool call in this reply. Replace the sample tool and the sample path with the ones this task needs:\n\n<|tool_call:start|>read_file\n<|tool_arg:start|>path<|tool_arg:value|>src/lib.rs<|tool_arg:end|>\n<|tool_call:end|>"
+    } else {
+        "Continue:\nNothing ran. Send the tool call in this reply. Replace the sample tool and the sample path with the ones this task needs. Put a real line break before the closing fence:\n\n```serika-tool\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/lib.rs\"}}\n```"
+    }
+}
+
+fn promises_to_act(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.chars().count() > 900 {
+        return false;
+    }
+    if trimmed.ends_with(':') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase().replace("let me know", "");
+    lower.contains("let me ")
+        || lower.contains("i'll ")
+        || lower.contains("i will ")
+        || lower.contains("i'm going to")
+        || lower.contains("i am going to")
 }
 
 fn format_result(name: &str, outcome: &ToolOutcome) -> String {
@@ -1006,5 +1142,92 @@ mod tests {
         let saved = secrets.load().unwrap().unwrap();
         assert_eq!(saved.token, "fresh-token");
         assert_eq!(saved.refresh_token, "fresh-refresh");
+    }
+
+    #[test]
+    fn a_promise_is_not_a_finished_answer() {
+        assert!(promises_to_act("The tool block got cut off. Let me retry it."));
+        assert!(promises_to_act("I'll split the HTML into two writes. First the head and body:"));
+        assert!(promises_to_act(
+            "The tool works. The issue was the length. Let me append the rest of the content in chunks.\n\nLet me append the script part to the existing file:"
+        ));
+        assert!(!promises_to_act("Which do you prefer?"));
+        assert!(!promises_to_act("Wrote index.html. Drag to rotate the fish."));
+        assert!(!promises_to_act("Wrote index.html. Let me know if you want a different color."));
+    }
+
+    #[tokio::test]
+    async fn a_promise_without_a_tool_does_not_end_the_turn() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let (base, _task) = crate::testsupport::spawn(move |request| {
+            if request.path.ends_with("/api/chat/usage") {
+                return crate::testsupport::Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: r#"{"totalMessages":1,"dailyMessages":1,"plan":{"tier":{"key":"free","name":"Free"},"weekly":{"limit":10000,"used":1,"remaining":9999}}}"#.into(),
+                };
+            }
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            let content = match n {
+                0 => "The tool block got cut off. Let me retry it.",
+                1 => "```serika-tool\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"hello.txt\",\"content\":\"hello from the retry\\n\"}}\n```",
+                _ => "Wrote hello.txt.",
+            };
+            crate::testsupport::Response {
+                status: 200,
+                content_type: "text/event-stream",
+                body: format!(
+                    "data: {{\"content\":{}}}\n\ndata: [DONE]\n\n",
+                    serde_json::to_string(content).unwrap()
+                ),
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(dir.path().join("home")).unwrap();
+        let mut config = crate::config::Config::default();
+        config.api_base_url = base.clone();
+        config.accounts_base_url = base;
+        config.model = Some("upstage/solar-mini4".into());
+        let secrets = Arc::new(MemoryStore::new());
+        secrets
+            .save(&StoredSession {
+                token: "test-token".into(),
+                refresh_token: "test-refresh".into(),
+                user_id: "u".into(),
+                username: "noa".into(),
+                email: "noa@example.com".into(),
+                is_premium: false,
+            })
+            .unwrap();
+        let runtime = Runtime::open_with(RuntimeOptions {
+            paths,
+            config,
+            secrets,
+        })
+        .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = runtime
+            .run_task(TaskRequest {
+                project: dir.path().to_path_buf(),
+                prompt: "make a file".into(),
+                session_id: None,
+                model: None,
+                permission: Some(PermissionMode::Full),
+                yes: true,
+                events: tx,
+                cancel: CancellationToken::new(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(outcome.finished);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hello.txt")).unwrap(),
+            "hello from the retry\n"
+        );
+        assert!(hits.load(Ordering::SeqCst) >= 3);
     }
 }

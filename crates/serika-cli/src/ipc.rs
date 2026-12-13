@@ -1160,7 +1160,7 @@ fn spawn_chat(host: Arc<Host>, params: &Value) -> Result<String, String> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let forward = host.clone();
     let forward_id = run_id.clone();
-    tokio::spawn(async move {
+    let forwarder = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             let Some(mut value) = event_json(event) else { continue };
             value["runId"] = json!(forward_id);
@@ -1215,6 +1215,11 @@ fn spawn_chat(host: Arc<Host>, params: &Value) -> Result<String, String> {
     let result_id = run_id.clone();
     tokio::spawn(async move {
         let outcome = host.runtime.run_task(request).await;
+        // Every chunk the agent sent must reach the app before the result line. Otherwise the
+        // app closes the bubble first and the last words of the reply arrive for a run it has
+        // already forgotten. The task's sender is gone now; a helper that still holds a clone
+        // gets a moment, not forever.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), forwarder).await;
         let run = host.runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
         let session = run.and_then(|r| r.session_id);
         match outcome {
@@ -1256,6 +1261,7 @@ fn event_json(event: AgentEvent) -> Option<Value> {
         AgentEvent::Status(text) => json!({"event": "status", "text": text}),
         AgentEvent::MessageChunk { text } => json!({"event": "chunk", "text": text}),
         AgentEvent::ReasoningChunk { text } => json!({"event": "reasoning", "text": text}),
+        AgentEvent::RoundReset => json!({"event": "reset"}),
         AgentEvent::ToolRequested { id, name, arguments } => json!({
             "event": "tool", "phase": "requested", "id": id, "name": name, "arguments": arguments
         }),
@@ -1640,8 +1646,11 @@ fn open_session(host: &Host, id: &str) -> Result<Value, String> {
 fn build_turns(messages: &[StoredMessage], tools: &[ToolRun]) -> Vec<Value> {
     let mut turns: Vec<Value> = Vec::new();
     let mut last_model: Option<String> = None;
+    // Per assistant turn: how long the visible reply was after each model message.
+    // A tool call sits at that length, which is where it ran.
+    let mut marks: Vec<Vec<(i64, i64)>> = Vec::new();
     for message in messages {
-        if message.role == "user" && message.content.starts_with("Tool results:\n") {
+        if serika_runtime::sessions::is_tool_result(&message.role, &message.content) {
             continue;
         }
         if message.role == "assistant" {
@@ -1653,6 +1662,9 @@ fn build_turns(messages: &[StoredMessage], tools: &[ToolRun]) -> Vec<Value> {
             {
                 join_field(last, "content", visible.trim());
                 join_field(last, "reasoning", reasoning.trim());
+                if let Some(slot) = marks.last_mut() {
+                    slot.push((message.created_at, content_units(last)));
+                }
                 continue;
             }
             // A reply from a different model than the previous one marks a switch.
@@ -1671,6 +1683,7 @@ fn build_turns(messages: &[StoredMessage], tools: &[ToolRun]) -> Vec<Value> {
                 "model": message.model.clone().unwrap_or_default(),
                 "tools": [],
             }));
+            marks.push(vec![(message.created_at, utf16_len(visible.trim()))]);
         } else {
             let files = attachments::parse_json(message.attachments.as_deref());
             turns.push(json!({
@@ -1682,23 +1695,52 @@ fn build_turns(messages: &[StoredMessage], tools: &[ToolRun]) -> Vec<Value> {
         }
     }
     for tool in tools {
-        let owner = turns.iter_mut().rev().find(|turn| {
+        let owner_at = turns.iter().rposition(|turn| {
             turn.get("role").and_then(|r| r.as_str()) == Some("assistant")
                 && turn.get("createdAt").and_then(|t| t.as_i64()).unwrap_or(0) <= tool.created_at
         });
-        if let Some(turn) = owner {
-            if let Some(list) = turn.get_mut("tools").and_then(|t| t.as_array_mut()) {
-                list.push(json!({
-                    "name": tool.name,
-                    "state": if tool.ok { "ok" } else { "failed" },
-                    "summary": tool_detail(&tool.arguments),
-                    "result": first_line(&tool.output),
-                    "output": clip(&tool.output, 6000),
-                }));
-            }
+        let Some(pos) = owner_at else {
+            continue;
+        };
+        let assistant_index = turns
+            .iter()
+            .take(pos + 1)
+            .filter(|turn| turn.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+            .count()
+            .saturating_sub(1);
+        let at = marks
+            .get(assistant_index)
+            .and_then(|slot| {
+                slot.iter()
+                    .rev()
+                    .find(|(created, _)| *created <= tool.created_at)
+                    .map(|(_, units)| *units)
+            })
+            .unwrap_or(0);
+        if let Some(list) = turns[pos].get_mut("tools").and_then(|t| t.as_array_mut()) {
+            list.push(json!({
+                "name": tool.name,
+                "state": if tool.ok { "ok" } else { "failed" },
+                "summary": tool_detail(&tool.arguments),
+                "result": first_line(&tool.output),
+                "output": clip(&tool.output, 6000),
+                "at": at,
+            }));
         }
     }
     turns
+}
+
+/// UTF-16 code units, matching `QString::size` so a tool lands on the same character the desktop counted.
+fn utf16_len(text: &str) -> i64 {
+    i64::try_from(text.encode_utf16().count()).unwrap_or(i64::MAX)
+}
+
+fn content_units(turn: &Value) -> i64 {
+    turn.get("content")
+        .and_then(|value| value.as_str())
+        .map(utf16_len)
+        .unwrap_or(0)
 }
 
 fn join_field(turn: &mut Value, field: &str, addition: &str) {

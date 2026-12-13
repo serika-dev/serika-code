@@ -34,7 +34,8 @@ Item {
         asynchronous: true
         smooth: true
         sourceSize: Qt.size(root.size * 3, root.size * 3)
-        visible: false
+        // The software renderer (--software) has no shader effects: show it uncropped.
+        visible: GraphicsInfo.api === GraphicsInfo.Software && status === Image.Ready
     }
     Rectangle {
         id: mask
@@ -48,6 +49,6 @@ Item {
         source: picture
         maskEnabled: true
         maskSource: mask
-        visible: picture.status === Image.Ready
+        visible: picture.status === Image.Ready && GraphicsInfo.api !== GraphicsInfo.Software
     }
 }

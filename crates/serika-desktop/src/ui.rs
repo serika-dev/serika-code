@@ -1952,6 +1952,10 @@ impl SerikaApp {
                 AgentEvent::Status(text) => self.status = text,
                 AgentEvent::ReasoningChunk { text } => self.streaming_reasoning.push_str(&text),
                 AgentEvent::MessageChunk { text } => self.streaming_reply.push_str(&text),
+                AgentEvent::RoundReset => {
+                    self.streaming_reply.clear();
+                    self.streaming_reasoning.clear();
+                }
                 AgentEvent::MessageCompleted { .. } => {
                     self.streaming_reply.clear();
                     self.streaming_reasoning.clear();

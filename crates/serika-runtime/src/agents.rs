@@ -6,7 +6,7 @@
 //! and keeps the conversation in Serika's history. Nothing is billed through Serika for
 //! these runs; the provider's own limits apply and are shown next to the account.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -221,6 +221,134 @@ pub fn parse_claude_models(models: &Value) -> Vec<AgentModel> {
         .collect()
 }
 
+/// True when the list is only Claude Code's compiled lineup. That is what `initialize`
+/// returns before the account catalog has loaded, and it leaves out Mythos and older models.
+fn claude_list_is_builtin_only(models: &[AgentModel]) -> bool {
+    !models.is_empty()
+        && models.iter().all(|model| {
+            let value = model_value(&model.id);
+            matches!(value, "default" | "best" | "opus" | "sonnet" | "haiku" | "fable" | "opusplan")
+                || value.ends_with("[1m]")
+        })
+}
+
+fn model_value(id: &str) -> &str {
+    id.split_once('/').map(|(_, rest)| rest).unwrap_or(id)
+}
+
+/// Model ids an `initialize` models array already stands for.
+fn covered_initialize_ids(models: &Value) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Some(list) = models.as_array() else { return ids };
+    for item in list {
+        for key in ["value", "resolvedModel"] {
+            let Some(id) = item.get(key).and_then(|v| v.as_str()) else { continue };
+            let id = id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            ids.insert(id.to_string());
+            if let Some(base) = id.strip_suffix("[1m]") {
+                ids.insert(base.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// Add models from Claude Code's served account catalog that `initialize` left out.
+///
+/// The catalog is what `/model` shows once it has loaded: the current lineup, older
+/// models, and access-gated ones such as Mythos. An alias or a `[1m]` row already
+/// covers its full id, so those are not added twice.
+pub fn merge_claude_served_catalog(
+    mut models: Vec<AgentModel>,
+    initialize_models: &Value,
+    catalog_file: &Value,
+) -> Vec<AgentModel> {
+    let Some(config) = catalog_file.pointer("/catalog/config") else { return models };
+    let Some(rows) = config.get("models").and_then(|v| v.as_array()) else { return models };
+    let mut aliases = HashMap::new();
+    if let Some(targets) = config.get("provider_alias_targets").and_then(|v| v.as_object()) {
+        for (alias, spec) in targets {
+            if let Some(id) = spec.get("default").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                aliases.insert(alias.clone(), id.to_string());
+            }
+        }
+    }
+    let mut covered = covered_initialize_ids(initialize_models);
+    for model in &models {
+        let value = model_value(&model.id);
+        if let Some(target) = aliases.get(value) {
+            covered.insert(target.clone());
+        }
+        if let Some(base) = value.strip_suffix("[1m]") {
+            covered.insert(base.to_string());
+        }
+    }
+    for row in rows {
+        let Some(id) = row.get("id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if covered.contains(id) {
+            continue;
+        }
+        let efforts = row
+            .pointer("/runtime/effort_levels")
+            .and_then(|v| v.as_array())
+            .map(|levels| levels.iter().filter_map(|l| l.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        models.push(AgentModel {
+            id: format!("claude-code/{id}"),
+            name: row
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string(),
+            description: row
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            provider: Some("claude-code".to_string()),
+            is_default: false,
+            efforts,
+            default_effort: row.pointer("/runtime/default_effort").and_then(|v| v.as_str()).map(str::to_string),
+        });
+        covered.insert(id.to_string());
+    }
+    models
+}
+
+/// The newest Claude Code served catalog (`*-cc.json`) under this config directory.
+fn load_served_catalog(home: &Path) -> Option<Value> {
+    let dir = home.join("cache").join("model-catalog");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.ends_with("-cc.json") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
+        if best.as_ref().map(|(time, _)| modified > *time).unwrap_or(true) {
+            best = Some((modified, path));
+        }
+    }
+    let text = std::fs::read_to_string(best?.1).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn claude_home(config: &Config) -> Option<PathBuf> {
+    if let Some(dir) = config.claude_config_dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    dirs::home_dir().map(|home| home.join(".claude"))
+}
+
 /// Map the `data` array of Codex app-server's `model/list` response.
 pub fn parse_codex_models(data: &Value) -> Vec<AgentModel> {
     let Some(list) = data.as_array() else { return Vec::new() };
@@ -315,8 +443,56 @@ async fn ask_json_lines(
     }
 }
 
+/// Send one `initialize` and return the matching control response.
+async fn read_claude_initialize(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stdin: &mut tokio::process::ChildStdin,
+    id: &str,
+    wait: Duration,
+) -> Result<Value> {
+    let request = serde_json::json!({
+        "type": "control_request",
+        "request_id": id,
+        "request": {"subtype": "initialize"}
+    });
+    stdin.write_all(format!("{request}\n").as_bytes()).await?;
+    stdin.flush().await?;
+    let found = tokio::time::timeout(wait, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+            if value.get("type").and_then(|t| t.as_str()) != Some("control_response") {
+                continue;
+            }
+            if value.pointer("/response/request_id").and_then(|v| v.as_str()) == Some(id) {
+                return Some(value);
+            }
+        }
+        None
+    })
+    .await;
+    match found {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(Error::msg("the CLI closed before it answered")),
+        Err(_) => Err(Error::msg("the CLI did not answer in time")),
+    }
+}
+
+fn initialize_models(reply: &Value) -> Result<(Vec<AgentModel>, Value)> {
+    let body = reply.get("response").cloned().unwrap_or(Value::Null);
+    if body.get("subtype").and_then(|s| s.as_str()) == Some("error") {
+        let message = body.get("error").and_then(|e| e.as_str()).unwrap_or("initialize failed");
+        return Err(Error::msg(message.to_string()));
+    }
+    let raw = body.pointer("/response/models").cloned().unwrap_or(Value::Null);
+    Ok((parse_claude_models(&raw), raw))
+}
+
 /// Ask Claude Code which models this login can use. The `initialize` handshake sends no prompt,
 /// so it costs nothing.
+///
+/// The first answer is often only the built-in lineup. Mythos and older models arrive with the
+/// account catalog, which can still be loading, so a short list is asked for again and then
+/// filled in from the catalog Claude Code saved for this login.
 async fn discover_claude_models(binary: &Path, config: &Config) -> Result<Vec<AgentModel>> {
     let mut command = command_for(binary);
     command.args([
@@ -330,25 +506,42 @@ async fn discover_claude_models(binary: &Path, config: &Config) -> Result<Vec<Ag
     if let Some(dir) = &config.claude_config_dir {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let request = serde_json::json!({
-        "type": "control_request",
-        "request_id": "serika_models",
-        "request": {"subtype": "initialize"}
-    });
-    let reply = ask_json_lines(command, &[request], Duration::from_secs(25), |v| {
-        v.get("type").and_then(|t| t.as_str()) == Some("control_response")
-    })
-    .await?;
-    let body = reply.get("response").cloned().unwrap_or(Value::Null);
-    if body.get("subtype").and_then(|s| s.as_str()) == Some("error") {
-        let message = body.get("error").and_then(|e| e.as_str()).unwrap_or("initialize failed");
-        return Err(Error::msg(message.to_string()));
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .current_dir(std::env::temp_dir());
+    let mut child = command.spawn()?;
+    let outcome = async {
+        let mut stdin = child.stdin.take().ok_or_else(|| Error::msg("no stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| Error::msg("no stdout"))?;
+        let mut lines = BufReader::new(stdout).lines();
+        let reply = read_claude_initialize(&mut lines, &mut stdin, "serika_models", Duration::from_secs(25)).await?;
+        let (mut models, mut raw) = initialize_models(&reply)?;
+        // The compiled lineup comes back before the account catalog. Give the refresh a moment
+        // and ask again; the second answer is the one /model would show.
+        if claude_list_is_builtin_only(&models) {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            if let Ok(again) = read_claude_initialize(&mut lines, &mut stdin, "serika_models_2", Duration::from_secs(12)).await {
+                if let Ok((second, second_raw)) = initialize_models(&again) {
+                    if !claude_list_is_builtin_only(&second) || second.len() > models.len() {
+                        models = second;
+                        raw = second_raw;
+                    }
+                }
+            }
+        }
+        if let Some(catalog) = claude_home(config).as_deref().and_then(load_served_catalog) {
+            models = merge_claude_served_catalog(models, &raw, &catalog);
+        }
+        if models.is_empty() {
+            return Err(Error::msg("Claude Code listed no models"));
+        }
+        Ok(models)
     }
-    let models = parse_claude_models(body.pointer("/response/models").unwrap_or(&Value::Null));
-    if models.is_empty() {
-        return Err(Error::msg("Claude Code listed no models"));
-    }
-    Ok(models)
+    .await;
+    let _ = child.kill().await;
+    outcome
 }
 
 /// Ask `codex app-server` for its model list over JSON-RPC, the way T3 Code does.
@@ -1660,6 +1853,63 @@ mod tests {
         assert_eq!(list[1].id, "claude-code/claude-haiku-4-5-20251001");
         assert_eq!(list[1].name, "Haiku 4.5");
         assert!(list[1].efforts.is_empty());
+    }
+
+    #[test]
+    fn builtin_lineup_is_not_the_full_catalog() {
+        let models = parse_claude_models(&serde_json::json!([
+            {"value":"default","displayName":"Default (recommended)"},
+            {"value":"opus","displayName":"Opus"},
+            {"value":"claude-fable-5-2[1m]","displayName":"Fable"},
+            {"value":"sonnet","displayName":"Sonnet"},
+            {"value":"haiku","displayName":"Haiku"}
+        ]));
+        assert!(claude_list_is_builtin_only(&models));
+        let full = parse_claude_models(&serde_json::json!([
+            {"value":"opus","displayName":"Opus 5.5"},
+            {"value":"claude-mythos-5-2","displayName":"Mythos 5.2"}
+        ]));
+        assert!(!claude_list_is_builtin_only(&full));
+    }
+
+    #[test]
+    fn served_catalog_adds_mythos_and_older_models() {
+        let raw = serde_json::json!([
+            {"value":"default","displayName":"Default (recommended)","description":"Mythos 5.2"},
+            {"value":"opus","displayName":"Opus","resolvedModel":"claude-opus-5-5"},
+            {"value":"claude-fable-5-2[1m]","displayName":"Fable"},
+            {"value":"sonnet","displayName":"Sonnet"},
+            {"value":"haiku","displayName":"Haiku"}
+        ]);
+        let models = parse_claude_models(&raw);
+        let catalog = serde_json::json!({
+            "catalog": {"config": {
+                "models": [
+                    {"id":"claude-opus-5-5","name":"Opus 5.5","description":"For complex work","section":"main","runtime":{"effort_levels":["low","high"],"default_effort":"high"}},
+                    {"id":"claude-fable-5-2","name":"Fable 5.2","description":"Toughest","section":"main"},
+                    {"id":"claude-mythos-5-2","name":"Mythos 5.2","description":"","section":"overflow","early_access":true,"runtime":{"effort_levels":["low","medium","high"],"default_effort":"medium"}},
+                    {"id":"claude-opus-4-6","name":"Opus 4.6","description":"Previous Opus","section":"overflow","runtime":{"effort_levels":["low","max"]}}
+                ],
+                "provider_alias_targets": {
+                    "opus": {"default": "claude-opus-5-5"},
+                    "sonnet": {"default": "claude-sonnet-5-5"},
+                    "haiku": {"default": "claude-haiku-5-5"},
+                    "fable": {"default": "claude-fable-5-2"}
+                }
+            }}
+        });
+        let merged = merge_claude_served_catalog(models, &raw, &catalog);
+        let ids: Vec<&str> = merged.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"claude-code/opus"));
+        assert!(!ids.contains(&"claude-code/claude-opus-5-5"), "the opus alias already covers it");
+        assert!(!ids.contains(&"claude-code/claude-fable-5-2"), "the [1m] row already covers it");
+        assert!(ids.contains(&"claude-code/claude-mythos-5-2"));
+        assert!(ids.contains(&"claude-code/claude-opus-4-6"));
+        let mythos = merged.iter().find(|m| m.id == "claude-code/claude-mythos-5-2").unwrap();
+        assert_eq!(mythos.name, "Mythos 5.2");
+        assert_eq!(mythos.description, None);
+        assert_eq!(mythos.efforts, vec!["low", "medium", "high"]);
+        assert_eq!(mythos.default_effort.as_deref(), Some("medium"));
     }
 
     #[test]

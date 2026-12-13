@@ -10,3 +10,12 @@ Categories=Development;IDE;
 Keywords=ai;agent;code;chat;claude;codex;git;
 StartupWMClass=serika-code
 StartupNotify=true
+Actions=software;x11;
+
+[Desktop Action software]
+Name=Open without GPU drawing
+Exec=serika-code --software
+
+[Desktop Action x11]
+Name=Open on X11 (XWayland)
+Exec=serika-code --x11
