@@ -4,6 +4,8 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
 ### Added
 - Agents can search the web with `web_search`. It uses [OpenSERP](https://github.com/karust/openserp):
   a local server on port 7000, the `openserp` program on PATH, or a copy Serika downloads
