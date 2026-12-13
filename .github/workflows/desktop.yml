@@ -38,7 +38,8 @@ jobs:
 
       - name: Install Qt (LLVM MinGW)
         id: qt_win
-        # A Qt mirror sometimes serves a corrupt archive (checksum error). Try once more.
+        # download.qt.io hands out a random mirror, and some serve corrupt archives (checksum
+        # errors that failed the v0.2.2 Windows build). Use a known mirror, then another.
         continue-on-error: true
         uses: jurplel/install-qt-action@v4
         with:
@@ -49,6 +50,7 @@ jobs:
           dir: ${{ runner.temp }}
           tools: 'tools_llvm_mingw1706,qt.tools.win64_llvm_mingw1706 tools_ninja'
           cache: true
+          extra: '--base https://qt.mirror.constant.com/'
 
       - name: Install Qt (LLVM MinGW, retry)
         if: steps.qt_win.outcome == 'failure'
@@ -61,6 +63,7 @@ jobs:
           dir: ${{ runner.temp }}
           tools: 'tools_llvm_mingw1706,qt.tools.win64_llvm_mingw1706 tools_ninja'
           cache: false
+          extra: '--base https://mirrors.ocf.berkeley.edu/qt/'
 
       - name: Install Inno Setup and Pillow
         shell: pwsh
@@ -116,7 +119,8 @@ jobs:
 
       - name: Install Qt
         id: qt_linux
-        # A Qt mirror sometimes serves a corrupt archive (checksum error). Try once more.
+        # download.qt.io hands out a random mirror, and some serve corrupt archives (checksum
+        # errors that failed the v0.2.2 Windows build). Use a known mirror, then another.
         continue-on-error: true
         uses: jurplel/install-qt-action@v4
         with:
@@ -125,6 +129,7 @@ jobs:
           target: desktop
           arch: linux_gcc_64
           cache: true
+          extra: '--base https://qt.mirror.constant.com/'
 
       - name: Install Qt (retry)
         if: steps.qt_linux.outcome == 'failure'
@@ -135,6 +140,7 @@ jobs:
           target: desktop
           arch: linux_gcc_64
           cache: false
+          extra: '--base https://mirrors.ocf.berkeley.edu/qt/'
 
       - name: Package
         run: bash packaging/linux/build.sh target/release/serika
