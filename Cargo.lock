@@ -3598,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "serika-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "crossterm",
@@ -3616,7 +3616,7 @@ dependencies = [
 
 [[package]]
 name = "serika-desktop"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "eframe",
  "image",
@@ -3629,7 +3629,7 @@ dependencies = [
 
 [[package]]
 name = "serika-runtime"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "dirs",

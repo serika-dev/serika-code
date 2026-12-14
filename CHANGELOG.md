@@ -4,6 +4,8 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-14
+
 ### Added
 - **Project picker.** Adding or opening a project opens an in-app picker instead of the
   system folder dialog: search with the keyboard, recent projects with their branch and when
