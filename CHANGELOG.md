@@ -4,6 +4,8 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-14
+
 ### Added
 - **Serika Code for macOS.** A universal (Apple silicon and Intel) app in a `.dmg`, with a
   native window frame, menu bar and ⌘ shortcuts. It is not notarized yet: the first time,
