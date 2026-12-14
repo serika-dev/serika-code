@@ -18,6 +18,9 @@ All notable changes to Serika Code are documented in this file.
   line numbers so the model can correct itself.
 
 ### Fixed
+- Model changes made on Serika (new, removed or renamed models) show up without restarting
+  the app. The list is fetched again when the model picker opens, when the window comes back
+  to the front, and every few minutes; before, it was only loaded once at start.
 - Stopping a command (or exiting) ends the programs it started too. A dev server used to keep
   running after Stop. On Windows every command also runs in a job object, so nothing it
   started outlives Serika even after a crash.

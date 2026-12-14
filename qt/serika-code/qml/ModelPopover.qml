@@ -58,7 +58,7 @@ Popover {
     padding: 0
     radius: 16
 
-    onOpened: { now = Date.now(); query.text = ""; query.forceActiveFocus() }
+    onOpened: { now = Date.now(); query.text = ""; query.forceActiveFocus(); ipc.refreshModels() }
 
     contentItem: ColumnLayout {
         spacing: 0

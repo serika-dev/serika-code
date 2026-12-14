@@ -69,6 +69,15 @@ IpcClient::IpcClient(bool demo, QObject *parent) : QObject(parent), m_demo(demo)
     });
     m_queueTimer.setSingleShot(true);
     connect(&m_queueTimer, &QTimer::timeout, this, &IpcClient::resumeQueue);
+    // Model lists change on the server (staff edits, new models). Fetch again every few
+    // minutes, and when the window comes back to the front after a while.
+    m_modelsTimer.setInterval(5 * 60 * 1000);
+    connect(&m_modelsTimer, &QTimer::timeout, this, [this] { refreshModels(60 * 1000); });
+    m_modelsTimer.start();
+    connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive)
+            refreshModels(60 * 1000);
+    });
     // Never hold the window on the splash for slow lists: after this, open with what is there.
     m_startupGrace.setSingleShot(true);
     m_startupGrace.setInterval(1500);
@@ -1099,7 +1108,18 @@ void IpcClient::logout() {
     request(QStringLiteral("auth.logout"), {}, QStringLiteral("auth.logout"));
 }
 
+void IpcClient::refreshModels(int minAgeMs) {
+    if (m_demo || !m_signedIn || m_process.state() != QProcess::Running)
+        return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - m_modelsFetchedAt < minAgeMs)
+        return;
+    m_modelsFetchedAt = now;
+    request(QStringLiteral("models"), {{QStringLiteral("fresh"), true}}, QStringLiteral("models"));
+}
+
 void IpcClient::refresh() {
+    m_modelsFetchedAt = QDateTime::currentMSecsSinceEpoch();
     if (!m_workspaceReady && m_process.state() == QProcess::Running) {
         m_startupWaiting.insert(QStringLiteral("models"));
         m_startupWaiting.insert(QStringLiteral("sessions"));

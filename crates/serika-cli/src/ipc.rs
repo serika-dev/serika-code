@@ -238,7 +238,14 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
         // Answer from the last list at once; a fresh one follows as a "models" event.
         "models" => {
             let cache = runtime.paths.data_dir.join("models-cache.json");
-            let cached = std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            // `fresh`: the app is re-checking (picker opened, window refocused, timer); skip the
+            // saved list so a model changed on the server shows up now.
+            let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+            let cached = if fresh {
+                None
+            } else {
+                std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            };
             match cached {
                 Some(mut value) => {
                     let config = Config::load_or_create(&runtime.paths).unwrap_or_else(|_| runtime.config.clone());

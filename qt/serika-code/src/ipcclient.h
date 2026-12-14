@@ -219,6 +219,9 @@ public:
     Q_INVOKABLE void consumeMagicLink(const QString &token, const QString &twoFactor);
     Q_INVOKABLE void logout();
     Q_INVOKABLE void refresh();
+    // Ask Serika for the model list again, straight from the server (models edited in the
+    // staff dashboard show up without a restart). Skipped if it was fetched within `minAgeMs`.
+    Q_INVOKABLE void refreshModels(int minAgeMs = 20000);
     Q_INVOKABLE void send(const QString &prompt);
     Q_INVOKABLE void addAttachments(const QList<QUrl> &urls);
     Q_INVOKABLE bool pasteAttachments();
@@ -516,6 +519,8 @@ private:
     bool m_queuePaused = false;
     qint64 m_queueResumeAt = 0;
     QTimer m_queueTimer;
+    QTimer m_modelsTimer;            // re-fetches the model list while the app is open
+    qint64 m_modelsFetchedAt = 0;    // ms since epoch of the last request for a fresh list
     bool m_sendNowPending = false;
     QString m_turnAction;
     void startSend(const QString &prompt, const QVariantList &attachments);
