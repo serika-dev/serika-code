@@ -32,6 +32,17 @@ set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Quick QuickControls2 Network)
 
+# Recent macOS SDKs no longer ship the long-deprecated AGL framework, but Qt 6.8's OpenGL
+# wrapper still asks for it, so linking fails with "framework 'AGL' not found". Nothing here
+# uses AGL; drop it from the wrapper's link list.
+if(APPLE AND TARGET WrapOpenGL::WrapOpenGL)
+    get_target_property(_serika_gl_libs WrapOpenGL::WrapOpenGL INTERFACE_LINK_LIBRARIES)
+    if(_serika_gl_libs)
+        list(FILTER _serika_gl_libs EXCLUDE REGEX "AGL")
+        set_target_properties(WrapOpenGL::WrapOpenGL PROPERTIES INTERFACE_LINK_LIBRARIES "${_serika_gl_libs}")
+    endif()
+endif()
+
 qt_standard_project_setup(REQUIRES 6.5)
 
 file(GLOB SERIKA_QML RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS qml/*.qml)
