@@ -16,8 +16,15 @@ Popover {
     readonly property var rows: {
         const q = query.text.trim().toLowerCase()
         const serikaLimit = pop.serikaLimit
+        // Every word must appear somewhere (name, provider or id), in any order, and
+        // punctuation does not matter: "astra 6.3", "gpt astra" and "gpt-6.3" all find GPT Astra 6.3.
+        const loose = function (s) { return s.replace(/[-_.\/:]+/g, " ") }
+        const words = q.length > 0 ? q.split(/\s+/) : []
         const match = function (m) {
-            return !q || ((m.name || "") + " " + (m.provider || "") + " " + m.id).toLowerCase().indexOf(q) >= 0
+            if (words.length === 0) return true
+            const hay = ((m.name || "") + " " + (m.provider || "") + " " + m.id).toLowerCase()
+            const hayLoose = loose(hay)
+            return words.every(function (w) { return hay.indexOf(w) >= 0 || hayLoose.indexOf(loose(w).trim()) >= 0 })
         }
         const out = []
         const free = ipc.freeModels.filter(match)
@@ -54,7 +61,8 @@ Popover {
     }
 
     width: 340
-    height: Math.min(520, 60 + list.contentHeight)
+    // With no rows the list is empty; keep room for the "no models" line instead of clipping it.
+    height: Math.min(520, 60 + (rows.length === 0 ? 72 : list.contentHeight))
     padding: 0
     radius: 16
 
@@ -117,6 +125,9 @@ Popover {
             Text {
                 visible: pop.rows.length === 0
                 anchors.centerIn: parent
+                width: parent.width - 32
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
                 text: ipc.freeModels.length + ipc.premiumModels.length === 0 ? pop.t("NoModels") : pop.t("NoModelsMatch", { q: query.text })
                 color: Theme.textDim
                 font.family: Theme.sans

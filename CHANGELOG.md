@@ -18,6 +18,9 @@ All notable changes to Serika Code are documented in this file.
   line numbers so the model can correct itself.
 
 ### Fixed
+- Every enabled Serika model is offered, including ones limited to serika.dev (GPT Astra
+  6.3 was missing). Model search matches each word anywhere and ignores punctuation
+  ("astra 6.3", "gpt astra"), and "No models match" is no longer cut off.
 - Model changes made on Serika (new, removed or renamed models) show up without restarting
   the app. The list is fetched again when the model picker opens, when the window comes back
   to the front, and every few minutes; before, it was only loaded once at start.
