@@ -460,7 +460,7 @@ pub fn instructions(tools: &[AgentTool]) -> String {
     if tools.is_empty() {
         return String::new();
     }
-    let mut out = String::from("MCP tools (from the user's MCP servers; call them like any other tool, arguments as JSON):\n");
+    let mut out = String::from("MCP tools (from the user's MCP servers). Call them like any other tool, one tag per argument; an argument that is an object or a list is written as JSON inside its tag. Argument schemas:\n");
     let mut used = out.len();
     for tool in tools {
         let schema = tool.tool.input_schema.get("properties").cloned().unwrap_or_else(|| json!({}));

@@ -1,21 +1,24 @@
-mod tui;
 mod chat;
+mod complete;
 mod editor;
 mod highlight;
 mod ipc;
+mod markdown;
+mod render;
+mod run;
+mod style;
+mod tui;
+mod turn;
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use serika_runtime::{
-    AgentEvent, Error, LoginOutcome, PermissionMode, Runtime, TaskRequest,
-};
-use tokio_util::sync::CancellationToken;
+use serika_runtime::{Error, LoginOutcome, PermissionMode, Runtime};
 use zeroize::Zeroize;
 
-use crate::tui::{Term, TurnRenderer};
+use crate::style::{s_amber, s_green, s_soft, Line, Style};
+use crate::tui::Term;
 
 #[derive(Parser)]
 #[command(
@@ -48,7 +51,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Interactive Codex-style session in the current project.
+    /// Interactive session in the current project.
     Chat,
     /// Run one task and exit.
     Run { prompt: Vec<String> },
@@ -154,9 +157,7 @@ enum GitCommand {
         all: bool,
     },
     /// Create an isolated git worktree for a branch.
-    Worktree {
-        branch: String,
-    },
+    Worktree { branch: String },
     /// Push current branch to remote.
     Push,
     /// Pull latest changes (`--ff-only`).
@@ -195,7 +196,7 @@ async fn main() {
     let code = match dispatch(runtime, cli, &term).await {
         Ok(code) => code,
         Err(err) => {
-            tui::error_line(&term, &format!("serika: {err}"));
+            term.eprint(&[render::error(&format!("serika: {err}"))]);
             err.exit_code()
         }
     };
@@ -212,13 +213,11 @@ async fn dispatch(runtime: Runtime, cli: Cli, term: &Term) -> serika_runtime::Re
         None => None,
     };
     match cli.command {
-        None => repl(&runtime, &project, cli.model, permission, cli.yes, cli.session, term).await,
-        Some(Commands::Chat) => repl(&runtime, &project, cli.model, permission, cli.yes, cli.session, term).await,
-        Some(Commands::Run { prompt }) => {
-            run_once(&runtime, &project, &prompt.join(" "), cli.model, permission, cli.yes, cli.session, term).await
-        }
-        Some(Commands::Task(prompt)) => {
-            run_once(&runtime, &project, &prompt.join(" "), cli.model, permission, cli.yes, cli.session, term).await
+        None | Some(Commands::Chat) => repl(&runtime, &project, cli.model, permission, cli.yes, cli.session, term).await,
+        Some(Commands::Run { prompt }) | Some(Commands::Task(prompt)) => {
+            let prompt = prompt.join(" ");
+            let task = run::Task { project: &project, prompt: &prompt, model: cli.model, permission, yes: cli.yes, session: cli.session };
+            run::run_once(&runtime, task, term).await
         }
         Some(Commands::Auth { action }) => auth(&runtime, action, term).await,
         Some(Commands::Models) => models(&runtime, term).await,
@@ -242,17 +241,14 @@ async fn dispatch(runtime: Runtime, cli: Cli, term: &Term) -> serika_runtime::Re
         Some(Commands::Review { ask, focus }) => review(&runtime, &project, ask, &focus, cli.model, cli.yes, term).await,
         Some(Commands::Git { action }) => git_cmd(&runtime, &project, action, term).await,
         Some(Commands::Update { check, force }) => update_cmd(check, force, term).await,
-        Some(Commands::Setup {
-            prefix,
-            no_path,
-            no_shortcuts,
-            uninstall,
-            purge,
-        }) => setup_cmd(&runtime, prefix, no_path, no_shortcuts, uninstall, purge),
+        Some(Commands::Setup { prefix, no_path, no_shortcuts, uninstall, purge }) => {
+            setup_cmd(&runtime, prefix, no_path, no_shortcuts, uninstall, purge)
+        }
         Some(Commands::Desktop) => launch_desktop(&project, term),
         Some(Commands::Ipc) => ipc::serve(runtime).await,
     }
 }
+
 
 fn project_path(project: Option<PathBuf>) -> serika_runtime::Result<PathBuf> {
     let path = project.unwrap_or(std::env::current_dir()?);
@@ -275,143 +271,6 @@ async fn repl(
         return Err(Error::msg("no task was given and stdin is not a terminal"));
     }
     chat::run(runtime, project, model, permission, yes, session, *term).await
-}
-#[allow(clippy::too_many_arguments)]
-async fn run_once(
-    runtime: &Runtime,
-    project: &PathBuf,
-    prompt: &str,
-    model: Option<String>,
-    permission: Option<PermissionMode>,
-    yes: bool,
-    session: Option<String>,
-    term: &Term,
-) -> serika_runtime::Result<i32> {
-    if prompt.trim().is_empty() {
-        return Err(Error::msg("give serika a task, for example: serika \"Explain this project\""));
-    }
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let cancel = CancellationToken::new();
-    let cancel_for_task = cancel.clone();
-    let approvals = runtime.approvals.clone();
-    let task = runtime.run_task(TaskRequest {
-        project: project.clone(),
-        prompt: prompt.to_string(),
-        session_id: session,
-        model,
-        permission,
-        yes,
-        events: tx,
-        cancel: cancel_for_task,
-        attachments: Vec::new(),
-    });
-    tokio::pin!(task);
-    let mut failed: Option<String> = None;
-    let mut renderer = TurnRenderer::new(*term);
-    let mut ticker = tokio::time::interval(Duration::from_millis(80));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = tokio::signal::ctrl_c() => {
-                cancel.cancel();
-                approvals.deny_all();
-                renderer.cancelled();
-            }
-            outcome = &mut task => {
-                while let Ok(event) = rx.try_recv() {
-                    render_event(event, &mut renderer, term, &approvals, &mut failed);
-                }
-                renderer.finish();
-                return match outcome {
-                    Ok(outcome) => {
-                        if !outcome.finished {
-                            eprintln!("{}", outcome.summary);
-                            Ok(1)
-                        } else {
-                            Ok(0)
-                        }
-                    }
-                    Err(err) => {
-                        if failed.is_none() {
-                            tui::error_line(term, &format!("serika: {err}"));
-                        }
-                        Ok(err.exit_code())
-                    }
-                };
-            }
-            Some(event) = rx.recv() => {
-                render_event(event, &mut renderer, term, &approvals, &mut failed);
-            }
-            _ = ticker.tick() => {
-                renderer.tick();
-            }
-        }
-    }
-}
-
-fn render_event(
-    event: AgentEvent,
-    renderer: &mut TurnRenderer,
-    term: &Term,
-    approvals: &serika_runtime::ApprovalHub,
-    failed: &mut Option<String>,
-) {
-    match event {
-        AgentEvent::Started { session_id } => renderer.session_started(&session_id),
-        AgentEvent::Status(text) => renderer.set_status(&text),
-        AgentEvent::MessageChunk { text } => renderer.message_chunk(&text),
-        AgentEvent::ReasoningChunk { .. } => {
-            renderer.set_status("Thinking");
-        }
-        AgentEvent::RoundReset => renderer.set_status("Asking again"),
-        AgentEvent::MessageCompleted { .. } => renderer.message_completed(),
-        AgentEvent::ToolRequested {
-            id,
-            name,
-            arguments,
-        } => renderer.tool_requested(&id, &name, &arguments),
-        AgentEvent::ApprovalRequired {
-            id,
-            title,
-            detail,
-            destructive,
-        } => {
-            renderer.suspend();
-            let allow = tui::ask_approval(term, &title, &detail, destructive);
-            approvals.resolve(&id, allow);
-            renderer.resume();
-        }
-        AgentEvent::ToolStarted { .. } => {}
-        AgentEvent::ToolOutput { id, stream } => renderer.tool_output(&id, &stream),
-        AgentEvent::ToolFinished {
-            id,
-            name,
-            ok,
-            summary,
-        } => renderer.tool_finished(&id, &name, ok, &summary),
-        AgentEvent::FileChanged(diff) => renderer.file_changed(&diff.path, &diff.diff),
-        AgentEvent::UsageUpdated(usage) => renderer.usage(tui::usage_brief(&usage)),
-        AgentEvent::Browser { frame } => renderer.set_status(&format!("Browsing {}", frame.url)),
-        AgentEvent::Subagent { name, status, activity, .. } => {
-            renderer.subagent(&name, &status, &activity)
-        }
-        AgentEvent::Handoff { from, to, messages } => {
-            renderer.handoff(&tui::pretty_model(&from), &tui::pretty_model(&to), messages)
-        }
-        AgentEvent::ProviderUsage { usage, .. } => {
-            if let Some(message) = usage.message {
-                renderer.set_status(&message);
-            }
-        }
-        AgentEvent::Completed { .. } => {}
-        AgentEvent::Failed { message } => {
-            renderer.failed(&message);
-            *failed = Some(message);
-        }
-        AgentEvent::Cancelled => renderer.cancelled(),
-    }
 }
 
 async fn auth(runtime: &Runtime, action: AuthCommand, term: &Term) -> serika_runtime::Result<i32> {
@@ -440,7 +299,7 @@ async fn auth(runtime: &Runtime, action: AuthCommand, term: &Term) -> serika_run
     }
 }
 
-async fn login(runtime: &Runtime) -> serika_runtime::Result<i32> {
+pub(crate) async fn login(runtime: &Runtime) -> serika_runtime::Result<i32> {
     if !std::io::stdin().is_terminal() {
         return Err(Error::msg("serika auth login needs a terminal"));
     }
@@ -495,7 +354,8 @@ async fn finish_factor(
             println!("{message}");
             let code = rpassword::prompt_password("authentication code: ").map_err(|err| Error::msg(err.to_string()))?;
             let outcome = if password_flow {
-                let mut password = rpassword::prompt_password("password again: ").map_err(|err| Error::msg(err.to_string()))?;
+                let mut password =
+                    rpassword::prompt_password("password again: ").map_err(|err| Error::msg(err.to_string()))?;
                 let outcome = runtime.login_password(secret, &password, Some(code.trim())).await?;
                 password.zeroize();
                 outcome
@@ -514,30 +374,14 @@ async fn finish_factor(
 }
 
 async fn models(runtime: &Runtime, term: &Term) -> serika_runtime::Result<i32> {
-    let report =
-        serika_runtime::providers::discover_all_models(runtime.client.http(), &runtime.config)
-            .await;
-    println!(
-        "\n  {}",
-        term.bold("Local Workspace & Local Engines (No API Key Required)")
-    );
-    for model in report
-        .models
-        .iter()
-        .filter(|m| m.provider.as_deref() == Some("local"))
-    {
+    let report = serika_runtime::providers::discover_all_models(runtime.client.http(), &runtime.config).await;
+    println!("\n  {}", term.bold("Local Workspace & Local Engines (No API Key Required)"));
+    for model in report.models.iter().filter(|m| m.provider.as_deref() == Some("local")) {
         print_model(term, model);
     }
-    let api_models: Vec<_> = report
-        .models
-        .iter()
-        .filter(|m| m.provider.as_deref() != Some("local"))
-        .collect();
+    let api_models: Vec<_> = report.models.iter().filter(|m| m.provider.as_deref() != Some("local")).collect();
     if !api_models.is_empty() {
-        println!(
-            "\n  {}",
-            term.bold("Live Provider API Endpoints (/v1/models · /v1beta/models)")
-        );
+        println!("\n  {}", term.bold("Live Provider API Endpoints (/v1/models · /v1beta/models)"));
         for model in api_models {
             print_model(term, model);
         }
@@ -557,22 +401,10 @@ async fn models(runtime: &Runtime, term: &Term) -> serika_runtime::Result<i32> {
 }
 
 fn print_model(term: &Term, model: &serika_runtime::ChatModel) {
-    let mult = model
-        .usage_multiplier
-        .map(|value| format!("  ×{value}"))
-        .unwrap_or_default();
-    let mark = if model.is_default {
-        format!("  {}", term.green("default"))
-    } else {
-        String::new()
-    };
-    println!(
-        "  {:<38} {}{}{}",
-        term.accent(&model.id),
-        model.name,
-        term.dim(&mult),
-        mark
-    );
+    let mult = model.usage_multiplier.map(|value| format!("  ×{value}")).unwrap_or_default();
+    let mark = if model.is_default { format!("  {}", term.green("default")) } else { String::new() };
+    let id = format!("{:<38}", model.id);
+    println!("  {} {}{}{}", term.accent(&id), model.name, term.dim(&mult), mark);
 }
 
 async fn usage(runtime: &Runtime, term: &Term) -> serika_runtime::Result<i32> {
@@ -615,32 +447,35 @@ fn config_cmd(runtime: &Runtime, action: ConfigCommand) -> serika_runtime::Resul
     }
 }
 
+/// The doctor report as lines with a mark per check.
+pub(crate) fn doctor_lines(report: &serika_runtime::DoctorReport) -> Vec<Line> {
+    let mut lines = vec![Line::styled("Serika Code environment check", style::s_bold())];
+    for line in report.render().lines() {
+        let (mark, st) = if line.starts_with("ok ") || line.contains("[ok]") {
+            ("✓ ", s_green())
+        } else if line.starts_with("warn") || line.contains("[warn]") {
+            ("▲ ", s_amber())
+        } else {
+            ("• ", s_soft())
+        };
+        lines.push(Line::styled(format!("  {mark}"), st).with(style::clean(line), Style::new()));
+    }
+    lines.push(Line::new());
+    lines
+}
+
 async fn doctor(runtime: &Runtime, term: &Term) -> serika_runtime::Result<i32> {
     let report = runtime.doctor().await?;
-    if !term.fancy {
+    if term.out_paint().is_plain() {
         print!("{}", report.render());
     } else {
-        println!("\n  {}", term.bold("Serika Code Environment Check"));
-        for line in report.render().lines() {
-            if line.starts_with("ok ") || line.contains("[ok]") {
-                println!("  {} {}", term.green("✔"), line);
-            } else if line.starts_with("warn") || line.contains("[warn]") {
-                println!("  {} {}", term.amber("▲"), line);
-            } else {
-                println!("  {} {}", term.accent("•"), line);
-            }
-        }
         println!();
+        term.print(&doctor_lines(&report));
     }
     Ok(if report.ok() { 0 } else { 1 })
 }
 
-fn sessions(
-    runtime: &Runtime,
-    project: &PathBuf,
-    action: SessionCommand,
-    term: &Term,
-) -> serika_runtime::Result<i32> {
+fn sessions(runtime: &Runtime, project: &PathBuf, action: SessionCommand, term: &Term) -> serika_runtime::Result<i32> {
     match action {
         SessionCommand::List => {
             let list = runtime.sessions.list(Some(project))?;
@@ -649,12 +484,7 @@ fn sessions(
                 return Ok(0);
             }
             for session in list {
-                println!(
-                    "  {}  {}  {}",
-                    term.accent(&session.id),
-                    term.dim(&session.permission),
-                    session.title
-                );
+                println!("  {}  {}  {}", term.accent(&session.id), term.dim(&session.permission), session.title);
             }
             Ok(0)
         }
@@ -683,10 +513,10 @@ async fn review(
     let status = serika_runtime::gitinfo::status(project).await?;
     let diff = serika_runtime::gitinfo::diff(project, None).await?;
     println!("{status}\n");
-    if diff.trim().is_empty() || diff.contains("not a git") {
+    if diff.trim().is_empty() || diff.contains("not a git") || term.out_paint().is_plain() {
         println!("{diff}");
     } else {
-        tui::print_diff(term, &diff);
+        term.print(&render::full_diff(&diff, term.width().saturating_sub(1)));
     }
     if !ask {
         return Ok(0);
@@ -696,25 +526,15 @@ async fn review(
     } else {
         format!("Review the current git diff with this focus: {}. Do not edit files.", focus.join(" "))
     };
-    run_once(
+    run::run_once(
         runtime,
-        project,
-        &focus,
-        model,
-        Some(PermissionMode::ReadOnly),
-        yes,
-        None,
+        run::Task { project, prompt: &focus, model, permission: Some(PermissionMode::ReadOnly), yes, session: None },
         term,
     )
     .await
 }
 
-async fn git_cmd(
-    runtime: &Runtime,
-    project: &PathBuf,
-    action: GitCommand,
-    term: &Term,
-) -> serika_runtime::Result<i32> {
+async fn git_cmd(runtime: &Runtime, project: &PathBuf, action: GitCommand, term: &Term) -> serika_runtime::Result<i32> {
     use serika_runtime::gitinfo;
     match action {
         GitCommand::Status => {
@@ -764,8 +584,7 @@ async fn git_cmd(
             Ok(0)
         }
         GitCommand::Checkout { branch, create } => {
-            let out = gitinfo::checkout_branch(project, &branch, create).await?;
-            println!("{out}");
+            println!("{}", gitinfo::checkout_branch(project, &branch, create).await?);
             Ok(0)
         }
         GitCommand::Stage { path, all } => {
@@ -791,11 +610,7 @@ async fn git_cmd(
             Ok(0)
         }
         GitCommand::Commit { message, all } => {
-            let out = if all {
-                gitinfo::commit_all(project, &message).await?
-            } else {
-                gitinfo::commit_staged(project, &message).await?
-            };
+            let out = if all { gitinfo::commit_all(project, &message).await? } else { gitinfo::commit_staged(project, &message).await? };
             println!("{out}");
             Ok(0)
         }
@@ -805,13 +620,11 @@ async fn git_cmd(
             Ok(0)
         }
         GitCommand::Push => {
-            let out = gitinfo::push(project).await?;
-            println!("{out}");
+            println!("{}", gitinfo::push(project).await?);
             Ok(0)
         }
         GitCommand::Pull => {
-            let out = gitinfo::pull(project).await?;
-            println!("{out}");
+            println!("{}", gitinfo::pull(project).await?);
             Ok(0)
         }
     }
@@ -820,18 +633,9 @@ async fn git_cmd(
 async fn update_cmd(check: bool, force: bool, term: &Term) -> serika_runtime::Result<i32> {
     let info = serika_runtime::updater::check_for_update().await?;
     println!("  {} {}", term.dim("current version :"), info.current_version);
-    println!(
-        "  {} {} ({})",
-        term.dim("latest version  :"),
-        term.accent(&info.latest_version),
-        info.tag_name
-    );
+    println!("  {} {} ({})", term.dim("latest version  :"), term.accent(&info.latest_version), info.tag_name);
     if !info.notes.trim().is_empty() {
-        println!(
-            "  {} {}",
-            term.dim("notes           :"),
-            info.notes.lines().next().unwrap_or("")
-        );
+        println!("  {} {}", term.dim("notes           :"), info.notes.lines().next().unwrap_or(""));
     }
     if check {
         if info.update_available {
@@ -853,11 +657,7 @@ async fn update_cmd(check: bool, force: bool, term: &Term) -> serika_runtime::Re
         outcome.installed_version,
         outcome.install_dir.display(),
         outcome.updated_binaries.join(", "),
-        if outcome.sha256_verified {
-            " [SHA-256 verified]"
-        } else {
-            ""
-        }
+        if outcome.sha256_verified { " [SHA-256 verified]" } else { "" }
     );
     Ok(0)
 }
@@ -871,11 +671,7 @@ fn setup_cmd(
     purge: bool,
 ) -> serika_runtime::Result<i32> {
     if uninstall {
-        let removed = serika_runtime::setup::uninstall_system(
-            &runtime.paths,
-            prefix.as_deref(),
-            purge,
-        )?;
+        let removed = serika_runtime::setup::uninstall_system(&runtime.paths, prefix.as_deref(), purge)?;
         if removed.is_empty() {
             println!("nothing to remove");
         } else {
@@ -887,11 +683,7 @@ fn setup_cmd(
     }
     let report = serika_runtime::setup::install_system(
         &runtime.paths,
-        &serika_runtime::setup::SetupOptions {
-            prefix,
-            add_to_path: !no_path,
-            create_shortcuts: !no_shortcuts,
-        },
+        &serika_runtime::setup::SetupOptions { prefix, add_to_path: !no_path, create_shortcuts: !no_shortcuts },
     )?;
     print!("{}", report.render());
     Ok(0)
@@ -899,9 +691,7 @@ fn setup_cmd(
 
 fn launch_desktop(project: &PathBuf, term: &Term) -> serika_runtime::Result<i32> {
     let bin_name = if cfg!(windows) { "serika-code.exe" } else { "serika-code" };
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from));
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dir) = &exe_dir {
         // Installed: <root>/bin/serika.exe with <root>/app/serika-code.exe.
@@ -909,30 +699,16 @@ fn launch_desktop(project: &PathBuf, term: &Term) -> serika_runtime::Result<i32>
         candidates.push(dir.join(bin_name));
         // Source checkout: target/<profile>/serika.exe with the packaged or built Qt app.
         candidates.push(dir.join("..").join("..").join("dist").join("serika-code").join(bin_name));
-        candidates.push(
-            dir.join("..")
-                .join("..")
-                .join("qt")
-                .join("serika-code")
-                .join("build")
-                .join(bin_name),
-        );
+        candidates.push(dir.join("..").join("..").join("qt").join("serika-code").join("build").join(bin_name));
     }
     candidates.push(PathBuf::from("qt/serika-code/build").join(bin_name));
-    let candidate = candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(bin_name));
+    let candidate = candidates.into_iter().find(|path| path.is_file()).unwrap_or_else(|| PathBuf::from(bin_name));
 
     std::process::Command::new(candidate)
         .current_dir(project)
         .spawn()
         .map_err(|err| Error::msg(format!("could not start the Qt desktop: {err}")))?;
-    println!(
-        "{} started Serika Code desktop in {}",
-        term.green("●"),
-        project.display()
-    );
+    println!("{} started Serika Code desktop in {}", term.green("●"), project.display());
     Ok(0)
 }
 

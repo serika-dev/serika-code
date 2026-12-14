@@ -4,6 +4,45 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Project picker.** Adding or opening a project opens an in-app picker instead of the
+  system folder dialog: search with the keyboard, recent projects with their branch and when
+  you last used them, git repositories found on this computer that are not projects yet,
+  **New folder** (optionally a git repository) and **Clone** with git's progress, Stop and
+  Hide. A pasted git URL offers to clone it. A missing folder can be located from there.
+- **A new splash.** The app starts with its logo, shows what it is loading if that takes a
+  moment, and cross-fades into the login page or the app. If the background agent cannot
+  start, a card explains it, shows the details to copy, and **Try again** restarts it.
+
+### Changed
+- **The `serika` command line is rebuilt.** It draws inline so your scrollback stays, with a
+  header (model, account, folder, branch), a multi-line prompt with history, `/` commands and
+  `@` file completion, replies rendered as Markdown with highlighted code as they stream,
+  thinking as one line, each tool as one live line with a diff or output tail, inline
+  approvals (y / a for the session / n), Esc to interrupt, queued messages while a reply
+  streams, and a status footer. Piped or `NO_COLOR` output is plain text.
+- **Serika models call tools natively.** The app sends its tools (files, shell, git, web
+  search, browser, sub-agents, skills, MCP) with each request, and the Serika API now streams
+  a model's tool calls back instead of dropping them. Gemini, GPT and DeepSeek models call
+  tools the way they were trained to; before, such a call reached the app as an empty reply
+  and the turn ended. Open-ended requests ("make a simple game about fishing") are built
+  with sensible defaults instead of a round of questions. `SERIKA_TRACE_STREAM=1` saves the
+  raw reply stream to a file for debugging.
+- **Serika models use tools reliably.** Tools are now called with tags such as
+  `<tool name="write_file">` with `<path>` and `<content>`, and file text goes in as it is,
+  without JSON escaping. The other tag styles models are trained on, and the old JSON blocks,
+  still work. The instructions no longer tell models to open with a `<think>` block: small
+  models wrote one and stopped. A reply that only plans is sent back with the exact call it
+  meant to make, up to three times. History keeps earlier calls in that form, so the model
+  copies them instead of a "Called write_file" sentence. The thought panel only shows what
+  the model wrote.
+- Streams: a streamed reply no longer stops at ten minutes. The Serika API now starts each
+  stream at once and pings it every few seconds, so Cloudflare no longer closes a reply
+  while the model thinks, and a stream that really dies is caught in under a minute.
+
+### Fixed
+- Running the CLI while the desktop app is open no longer fails with "database is locked".
+
 ## [0.2.2] - 2026-12-13
 
 ### Added

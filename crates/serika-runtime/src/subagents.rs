@@ -24,10 +24,10 @@ pub const MAX_PARALLEL: usize = 6;
 
 pub fn instructions() -> &'static str {
     r#"Sub-agents (you can delegate):
-- delegate_task {"task":"what to do, with every detail it needs","name":"short label"}
+- delegate_task: <task>what to do, with every detail it needs</task> <name>short label</name>
   A sub-agent works in this project with the same tools and reports back with a summary. It sees only the task text, not this conversation, so make the task self-contained.
   Call delegate_task several times in one reply to run independent pieces in parallel (research, reviews, separate files). Do small or tightly coupled work yourself.
-  It uses your model. Only if the user asks for another one, add "model" with a real id, for example claude-code/sonnet to use their Claude Code subscription."#
+  It uses your model. Only if the user asks for another one, add <model> with a real id, for example claude-code/sonnet to use their Claude Code subscription."#
 }
 
 struct Spec {

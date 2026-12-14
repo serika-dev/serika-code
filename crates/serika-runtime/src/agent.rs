@@ -110,6 +110,21 @@ impl Runtime {
         let mut changed = Vec::new();
         let files = context::snapshot(&project, &exclusions).unwrap_or_default();
         let max_rounds = self.config.max_tool_rounds;
+        // Tool definitions for models that call tools natively. Only Serika Cloud reads them.
+        let client_tools = protocol::native_tool_schemas(
+            self.config.browser_enabled,
+            !is_child,
+            skills.iter().any(|skill| skill.enabled),
+        )
+        .into_iter()
+        .chain(mcp_tools.iter().map(|tool| {
+            serde_json::json!({"type": "function", "function": {
+                "name": tool.full_name(),
+                "description": tool.tool.description.chars().take(1000).collect::<String>(),
+                "parameters": tool.tool.input_schema,
+            }})
+        }))
+        .collect::<Vec<_>>();
         let mut accumulated_reasoning = String::new();
         let mut retried_empty = false;
         // One retry when the provider rejects the request. Tool tokens in an
@@ -146,13 +161,14 @@ impl Runtime {
             );
             let (history, message, message_images) =
                 pack_history(&stored, &instructions, self.config.max_context_chars);
-            let (reply, streamed_reasoning, truncated) = match self
+            let (reply, streamed_reasoning, truncated, native_calls) = match self
                 .complete(
                     &project,
                     &model,
                     &message,
                     &history,
                     &message_images,
+                    &client_tools,
                     &request.cancel,
                     &request.events,
                 )
@@ -171,7 +187,16 @@ impl Runtime {
                 }
                 Err(err) => return Err(err),
             };
-            let (visible, inline_reasoning, calls) = extract_reasoning_and_tool_calls(&reply);
+            let (visible, inline_reasoning, mut calls) = extract_reasoning_and_tool_calls(&reply);
+            // Calls the model made natively run like the ones it wrote out. History keeps them
+            // in the written form, after the reply's text.
+            let native_text: String = native_calls
+                .iter()
+                .filter(|call| !call.name.is_empty())
+                .map(|call| format!("\n\n{}", protocol::render_call(call)))
+                .collect();
+            calls.extend(native_calls);
+            let reply = format!("{reply}{native_text}");
             let named_call = calls.iter().any(|call| !call.name.is_empty());
             // A cut reply is not a finished answer. Keep what arrived and ask
             // the model to go on, instead of ending the turn on a half sentence.
@@ -220,57 +245,7 @@ impl Runtime {
                 round_reasoning.push_str(&inline_reasoning);
             }
 
-            if round_reasoning.is_empty() {
-                if !calls.is_empty() {
-                    let tool_summary = calls
-                        .iter()
-                        .map(|c| {
-                            if let Some(p) = c.arguments.get("path").and_then(|v| v.as_str()) {
-                                format!("{}({p})", c.name)
-                            } else if let Some(q) =
-                                c.arguments.get("query").and_then(|v| v.as_str())
-                            {
-                                format!("{}(\"{q}\")", c.name)
-                            } else if let Some(pat) =
-                                c.arguments.get("pattern").and_then(|v| v.as_str())
-                            {
-                                format!("{}(\"{pat}\")", c.name)
-                            } else if let Some(cmd) =
-                                c.arguments.get("command").and_then(|v| v.as_str())
-                            {
-                                format!("{}(\"{cmd}\")", c.name)
-                            } else {
-                                c.name.clone()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    round_reasoning =
-                        format!("Step {round}: Planning workspace inspection via {tool_summary}.");
-                    emit(
-                        &request.events,
-                        AgentEvent::ReasoningChunk {
-                            text: format!("{round_reasoning}\n"),
-                        },
-                    );
-                } else if accumulated_reasoning.is_empty() {
-                    let proj_name = project
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("workspace");
-                    round_reasoning = format!(
-                        "Analyzed workspace `{proj_name}` ({} indexed files) · Formulated response with `{model}`.",
-                        files.len()
-                    );
-                    emit(
-                        &request.events,
-                        AgentEvent::ReasoningChunk {
-                            text: round_reasoning.clone(),
-                        },
-                    );
-                }
-            }
-
+            // Reasoning is only what the model wrote. Nothing is made up to fill the panel.
             if !round_reasoning.is_empty() {
                 if !accumulated_reasoning.is_empty() {
                     accumulated_reasoning.push_str("\n\n");
@@ -282,7 +257,10 @@ impl Runtime {
                 let stored_text = if visible.is_empty() { &reply } else { &visible };
                 // "Let me retry" with no tool call used to finish the turn. The work was
                 // still ahead, so send the model back in to do it.
-                if preamble_nudges < 2 && promises_to_act(stored_text) {
+                // A reply that is only a plan (a think block, or "I'll create the file") did
+                // none of the work. Send the model back in, up to three times.
+                let plan_only = visible.trim().is_empty() && (!reply.trim().is_empty() || !streamed_reasoning.trim().is_empty());
+                if preamble_nudges < 3 && (plan_only || promises_to_act(stored_text)) {
                     preamble_nudges += 1;
                     self.sessions.append_message_with_reasoning(
                         &session_id,
@@ -301,7 +279,7 @@ impl Runtime {
                     self.sessions.append_message(
                         &session_id,
                         "user",
-                        continue_nudge(&model),
+                        &continue_nudge(&model, &reply, preamble_nudges - 1),
                     )?;
                     emit(
                         &request.events,
@@ -339,13 +317,8 @@ impl Runtime {
 
             // Tool tokens are not sent back to the model. A later request that
             // repeats <|tool_call:start|> is rejected, and the turn stops.
+            // The calls are kept in their tag form; the chat shows them as tool cards.
             let transcript = protocol::sanitize_for_model("assistant", &reply);
-            if visible.is_empty() && calls.iter().any(|call| !call.name.is_empty()) {
-                emit(
-                    &request.events,
-                    AgentEvent::MessageChunk { text: transcript.clone() },
-                );
-            }
             self.sessions.append_message_with_reasoning(
                 &session_id,
                 "assistant",
@@ -537,9 +510,10 @@ impl Runtime {
         message: &str,
         history: &[ChatTurn],
         message_images: &[String],
+        client_tools: &[serde_json::Value],
         cancel: &CancellationToken,
         events: &EventSender,
-    ) -> Result<(String, String, bool)> {
+    ) -> Result<(String, String, bool, Vec<protocol::ToolCall>)> {
         use crate::providers::{
             complete_anthropic, complete_gemini, complete_local, complete_openai, ProviderKind,
         };
@@ -585,7 +559,7 @@ impl Runtime {
                         },
                     )
                     .await?;
-                    return Ok((reply, reasoning_buf, false));
+                    return Ok((reply, reasoning_buf, false, Vec::new()));
                 }
                 ProviderKind::OpenAi => {
                     let reply = complete_openai(
@@ -614,7 +588,7 @@ impl Runtime {
                         },
                     )
                     .await?;
-                    return Ok((reply, reasoning_buf, false));
+                    return Ok((reply, reasoning_buf, false, Vec::new()));
                 }
                 ProviderKind::Anthropic => {
                     let reply = complete_anthropic(
@@ -643,7 +617,7 @@ impl Runtime {
                         },
                     )
                     .await?;
-                    return Ok((reply, reasoning_buf, false));
+                    return Ok((reply, reasoning_buf, false, Vec::new()));
                 }
                 ProviderKind::Gemini => {
                     let reply = complete_gemini(
@@ -672,7 +646,7 @@ impl Runtime {
                         },
                     )
                     .await?;
-                    return Ok((reply, reasoning_buf, false));
+                    return Ok((reply, reasoning_buf, false, Vec::new()));
                 }
                 ProviderKind::Serika => {}
             }
@@ -708,7 +682,7 @@ impl Runtime {
                     },
                 )
                 .await?;
-                return Ok((reply, reasoning_buf, false));
+                return Ok((reply, reasoning_buf, false, Vec::new()));
             }
             return Err(Error::AuthRequired);
         };
@@ -717,12 +691,13 @@ impl Runtime {
             reasoning_buf.clear();
             let result = self
                 .client
-                .chat(
+                .chat_with_tools(
                     &session.token,
                     model,
                     message,
                     history,
                     message_images,
+                    client_tools,
                     self.config.stream,
                     cancel,
                     |chunk| {
@@ -750,7 +725,7 @@ impl Runtime {
                     session = refresh_session(&self.client, session).await?;
                     self.secrets.save(&session)?;
                 }
-                Ok(reply) => return Ok((reply.text, reasoning_buf, reply.truncated)),
+                Ok(reply) => return Ok((reply.text, reasoning_buf, reply.truncated, reply.tool_calls)),
                 Err(err) => return Err(err),
             }
         }
@@ -882,12 +857,33 @@ fn retryable_model_error(err: &Error) -> bool {
     )
 }
 
-fn continue_nudge(model: &str) -> &'static str {
+fn continue_nudge(model: &str, reply: &str, attempt: usize) -> String {
     if protocol::prefers_native_tools(model) {
-        "Continue:\nNothing ran. Send the tool call in this reply. Replace the sample tool and the sample path with the ones this task needs:\n\n<|tool_call:start|>read_file\n<|tool_arg:start|>path<|tool_arg:value|>src/lib.rs<|tool_arg:end|>\n<|tool_call:end|>"
-    } else {
-        "Continue:\nNothing ran. Send the tool call in this reply. Replace the sample tool and the sample path with the ones this task needs. Put a real line break before the closing fence:\n\n```serika-tool\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/lib.rs\"}}\n```"
+        return "Continue:\nNothing ran. Send the tool call in this reply. Replace the sample tool and the sample path with the ones this task needs:\n\n<|tool_call:start|>read_file\n<|tool_arg:start|>path<|tool_arg:value|>src/lib.rs<|tool_arg:end|>\n<|tool_call:end|>".to_string();
     }
+    // Name the tool the model said it would use, so the example is the call it meant to make.
+    let lower = reply.to_ascii_lowercase();
+    let intended = ["write_file", "replace_in_file", "run_command", "read_file", "list_dir", "search_text", "web_search", "apply_patch"]
+        .into_iter()
+        .find(|tool| lower.contains(tool));
+    let example = match intended {
+        Some("write_file") | None => "<tool name=\"write_file\">\n<path>the/file/path.ext</path>\n<content>\nthe complete file text\n</content>\n</tool>",
+        Some("run_command") => "<tool name=\"run_command\">\n<command>the command</command>\n</tool>",
+        Some("replace_in_file") => "<tool name=\"replace_in_file\">\n<path>the/file/path.ext</path>\n<search>exact text from the file</search>\n<replace>new text</replace>\n</tool>",
+        Some("list_dir") => "<tool name=\"list_dir\">\n<path>.</path>\n</tool>",
+        Some("search_text") => "<tool name=\"search_text\">\n<query>what to find</query>\n</tool>",
+        Some("web_search") => "<tool name=\"web_search\">\n<query>what to look up</query>\n</tool>",
+        Some("apply_patch") => "<tool name=\"apply_patch\">\n<patch>unified diff</patch>\n</tool>",
+        Some(_) => "<tool name=\"read_file\">\n<path>the/file/path.ext</path>\n</tool>",
+    };
+    let lead = if attempt == 0 {
+        "Your reply only described the plan; nothing ran."
+    } else {
+        "Still nothing ran: a plan or a think block does not call a tool."
+    };
+    format!(
+        "Continue:\n{lead} Do the next step now by writing the tool block itself, with the real values, in this reply. For example:\n\n{example}\n\nDo not restate the plan."
+    )
 }
 
 fn promises_to_act(text: &str) -> bool {

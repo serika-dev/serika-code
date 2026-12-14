@@ -67,6 +67,9 @@ impl SessionStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        // The desktop app, the CLI and sub-agents share this file. Wait for another writer to
+        // finish instead of failing at once with "database is locked".
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;

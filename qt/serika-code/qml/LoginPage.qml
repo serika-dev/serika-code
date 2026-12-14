@@ -18,8 +18,39 @@ Item {
 
     function t(key) { return Format.t(dict, key) }
 
+    // Entrance, in the splash's rhythm: the artwork settles in while the panel slides over,
+    // then the mark, the greeting, the form and the links arrive one after another.
+    property real inArt: 0
+    property real in1: 0
+    property real in2: 0
+    property real in3: 0
+    property real in4: 0
+    readonly property int stepMs: Theme.reduceMotion ? 0 : 70
+    ParallelAnimation {
+        running: true
+        NumberAnimation { target: page; property: "inArt"; to: 1; duration: Theme.reduceMotion ? 0 : 900; easing.type: Easing.OutCubic }
+        SequentialAnimation {
+            PauseAnimation { duration: page.stepMs }
+            NumberAnimation { target: page; property: "in1"; to: 1; duration: Theme.reduceMotion ? 0 : 520; easing.type: Theme.easeEmphasis }
+        }
+        SequentialAnimation {
+            PauseAnimation { duration: page.stepMs * 2 }
+            NumberAnimation { target: page; property: "in2"; to: 1; duration: Theme.reduceMotion ? 0 : 520; easing.type: Theme.easeEmphasis }
+        }
+        SequentialAnimation {
+            PauseAnimation { duration: page.stepMs * 3 }
+            NumberAnimation { target: page; property: "in3"; to: 1; duration: Theme.reduceMotion ? 0 : 520; easing.type: Theme.easeEmphasis }
+        }
+        SequentialAnimation {
+            PauseAnimation { duration: page.stepMs * 4 }
+            NumberAnimation { target: page; property: "in4"; to: 1; duration: Theme.reduceMotion ? 0 : 520; easing.type: Theme.easeEmphasis }
+        }
+    }
+
     ArtBackdrop {
         visible: !page.stacked
+        opacity: page.inArt
+        scale: 1.05 - 0.05 * page.inArt
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
@@ -33,6 +64,7 @@ Item {
         anchors.bottom: parent.bottom
         width: page.panelWidth
         color: Theme.card
+        transform: Translate { x: page.stacked ? 0 : (1 - page.in1) * 36 }
 
         Rectangle { anchors.left: parent.left; width: 1; height: parent.height; color: Theme.border }
 
@@ -57,6 +89,20 @@ Item {
                 ColumnLayout {
                     Layout.alignment: Qt.AlignHCenter
                     spacing: 6
+                    opacity: page.in1
+                    transform: Translate { y: (1 - page.in1) * 14 }
+                    // The same mark and wordmark as the splash, so the two read as one screen.
+                    Image {
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.bottomMargin: 8
+                        source: "icons/app-logo.svg"
+                        sourceSize: Qt.size(112, 112)
+                        Layout.preferredWidth: 52
+                        Layout.preferredHeight: 52
+                        smooth: true
+                        mipmap: true
+                        scale: 0.85 + 0.15 * page.in1
+                    }
                     Row {
                         Layout.alignment: Qt.AlignHCenter
                         spacing: 0
@@ -90,6 +136,8 @@ Item {
                     Layout.topMargin: 32
                     Layout.alignment: Qt.AlignHCenter
                     spacing: 8
+                    opacity: page.in2
+                    transform: Translate { y: (1 - page.in2) * 14 }
                     Text {
                         Layout.alignment: Qt.AlignHCenter
                         text: page.signingIn ? page.t("WelcomeBack") : page.t("CreateAccount")
@@ -142,6 +190,8 @@ Item {
                     Layout.fillWidth: true
                     Layout.topMargin: 24
                     spacing: 16
+                    opacity: page.in3
+                    transform: Translate { y: (1 - page.in3) * 14 }
 
                     Field {
                         id: username
@@ -260,6 +310,8 @@ Item {
                     Layout.fillWidth: true
                     Layout.topMargin: 20
                     spacing: 12
+                    opacity: page.in4
+                    transform: Translate { y: (1 - page.in4) * 14 }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -307,6 +359,7 @@ Item {
                 Text {
                     Layout.alignment: Qt.AlignHCenter
                     Layout.topMargin: 16
+                    opacity: page.in4
                     text: page.signingIn ? page.t("NeedAccount") : page.t("HaveAccount")
                     color: Theme.textSecondary
                     font.family: Theme.sans
@@ -327,6 +380,7 @@ Item {
                     Layout.alignment: Qt.AlignHCenter
                     Layout.topMargin: 28
                     spacing: 6
+                    opacity: page.in4
                     Text { text: "© 2026 Serika.dev"; color: Theme.textDim; font.family: Theme.sans; font.pixelSize: 11 }
                     Text { text: "·"; color: Theme.textDim; font.pixelSize: 11 }
                     Text {

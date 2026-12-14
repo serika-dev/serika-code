@@ -178,7 +178,7 @@ Item {
         expandedWidth: Number(ipc.ui.sidebarWidth) >= 220 ? Math.min(Number(ipc.ui.sidebarWidth), 440) : 272
         onToggleRequested: shell.toggleSidebar()
         onSettingsRequested: (tab) => shell.openSettings(tab)
-        onAddProjectRequested: folderDialog.open()
+        onAddProjectRequested: projectPicker.openView("list")
         onNewChatRequested: shell.newChat()
         onNewChatInRequested: (path) => { ipc.newChatIn(path); Qt.callLater(composer.focusInput) }
     }
@@ -441,7 +441,7 @@ Item {
             readonly property real heroY: Math.max(header.height + 150, parent.height * 0.34)
             y: shell.hero ? heroY : parent.height - height - 44
             Behavior on y { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
-            onFolderRequested: folderDialog.open()
+            onFolderRequested: projectPicker.openView("list")
             onBrowserRequested: shell.showPanel("browser")
         }
 
@@ -647,7 +647,7 @@ Item {
         function onPanelRequested(which) {
             if (which.indexOf("settings:") === 0) { shell.openSettings(which.substring(9)); return }
             if (which.indexOf("locate:") === 0) { shell.locateFolder(which.substring(7)); return }
-            if (which === "addProject") folderDialog.open()
+            if (which === "addProject") projectPicker.openView("list")
             else shell.showPanel(which)
             shell.settingsOpen = false
         }
@@ -723,11 +723,36 @@ Item {
         title: Format.tr(ipc.strings, "LocateFolderTitle", "Where is this project now?")
         onAccepted: ipc.relocateProject(from, selectedFolder)
     }
-    FolderDialog {
-        id: folderDialog
-        title: shell.t("PaletteFolder")
-        onAccepted: { ipc.addProject(selectedFolder); Qt.callLater(composer.focusInput) }
+    // Every "add project" entry point (sidebar, composer, palette, settings) opens this.
+    ProjectPicker {
+        id: projectPicker
+        onChosen: Qt.callLater(composer.focusInput)
     }
+    Timer {
+        id: pickerTimer
+        interval: 700
+        onTriggered: {
+            if (startPopup === "projects-new") {
+                projectPicker.openView("new")
+                newNameFill.start()
+            } else if (startPopup === "projects-clone-error") {
+                projectPicker.openView("clone")
+                cloneErrorFill.start()
+            } else if (startPopup === "projects-clone") {
+                projectPicker.openView("clone")
+                cloneFill.start()
+            } else if (startPopup === "projects-search") {
+                projectPicker.openView("list")
+                projectPicker.query = "st"
+            } else {
+                projectPicker.openView("list")
+            }
+        }
+    }
+    // Screenshots of the picker's forms, with something typed in them.
+    Timer { id: newNameFill; interval: 300; onTriggered: projectPicker.demoFill("new") }
+    Timer { id: cloneFill; interval: 300; onTriggered: projectPicker.demoFill("clone") }
+    Timer { id: cloneErrorFill; interval: 300; onTriggered: projectPicker.demoFill("clone-error") }
     FileDialog {
         id: exportDialog
         title: shell.t("ExportMarkdown")
@@ -751,7 +776,7 @@ Item {
             else if (id === "mcp") shell.openSettings("mcp")
             else if (id === "skills") shell.openSettings("skills")
             else if (id === "sidebar") shell.toggleSidebar()
-            else if (id === "project") folderDialog.open()
+            else if (id === "project") projectPicker.openView("list")
             else if (id === "export") exportDialog.open()
             else if (id === "settings") shell.openSettings("general")
             else if (id === "appearance") shell.openSettings("appearance")
@@ -787,6 +812,7 @@ Item {
         else if (startPopup === "shortcuts") shortcuts.open()
         else if (startPopup === "palette") paletteTimer.start()
         else if (startPopup === "project") projectTimer.start()
+        else if (startPopup.indexOf("projects") === 0) pickerTimer.start()
         else if (startPopup === "inspector") shell.showPanel("changes")
         else if (startPopup === "hero") ipc.newChat()
         if (startPanel.length > 0) shell.showPanel(startPanel)

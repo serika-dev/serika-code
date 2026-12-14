@@ -25,9 +25,11 @@ pub struct ChatTurn {
     pub attachments: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SseItem {
     Content(String),
+    /// Native tool calls the model made, streamed back for this app to run.
+    ToolCalls(Vec<crate::protocol::ToolCall>),
     Reasoning(String),
     /// The provider stopped because it hit its output limit.
     Limit,
@@ -41,9 +43,11 @@ pub enum SseItem {
     Error(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChatReply {
     pub text: String,
+    /// Tools the model called natively (see `protocol::native_tool_schemas`).
+    pub tool_calls: Vec<crate::protocol::ToolCall>,
     /// The reply stopped early: the provider hit its output limit, or the
     /// stream went quiet or closed before it finished.
     pub truncated: bool,
@@ -298,6 +302,26 @@ impl SerikaClient {
         attachments: &[String],
         stream: bool,
         cancel: &CancellationToken,
+        on_content: impl FnMut(&str),
+        on_reasoning: impl FnMut(&str),
+    ) -> Result<ChatReply> {
+        self.chat_with_tools(token, model_id, message, history, attachments, &[], stream, cancel, on_content, on_reasoning)
+            .await
+    }
+
+    /// `chat`, offering the model this app's tools (`clientTools`). A model that calls one
+    /// natively gets the call back in `ChatReply::tool_calls`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_with_tools(
+        &self,
+        token: &str,
+        model_id: &str,
+        message: &str,
+        history: &[ChatTurn],
+        attachments: &[String],
+        client_tools: &[Value],
+        stream: bool,
+        cancel: &CancellationToken,
         mut on_content: impl FnMut(&str),
         mut on_reasoning: impl FnMut(&str),
     ) -> Result<ChatReply> {
@@ -331,13 +355,20 @@ impl SerikaClient {
         if !attachments.is_empty() {
             body["attachments"] = Value::Array(image_list(attachments));
         }
+        if !client_tools.is_empty() {
+            body["clientTools"] = Value::Array(client_tools.to_vec());
+        }
         let url = self.api("/api/chat/message");
-        let request = self
+        let mut request = self
             .http
             .post(url)
             .headers(stream_headers(Some(token)))
-            .json(&body)
-            .timeout(Duration::from_secs(600));
+            .json(&body);
+        // A streamed reply has no deadline: it lasts as long as the model writes, and a dead
+        // stream is caught by the quiet check below. Only a one-piece answer gets a cap.
+        if !stream {
+            request = request.timeout(Duration::from_secs(600));
+        }
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             response = send_retrying(request) => response?,
@@ -361,6 +392,11 @@ impl SerikaClient {
         let mut after: u64 = 0;
         let mut first = Some(response);
         let mut polls = 0u32;
+        // The server pings an open stream every few seconds (a `: ping` comment). Once we
+        // have seen one, a stream that goes quiet for much longer than that is dead, and is
+        // given up on quickly instead of after minutes.
+        let mut server_pings = false;
+        let mut native_calls: Vec<crate::protocol::ToolCall> = Vec::new();
         loop {
             let current = if let Some(opened) = first.take() {
                 opened
@@ -396,12 +432,15 @@ impl SerikaClient {
             loop {
                 let quiet = if !stream {
                     Duration::from_secs(600)
+                } else if server_pings {
+                    Duration::from_secs(45)
                 } else if full.is_empty() {
                     Duration::from_secs(180)
                 } else {
                     Duration::from_secs(75)
                 };
-                let budget = run_id.is_some() && stream;
+                // A pinged stream is not closed by Cloudflare, so it is never dropped on purpose.
+                let budget = run_id.is_some() && stream && !server_pings;
                 let next = tokio::select! {
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
                     _ = tokio::time::sleep_until(heard + quiet) => {
@@ -441,6 +480,7 @@ impl SerikaClient {
                     Err(err) => return Err(err.into()),
                 };
                 heard = tokio::time::Instant::now();
+                trace_stream(&bytes);
                 pending_bytes.extend_from_slice(&bytes);
                 append_utf8(&mut pending_bytes, &mut buffer);
                 let drained = take_sse(&mut buffer);
@@ -448,6 +488,7 @@ impl SerikaClient {
                 // stored, and one frame can carry both text and a length stop.
                 frames += u64::try_from(drained.items.len()).unwrap_or(0);
                 after += drained.cursor;
+                server_pings |= drained.comments > 0;
                 for item in drained.items {
                     match item {
                         SseItem::Content(text) => {
@@ -460,6 +501,7 @@ impl SerikaClient {
                             on_reasoning(&text);
                         }
                         SseItem::Run(id) => run_id = Some(id),
+                        SseItem::ToolCalls(calls) => native_calls.extend(calls),
                         SseItem::Ping => {}
                         SseItem::Idle => {
                             truncated = true;
@@ -469,7 +511,7 @@ impl SerikaClient {
                         SseItem::Limit => truncated = true,
                         SseItem::Done => {
                             splitter.flush(&mut on_content, &mut on_reasoning);
-                            return Ok(ChatReply { text: full, truncated });
+                            return Ok(ChatReply { text: full, tool_calls: native_calls, truncated });
                         }
                         SseItem::Error(message) => {
                             if full.trim().is_empty() {
@@ -512,19 +554,21 @@ impl SerikaClient {
                     json_splitter.flush(&mut on_content, &mut on_reasoning);
                     return Ok(ChatReply {
                         text: content.to_string(),
+                        tool_calls: Vec::new(),
                         truncated: is_length_stop(&value),
                     });
                 }
             }
         }
-        if full.trim().is_empty() {
+        if full.trim().is_empty() && native_calls.is_empty() {
             return Err(Error::msg("Serika closed the reply before any text arrived."));
         }
         // [DONE] already returned above. Reaching here after SSE text means
         // the stream closed or went quiet first.
         Ok(ChatReply {
             text: full,
-            truncated: truncated || saw_sse,
+            truncated: (truncated || saw_sse) && native_calls.is_empty(),
+            tool_calls: native_calls,
         })
     }
 
@@ -623,6 +667,25 @@ impl SerikaClient {
             email: profile.email,
             is_premium: profile.is_premium,
         }))
+    }
+}
+
+/// `SERIKA_TRACE_STREAM=1` appends every raw byte of a reply stream to
+/// `serika-stream.log` in the temp folder, to see exactly what the server sent.
+/// `SERIKA_TRACE_STREAM=<path>` writes there instead. Off by default.
+fn trace_stream(bytes: &[u8]) {
+    let Ok(target) = std::env::var("SERIKA_TRACE_STREAM") else { return };
+    if target.is_empty() || target == "0" {
+        return;
+    }
+    let path = if target == "1" {
+        std::env::temp_dir().join("serika-stream.log")
+    } else {
+        std::path::PathBuf::from(target)
+    };
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(bytes);
     }
 }
 
@@ -820,6 +883,8 @@ fn append_utf8(pending: &mut Vec<u8>, text: &mut String) {
 
 struct Drained {
     items: Vec<SseItem>,
+    /// Comment-only frames (`: ping`): the server's keepalive.
+    comments: u64,
     /// Frames a run log would keep. Comment keepalives are delivered and then
     /// left out, so a reconnect does not skip the text that followed them.
     cursor: u64,
@@ -847,6 +912,7 @@ fn take_sse(buffer: &mut String) -> Drained {
     }
     let mut items = Vec::new();
     let mut cursor = 0u64;
+    let mut comments = 0u64;
     while let Some(index) = buffer.find("\n\n") {
         let raw = buffer[..index].to_string();
         buffer.replace_range(..index + 2, "");
@@ -859,6 +925,8 @@ fn take_sse(buffer: &mut String) -> Drained {
             .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with(':'));
         if stored {
             cursor += 1;
+        } else if raw.lines().any(|line| line.trim_start().starts_with(':')) {
+            comments += 1;
         }
         let before = items.len();
         parse_sse_events(&raw, &mut items);
@@ -866,7 +934,7 @@ fn take_sse(buffer: &mut String) -> Drained {
             items.push(SseItem::Ping);
         }
     }
-    Drained { items, cursor }
+    Drained { items, cursor, comments }
 }
 
 fn parse_sse_events(raw: &str, out: &mut Vec<SseItem>) {
@@ -898,6 +966,30 @@ fn parse_sse_events(raw: &str, out: &mut Vec<SseItem>) {
     if value.get("type").and_then(Value::as_str) == Some("run") {
         if let Some(id) = value.get("runID").and_then(Value::as_str).filter(|id| !id.is_empty()) {
             out.push(SseItem::Run(id.to_string()));
+        }
+        return;
+    }
+    if value.get("type").and_then(Value::as_str) == Some("tool_calls") {
+        let calls: Vec<crate::protocol::ToolCall> = value
+            .get("calls")
+            .and_then(Value::as_array)
+            .map(|calls| {
+                calls
+                    .iter()
+                    .filter_map(|call| {
+                        let name = call.get("name").and_then(Value::as_str)?;
+                        let arguments = match call.get("arguments") {
+                            Some(Value::String(text)) => text.clone(),
+                            Some(other) => other.to_string(),
+                            None => "{}".to_string(),
+                        };
+                        Some(crate::protocol::native_call(name, &arguments))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !calls.is_empty() {
+            out.push(SseItem::ToolCalls(calls));
         }
         return;
     }
@@ -1050,7 +1142,36 @@ mod tests {
         .to_string();
         let drained = take_sse(&mut buffer);
         assert_eq!(drained.cursor, 4);
+        assert_eq!(drained.comments, 1);
         assert!(buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_native_tool_call_comes_back_with_the_reply() {
+        let (base, _task) = crate::testsupport::spawn(|_request| crate::testsupport::Response {
+            status: 200,
+            content_type: "text/event-stream",
+            body: concat!(
+                ": open\n\n",
+                "data: {\"type\":\"tool_calls\",\"calls\":[{\"id\":\"c1\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"fish.py\\\",\\\"content\\\":\\\"print(1)\\\\n\\\"}\"}]}\n\n",
+                "data: {\"content\":\"\",\"finish_reason\":\"tool_calls\"}\n\n",
+                "data: [DONE]\n\n",
+            )
+            .into(),
+        })
+        .await;
+        let client = SerikaClient::new(base, "http://127.0.0.1:1").unwrap();
+        let tools = crate::protocol::native_tool_schemas(false, false, false);
+        let reply = client
+            .chat_with_tools("token", "m", "hi", &[], &[], &tools, true, &CancellationToken::new(), |_| {}, |_| {})
+            .await
+            .unwrap();
+        assert!(reply.text.is_empty());
+        assert!(!reply.truncated);
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].name, "write_file");
+        assert_eq!(reply.tool_calls[0].arguments["path"], "fish.py");
+        assert_eq!(reply.tool_calls[0].arguments["content"], "print(1)\n");
     }
 
     #[test]

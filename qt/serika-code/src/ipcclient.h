@@ -110,6 +110,18 @@ class IpcClient : public QObject {
     Q_PROPERTY(QVariantMap approval READ approval NOTIFY approvalChanged)
     Q_PROPERTY(bool planMode READ planMode WRITE setPlanMode NOTIFY planModeChanged)
     Q_PROPERTY(QString bridgeError READ bridgeError NOTIFY bridgeErrorChanged)
+    // Start-up, for the splash: "bridge", "account", "models", "projects", "sessions", "ready".
+    Q_PROPERTY(QString startupStage READ startupStage NOTIFY startupChanged)
+    Q_PROPERTY(double startupProgress READ startupProgress NOTIFY startupChanged)
+    // Signed in and the first chats, projects and models are here (or took too long to wait for).
+    Q_PROPERTY(bool workspaceReady READ workspaceReady NOTIFY startupChanged)
+    // Project picker
+    Q_PROPERTY(QVariantList suggestions READ suggestions NOTIFY suggestionsChanged)
+    Q_PROPERTY(bool suggestionsLoading READ suggestionsLoading NOTIFY suggestionsChanged)
+    Q_PROPERTY(QVariantMap projectBranches READ projectBranches NOTIFY suggestionsChanged)
+    Q_PROPERTY(QVariantList scanRoots READ scanRoots NOTIFY suggestionsChanged)
+    Q_PROPERTY(QString defaultProjectParent READ defaultProjectParent NOTIFY suggestionsChanged)
+    Q_PROPERTY(QVariantMap cloneState READ cloneState NOTIFY cloneStateChanged)
     // Browser
     Q_PROPERTY(QVariantMap browser READ browser NOTIFY browserChanged)
     Q_PROPERTY(bool browserBusy READ browserBusy NOTIFY browserChanged)
@@ -186,6 +198,15 @@ public:
     QVariantMap approval() const { return m_approval; }
     bool planMode() const { return m_planMode; }
     QString bridgeError() const { return m_bridgeError; }
+    QString startupStage() const { return m_startupStage; }
+    double startupProgress() const;
+    bool workspaceReady() const { return m_workspaceReady; }
+    QVariantList suggestions() const { return m_suggestions; }
+    bool suggestionsLoading() const { return m_suggestionsLoading; }
+    QVariantMap projectBranches() const { return m_projectBranches; }
+    QVariantList scanRoots() const { return m_scanRoots; }
+    QString defaultProjectParent() const { return m_defaultProjectParent; }
+    QVariantMap cloneState() const { return m_cloneState; }
     QVariantMap browser() const { return m_browser; }
     bool browserBusy() const { return m_browserBusy; }
     QString browserError() const { return m_browserError; }
@@ -312,6 +333,20 @@ public:
     Q_INVOKABLE QString folderName(const QString &path) const;
     Q_INVOKABLE void focusDiff(const QString &path);
     Q_INVOKABLE void requestPanel(const QString &which);
+    // Stop the agent process if it is still there and start a fresh one (the splash's Retry).
+    Q_INVOKABLE void restartBridge();
+    // Project picker: git repositories found on this machine (cached by the agent).
+    Q_INVOKABLE void suggestProjects(bool refresh = false);
+    // Make parent/name (optionally `git init` it) and open it as a project: projectFolderResult.
+    Q_INVOKABLE void createProjectFolder(const QString &parent, const QString &name, bool gitInit);
+    // git clone url into parent/name, then open it; progress in cloneState.
+    Q_INVOKABLE void cloneProject(const QString &url, const QString &parent, const QString &name);
+    Q_INVOKABLE void cancelClone();
+    Q_INVOKABLE void resetClone();
+    // Add a folder as a project and start a new chat in it (like choosing it in the folder dialog).
+    Q_INVOKABLE void openProject(const QString &path);
+    Q_INVOKABLE QString localPath(const QUrl &url) const;
+    Q_INVOKABLE QUrl folderUrl(const QString &path) const;
 
 signals:
     void accountChanged();
@@ -333,6 +368,10 @@ signals:
     void approvalChanged();
     void planModeChanged();
     void bridgeErrorChanged();
+    void startupChanged();
+    void suggestionsChanged();
+    void cloneStateChanged();
+    void projectFolderResult(bool ok, const QString &pathOrError);
     void browserChanged();
     void browserActivity();
     void queueChanged();
@@ -491,6 +530,25 @@ private:
     QString m_status, m_notice;
     QVariantMap m_approval;
     QString m_bridgeError;
+    // Start-up progress (see startupStage).
+    QString m_startupStage = QStringLiteral("bridge");
+    QSet<QString> m_startupWaiting;
+    bool m_workspaceReady = false;
+    bool m_restarting = false;
+    QTimer m_startupGrace;
+    void noteLoaded(const QString &tag);
+    void updateStartup();
+    // Project picker
+    QVariantList m_suggestions;
+    bool m_suggestionsLoading = false;
+    QVariantMap m_projectBranches;
+    QVariantList m_scanRoots;
+    QString m_defaultProjectParent;
+    QVariantMap m_cloneState;   // {id, running, phase, percent, overall, line, error, path, done}
+    QTimer *m_demoClone = nullptr;
+    void setCloneState(const QVariantMap &changes);
+    void handlePickerAnswer(const QString &tag, const QJsonObject &obj);
+    void demoSuggestions();
 
     QVariantMap m_browser;
     bool m_browserBusy = false;

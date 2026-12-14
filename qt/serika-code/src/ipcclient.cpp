@@ -15,6 +15,7 @@
 #include <QDesktopServices>
 #include <QMimeData>
 #include <QPainter>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QUuid>
@@ -53,17 +54,28 @@ QString dataUrl(const QString &base64) { return QStringLiteral("data:image/jpeg;
 IpcClient::IpcClient(bool demo, QObject *parent) : QObject(parent), m_demo(demo) {
     connect(&m_process, &QProcess::readyReadStandardOutput, this, &IpcClient::onReadyRead);
     connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        if (m_restarting)
+            return;
         m_bridgeError = m_process.errorString();
         emit bridgeErrorChanged();
     });
     connect(&m_process, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
-        if (m_bridgeError.isEmpty() && !m_demo) {
+        if (m_bridgeError.isEmpty() && !m_demo && !m_restarting) {
             m_bridgeError = QStringLiteral("The Serika agent stopped unexpectedly.");
             emit bridgeErrorChanged();
         }
     });
     m_queueTimer.setSingleShot(true);
     connect(&m_queueTimer, &QTimer::timeout, this, &IpcClient::resumeQueue);
+    // Never hold the window on the splash for slow lists: after this, open with what is there.
+    m_startupGrace.setSingleShot(true);
+    m_startupGrace.setInterval(1500);
+    connect(&m_startupGrace, &QTimer::timeout, this, [this]() {
+        if (m_signedIn && !m_workspaceReady) {
+            m_workspaceReady = true;
+            updateStartup();
+        }
+    });
     startProcess();
 }
 
@@ -78,6 +90,8 @@ IpcClient::~IpcClient() {
 }
 
 void IpcClient::startProcess() {
+    m_startupStage = QStringLiteral("bridge");
+    emit startupChanged();
     const QString program = findSerika();
     if (program.isEmpty()) {
         m_bridgeError = QStringLiteral("Could not find the serika command line. Build it with cargo first.");
@@ -94,6 +108,9 @@ void IpcClient::startProcess() {
         emit bridgeErrorChanged();
         return;
     }
+    if (!m_accountLoaded)
+        m_startupWaiting.insert(QStringLiteral("account"));
+    updateStartup();
     request(QStringLiteral("settings.get"), {}, QStringLiteral("settings"));
     request(QStringLiteral("ui.get"), {}, QStringLiteral("ui"));
     request(QStringLiteral("auth.background"), {}, QStringLiteral("background"));
@@ -168,6 +185,8 @@ void IpcClient::handleLine(const QByteArray &line) {
     }
     const int id = obj.value(QStringLiteral("id")).toInt();
     QString tag = m_tags.take(id);
+    // Once this answer is applied, the splash can move on.
+    const auto loaded = qScopeGuard([this, tag]() { noteLoaded(tag); });
     if (tag.startsWith(QLatin1String("browserPoll#"))) {
         // A poll that left before the latest tab action describes the old state.
         if (tag.mid(12).toULongLong() != m_browserEpoch || m_browserInFlight)
@@ -184,6 +203,9 @@ void IpcClient::handleLine(const QByteArray &line) {
         // Local preferences already hold the change; a late answer could undo a newer one.
         if (!obj.value(QStringLiteral("ok")).toBool())
             setNotice(obj.value(QStringLiteral("error")).toString());
+        return;
+    } else if (tag == QLatin1String("suggest") || tag == QLatin1String("createFolder") || tag.startsWith(QLatin1String("clone#"))) {
+        handlePickerAnswer(tag, obj);
         return;
     }
     if (!obj.value(QStringLiteral("ok")).toBool()) {
@@ -215,6 +237,10 @@ void IpcClient::handleLine(const QByteArray &line) {
             m_providersLoading = false;
             emit providersChanged();
             setNotice(error);
+        } else if (tag == QLatin1String("account") && !m_accountLoaded) {
+            // Without an account there is nothing to show: say so, with a way to try again.
+            m_bridgeError = QStringLiteral("Could not load your account: %1").arg(error);
+            emit bridgeErrorChanged();
         } else if (tag != QLatin1String("background") && tag != QLatin1String("account") && tag != QLatin1String("models") &&
                    tag != QLatin1String("browserPoll") && tag != QLatin1String("browserMouse") &&
                    tag != QLatin1String("browserStream") && tag != QLatin1String("git") &&
@@ -253,6 +279,12 @@ void IpcClient::handleResponse(const QString &tag, const QJsonObject &result) {
         if (m_demo && tag == QLatin1String("account"))
             return;
         applyAccount(result);
+        // Signing in from the sign-in page goes straight to the app; it fills in as lists arrive.
+        if (authTag && m_signedIn && !m_workspaceReady) {
+            m_workspaceReady = true;
+            m_startupWaiting.clear();
+            updateStartup();
+        }
         if (authTag)
             emit authFinished(m_signedIn, QString(), false);
         if (m_signedIn && authTag)
@@ -614,6 +646,15 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
             applyModels(obj);
         return;
     }
+    if (event == QLatin1String("cloneProgress")) {
+        if (obj.value(QStringLiteral("id")).toString() == m_cloneState.value(QStringLiteral("id")).toString()
+            && m_cloneState.value(QStringLiteral("running")).toBool())
+            setCloneState({{QStringLiteral("phase"), obj.value(QStringLiteral("phase")).toString()},
+                           {QStringLiteral("percent"), obj.value(QStringLiteral("percent")).toInt(-1)},
+                           {QStringLiteral("overall"), obj.value(QStringLiteral("overall")).toDouble()},
+                           {QStringLiteral("line"), obj.value(QStringLiteral("line")).toString()}});
+        return;
+    }
     if (event == QLatin1String("gitAccounts")) {
         m_gitAccounts = obj.toVariantMap();
         m_gitAccounts.remove(QStringLiteral("event"));
@@ -863,6 +904,8 @@ void IpcClient::applyAccount(const QJsonObject &result) {
     m_weeklyLimit = result.value(QStringLiteral("weeklyLimit")).toDouble(-1);
     m_weeklyResetsAt = result.value(QStringLiteral("weeklyResetsAt")).toString();
     if (!m_signedIn) {
+        // Signing in again waits for the new account's lists like a fresh start.
+        m_workspaceReady = false;
         m_view->clear();
         m_sessions.clear();
         m_projects.clear();
@@ -1044,6 +1087,7 @@ void IpcClient::consumeMagicLink(const QString &token, const QString &twoFactor)
 void IpcClient::logout() {
     if (m_demo) {
         m_signedIn = false;
+        m_workspaceReady = false;
         emit accountChanged();
         return;
     }
@@ -1054,6 +1098,11 @@ void IpcClient::logout() {
 }
 
 void IpcClient::refresh() {
+    if (!m_workspaceReady && m_process.state() == QProcess::Running) {
+        m_startupWaiting.insert(QStringLiteral("models"));
+        m_startupWaiting.insert(QStringLiteral("sessions"));
+        m_startupWaiting.insert(QStringLiteral("projects"));
+    }
     request(QStringLiteral("account"), {}, QStringLiteral("account"));
     request(QStringLiteral("models"), {}, QStringLiteral("models"));
     request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
@@ -2297,14 +2346,17 @@ void IpcClient::loadDemo() {
                   session("d", "Build Pomodoro timer in React", 86400 * 12, "C:/Code/pomodoro"),
                   session("e", "OAuth 2.0 flow diagram", 86400 * 40, "C:/Code/storefront")};
     emit sessionsChanged();
-    m_projects = {QVariantMap{{QStringLiteral("path"), s("C:/Code/acme-api")}, {QStringLiteral("name"), s("acme-api")}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 2}, {QStringLiteral("current"), true}},
-                  QVariantMap{{QStringLiteral("path"), s("C:/Code/storefront")}, {QStringLiteral("name"), s("storefront")}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 2}, {QStringLiteral("current"), false}},
-                  QVariantMap{{QStringLiteral("path"), s("C:/Code/pomodoro")}, {QStringLiteral("name"), s("pomodoro")}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 1}, {QStringLiteral("current"), false}},
-                  QVariantMap{{QStringLiteral("path"), s("C:/Code/old-prototype")}, {QStringLiteral("name"), s("old-prototype")}, {QStringLiteral("exists"), false}, {QStringLiteral("sessionCount"), 0}, {QStringLiteral("current"), false}}};
+    m_projects = {QVariantMap{{QStringLiteral("path"), s("C:/Code/acme-api")}, {QStringLiteral("name"), s("acme-api")}, {QStringLiteral("lastUsed"), now - 1800}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 2}, {QStringLiteral("current"), true}},
+                  QVariantMap{{QStringLiteral("path"), s("C:/Code/storefront")}, {QStringLiteral("name"), s("storefront")}, {QStringLiteral("lastUsed"), now - 86400 * 3}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 2}, {QStringLiteral("current"), false}},
+                  QVariantMap{{QStringLiteral("path"), s("C:/Code/pomodoro")}, {QStringLiteral("name"), s("pomodoro")}, {QStringLiteral("lastUsed"), now - 86400 * 12}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 1}, {QStringLiteral("current"), false}},
+                  QVariantMap{{QStringLiteral("path"), s("C:/Code/old-prototype")}, {QStringLiteral("name"), s("old-prototype")}, {QStringLiteral("lastUsed"), now - 86400 * 60}, {QStringLiteral("exists"), false}, {QStringLiteral("sessionCount"), 0}, {QStringLiteral("current"), false}}};
     emit projectsChanged();
     m_projectName = QStringLiteral("acme-api");
     m_projectPath = s("C:/Code/acme-api");
     emit settingsChanged();
+    m_startupWaiting.clear();
+    m_workspaceReady = true;
+    updateStartup();
     Q_UNUSED(here)
 
     QVariantList turns;
@@ -2436,4 +2488,291 @@ void IpcClient::focusDiff(const QString &path) {
 
 void IpcClient::requestPanel(const QString &which) {
     emit panelRequested(which);
+}
+
+// ---- Start-up -------------------------------------------------------------------------------
+
+void IpcClient::noteLoaded(const QString &tag) {
+    if (m_startupWaiting.isEmpty())
+        return;
+    QString key = tag;
+    if (tag == QLatin1String("projectsCheck") || tag == QLatin1String("projectsRecheck"))
+        key = QStringLiteral("projects");
+    if (m_startupWaiting.remove(key))
+        updateStartup();
+}
+
+void IpcClient::updateStartup() {
+    static const QStringList lists{QStringLiteral("models"), QStringLiteral("projects"), QStringLiteral("sessions")};
+    QString stage;
+    if (m_process.state() != QProcess::Running && !m_accountLoaded)
+        stage = QStringLiteral("bridge");
+    else if (m_startupWaiting.contains(QStringLiteral("account")) || !m_accountLoaded)
+        stage = QStringLiteral("account");
+    else if (!m_signedIn || m_workspaceReady)
+        stage = QStringLiteral("ready");
+    else {
+        for (const QString &list : lists) {
+            if (m_startupWaiting.contains(list)) {
+                stage = list;
+                break;
+            }
+        }
+        if (stage.isEmpty()) {
+            m_workspaceReady = true;
+            stage = QStringLiteral("ready");
+        } else if (!m_startupGrace.isActive()) {
+            m_startupGrace.start();
+        }
+    }
+    if (stage == QLatin1String("ready"))
+        m_startupGrace.stop();
+    m_startupStage = stage;
+    emit startupChanged();
+}
+
+double IpcClient::startupProgress() const {
+    if (m_startupStage == QLatin1String("ready"))
+        return 1.0;
+    if (m_startupStage == QLatin1String("bridge"))
+        return 0.1;
+    if (m_startupStage == QLatin1String("account"))
+        return 0.3;
+    int left = 0;
+    for (const char *list : {"models", "projects", "sessions"})
+        left += m_startupWaiting.contains(QString::fromLatin1(list)) ? 1 : 0;
+    return 0.45 + 0.5 * (3 - left) / 3.0;
+}
+
+void IpcClient::restartBridge() {
+    m_restarting = true;
+    if (m_process.state() != QProcess::NotRunning) {
+        m_process.kill();
+        m_process.waitForFinished(1500);
+    }
+    m_restarting = false;
+    m_buffer.clear();
+    m_tags.clear();
+    // Chats that were running went with the old process.
+    for (auto it = m_runs.begin(); it != m_runs.end(); ++it) {
+        if (it->model && it->model != m_view)
+            it->model->deleteLater();
+    }
+    m_runs.clear();
+    m_viewRun.clear();
+    emit liveChatsChanged();
+    if (m_running)
+        setRunning(false);
+    if (!m_approval.isEmpty()) {
+        m_approval.clear();
+        emit approvalChanged();
+    }
+    m_browserQueue.clear();
+    m_browserInFlight = false;
+    m_gitBusy.clear();
+    m_startupWaiting.clear();
+    m_bridgeError.clear();
+    emit bridgeErrorChanged();
+    m_startupStage = QStringLiteral("bridge");
+    emit startupChanged();
+    // A moment for the old process to let go of its files before the new one opens them.
+    QTimer::singleShot(150, this, &IpcClient::startProcess);
+}
+
+// ---- Project picker ---------------------------------------------------------------------------
+
+void IpcClient::suggestProjects(bool refresh) {
+    m_suggestionsLoading = true;
+    emit suggestionsChanged();
+    if (m_demo) {
+        QTimer::singleShot(refresh ? 900 : 450, this, &IpcClient::demoSuggestions);
+        return;
+    }
+    request(QStringLiteral("projects.suggest"), {{QStringLiteral("refresh"), refresh}}, QStringLiteral("suggest"));
+}
+
+void IpcClient::demoSuggestions() {
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const auto repo = [now](const char *path, const char *branch, qint64 ago) {
+        const QString p = s(path);
+        return QVariantMap{{QStringLiteral("path"), p}, {QStringLiteral("name"), p.section(QLatin1Char('/'), -1)},
+                           {QStringLiteral("branch"), s(branch)}, {QStringLiteral("modified"), now - ago}};
+    };
+    m_suggestions = {repo("C:/Users/alex/Documents/GitHub/serika-ui", "main", 3600 * 3),
+                     repo("C:/Users/alex/Documents/GitHub/dotfiles", "master", 86400 * 2),
+                     repo("C:/Users/alex/dev/rust-playground", "feat/async-traits", 86400 * 6),
+                     repo("C:/Users/alex/source/repos/tauri-notes", "main", 86400 * 19),
+                     repo("C:/Users/alex/Code/advent-of-code", "2026", 86400 * 45),
+                     repo("C:/Users/alex/Documents/GitHub/blog", "drafts", 86400 * 90)};
+    // Keyed by path here; the agent keys them like projects.list's "key".
+    m_projectBranches = {{QStringLiteral("C:/Code/acme-api"), s("feat/live-models")},
+                         {QStringLiteral("C:/Code/storefront"), s("main")},
+                         {QStringLiteral("C:/Code/pomodoro"), s("dev")}};
+    m_scanRoots = {s("C:/Users/alex/Documents/GitHub"), s("C:/Users/alex/source/repos"), s("C:/Users/alex/dev"), s("C:/Code")};
+    m_defaultProjectParent = s("C:/Users/alex/Documents/GitHub");
+    m_suggestionsLoading = false;
+    emit suggestionsChanged();
+}
+
+void IpcClient::createProjectFolder(const QString &parent, const QString &name, bool gitInit) {
+    if (m_demo) {
+        const QString path = QDir::cleanPath(parent + QLatin1Char('/') + name.trimmed());
+        QTimer::singleShot(450, this, [this, path]() {
+            emit projectFolderResult(true, path);
+            openProject(path);
+        });
+        return;
+    }
+    request(QStringLiteral("projects.createFolder"),
+            {{QStringLiteral("parent"), parent}, {QStringLiteral("name"), name}, {QStringLiteral("git"), gitInit}},
+            QStringLiteral("createFolder"));
+}
+
+void IpcClient::setCloneState(const QVariantMap &changes) {
+    for (auto it = changes.begin(); it != changes.end(); ++it)
+        m_cloneState.insert(it.key(), it.value());
+    emit cloneStateChanged();
+}
+
+void IpcClient::cloneProject(const QString &url, const QString &parent, const QString &name) {
+    if (m_cloneState.value(QStringLiteral("running")).toBool())
+        return;
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_cloneState = {{QStringLiteral("id"), id}, {QStringLiteral("running"), true}, {QStringLiteral("phase"), QString()},
+                    {QStringLiteral("percent"), -1}, {QStringLiteral("overall"), 0.0}, {QStringLiteral("line"), QString()},
+                    {QStringLiteral("error"), QString()}, {QStringLiteral("path"), QString()}, {QStringLiteral("done"), false},
+                    {QStringLiteral("cancelled"), false}, {QStringLiteral("url"), url}};
+    emit cloneStateChanged();
+    if (m_demo) {
+        // A pretend clone that takes about twelve seconds, for screenshots.
+        const QString path = QDir::cleanPath(parent + QLatin1Char('/') + name);
+        delete m_demoClone;
+        m_demoClone = new QTimer(this);
+        m_demoClone->setInterval(100);
+        // An address with "missing" in it fails the way git does, to show the error state.
+        const bool fails = url.contains(QLatin1String("missing"));
+        connect(m_demoClone, &QTimer::timeout, this, [this, path, fails, url]() {
+            if (fails && m_cloneState.value(QStringLiteral("overall")).toDouble() >= 0.02) {
+                m_demoClone->stop();
+                setCloneState({{QStringLiteral("running"), false},
+                               {QStringLiteral("error"), QStringLiteral("remote: Repository not found.\nfatal: repository '%1/' not found").arg(url)}});
+                return;
+            }
+            const double overall = qMin(1.0, m_cloneState.value(QStringLiteral("overall")).toDouble() + 0.008);
+            struct Phase { const char *name; double start, span; };
+            static const Phase phases[] = {{"Enumerating objects", 0, 0.02}, {"Counting objects", 0.02, 0.04},
+                                           {"Compressing objects", 0.06, 0.06}, {"Receiving objects", 0.12, 0.68},
+                                           {"Resolving deltas", 0.8, 0.12}, {"Updating files", 0.92, 0.08}};
+            const Phase *phase = &phases[0];
+            for (const Phase &p : phases)
+                if (overall >= p.start)
+                    phase = &p;
+            const int percent = qBound(0, int((overall - phase->start) / phase->span * 100), 100);
+            const int total = 4812;
+            QString line = QStringLiteral("%1: %2% (%3/%4)").arg(s(phase->name)).arg(percent).arg(total * percent / 100).arg(total);
+            if (qstrcmp(phase->name, "Receiving objects") == 0)
+                line += QStringLiteral(", %1 MiB | 3.12 MiB/s").arg(QString::number(18.4 * percent / 100, 'f', 2));
+            setCloneState({{QStringLiteral("phase"), s(phase->name)}, {QStringLiteral("percent"), percent},
+                           {QStringLiteral("overall"), overall}, {QStringLiteral("line"), line}});
+            if (overall >= 1.0) {
+                m_demoClone->stop();
+                setCloneState({{QStringLiteral("running"), false}, {QStringLiteral("done"), true}, {QStringLiteral("path"), path}});
+                openProject(path);
+            }
+        });
+        m_demoClone->start();
+        return;
+    }
+    request(QStringLiteral("projects.clone"),
+            {{QStringLiteral("id"), id}, {QStringLiteral("url"), url}, {QStringLiteral("parent"), parent}, {QStringLiteral("name"), name}},
+            QStringLiteral("clone#") + id);
+}
+
+void IpcClient::cancelClone() {
+    if (!m_cloneState.value(QStringLiteral("running")).toBool())
+        return;
+    if (m_demoClone)
+        m_demoClone->stop();
+    else
+        request(QStringLiteral("projects.cloneCancel"), {{QStringLiteral("id"), m_cloneState.value(QStringLiteral("id")).toString()}},
+                QStringLiteral("cloneCancel"));
+    setCloneState({{QStringLiteral("running"), false}, {QStringLiteral("cancelled"), true}});
+}
+
+void IpcClient::resetClone() {
+    if (m_cloneState.value(QStringLiteral("running")).toBool())
+        return;
+    m_cloneState.clear();
+    emit cloneStateChanged();
+}
+
+void IpcClient::handlePickerAnswer(const QString &tag, const QJsonObject &obj) {
+    const bool ok = obj.value(QStringLiteral("ok")).toBool();
+    const QString error = obj.value(QStringLiteral("error")).toString();
+    const QJsonObject result = obj.value(QStringLiteral("result")).toObject();
+    if (tag == QLatin1String("suggest")) {
+        if (ok) {
+            m_suggestions = result.value(QStringLiteral("repos")).toArray().toVariantList();
+            m_projectBranches = result.value(QStringLiteral("branches")).toObject().toVariantMap();
+            m_scanRoots = result.value(QStringLiteral("roots")).toArray().toVariantList();
+            m_defaultProjectParent = result.value(QStringLiteral("defaultParent")).toString();
+        }
+        m_suggestionsLoading = false;
+        emit suggestionsChanged();
+    } else if (tag == QLatin1String("createFolder")) {
+        const QString path = result.value(QStringLiteral("path")).toString();
+        emit projectFolderResult(ok, ok ? path : error);
+        if (ok)
+            openProject(path);
+    } else {
+        // A clone you cancelled (or one from before) is not the one on screen.
+        if (tag.mid(6) != m_cloneState.value(QStringLiteral("id")).toString())
+            return;
+        if (ok) {
+            const QString path = result.value(QStringLiteral("path")).toString();
+            setCloneState({{QStringLiteral("running"), false}, {QStringLiteral("done"), true}, {QStringLiteral("path"), path},
+                           {QStringLiteral("overall"), 1.0}});
+            openProject(path);
+        } else if (!m_cloneState.value(QStringLiteral("cancelled")).toBool()) {
+            const bool cancelled = error == QLatin1String("cancelled");
+            setCloneState({{QStringLiteral("running"), false}, {QStringLiteral("cancelled"), cancelled},
+                           {QStringLiteral("error"), cancelled ? QString() : error}});
+        }
+    }
+}
+
+void IpcClient::openProject(const QString &path) {
+    if (path.isEmpty())
+        return;
+    if (!m_demo) {
+        addProject(QUrl::fromLocalFile(path));
+        return;
+    }
+    // Sample data: pretend the folder is there.
+    const QString name = folderName(path);
+    QVariantList list;
+    list.append(QVariantMap{{QStringLiteral("path"), path}, {QStringLiteral("name"), name}, {QStringLiteral("exists"), true},
+                            {QStringLiteral("sessionCount"), 0}, {QStringLiteral("current"), true},
+                            {QStringLiteral("lastUsed"), QDateTime::currentSecsSinceEpoch()}});
+    for (const QVariant &item : std::as_const(m_projects)) {
+        QVariantMap row = item.toMap();
+        if (QDir::cleanPath(row.value(QStringLiteral("path")).toString()).compare(QDir::cleanPath(path), Qt::CaseInsensitive) == 0)
+            continue;
+        row.insert(QStringLiteral("current"), false);
+        list.append(row);
+    }
+    m_projects = list;
+    m_projectName = name;
+    m_projectPath = path;
+    emit projectsChanged();
+    emit settingsChanged();
+    newChat();
+}
+
+QString IpcClient::localPath(const QUrl &url) const {
+    return url.isLocalFile() ? QDir::toNativeSeparators(url.toLocalFile()) : url.toString();
+}
+
+QUrl IpcClient::folderUrl(const QString &path) const {
+    return path.isEmpty() ? QUrl() : QUrl::fromLocalFile(path);
 }

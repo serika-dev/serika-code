@@ -132,7 +132,36 @@ fn extract_tool_fences(text: &str) -> (String, Vec<ToolCall>) {
     let mut calls = Vec::new();
     let mut rest = text;
 
-    while let Some((start, body_at, close_marker, is_generic_json)) = find_fence(rest) {
+    loop {
+        // Tag-style calls (<tool name="...">, <invoke>, <write_file>) carry raw file text, which
+        // may itself contain ``` fences. Whichever kind opens first is read first.
+        let fence = find_fence(rest);
+        if let Some(xml) = find_xml_open(rest) {
+            if fence.map_or(true, |(at, ..)| xml.start < at) {
+                let (prose, early) = peel_solar_calls(&rest[..xml.start]);
+                visible.push_str(&prose);
+                calls.extend(early);
+                match take_xml_call(rest, &xml) {
+                    Some((found, consumed)) => {
+                        calls.extend(found);
+                        rest = &rest[consumed..];
+                        if rest.starts_with('\n') {
+                            rest = &rest[1..];
+                        }
+                    }
+                    None => {
+                        // Not a tool after all (prose that mentions a tag): keep it as text.
+                        let step = xml.start + xml.open_len;
+                        visible.push_str(&rest[xml.start..step]);
+                        rest = &rest[step..];
+                    }
+                }
+                continue;
+            }
+        }
+        let Some((start, body_at, close_marker, is_generic_json)) = fence else {
+            break;
+        };
         let (prose, early) = peel_solar_calls(&rest[..start]);
         visible.push_str(&prose);
         calls.extend(early);
@@ -183,6 +212,221 @@ fn extract_tool_fences(text: &str) -> (String, Vec<ToolCall>) {
     let (visible, extra) = peel_solar_calls(&visible);
     calls.extend(extra);
     (visible.trim().to_string(), calls)
+}
+
+/// Where a tag-style tool call opens.
+struct XmlOpen {
+    start: usize,
+    /// Length of the opening tag, `>` included.
+    open_len: usize,
+    name: String,
+    /// The tag that closes this call: `</tool>`, `</invoke>`, `</write_file>`…
+    close: String,
+    /// `<invoke>` takes `<parameter name="k">` children; the others take `<k>` children.
+    parameter_children: bool,
+}
+
+/// Arguments whose value is file text or a patch: raw, possibly long, possibly holding tags.
+const RAW_ARGS: &[&str] = &["content", "patch", "replace", "search", "text"];
+const NUMBER_ARGS: &[&str] = &["depth", "offset", "limit", "max_results", "timeout_secs", "id", "amount", "tab"];
+const BOOL_ARGS: &[&str] = &["regex", "all", "submit"];
+
+/// The first tag-style tool call in `text`:
+/// `<tool name="write_file">`, `<invoke name="write_file">`, or `<write_file>` for a known tool.
+fn find_xml_open(text: &str) -> Option<XmlOpen> {
+    let mut from = 0;
+    while let Some(rel) = text[from..].find('<') {
+        let at = from + rel;
+        from = at + 1;
+        let rest = &text[at + 1..];
+        let tag_end = rest.find(|c: char| c == '>' || c == ' ' || c == '\n' || c == '/').unwrap_or(rest.len());
+        let tag = &rest[..tag_end];
+        let Some(gt) = rest.find('>') else { continue };
+        // An opening tag stays on one line and is short.
+        if gt > 120 || rest[..gt].contains('\n') {
+            continue;
+        }
+        let head = &rest[..gt];
+        let open_len = gt + 2;
+        if tag == "tool" || tag == "invoke" {
+            let Some(name) = attr_value(head, "name") else { continue };
+            if !known_tool(&name) {
+                continue;
+            }
+            return Some(XmlOpen {
+                start: at,
+                open_len,
+                close: format!("</{tag}>"),
+                parameter_children: tag == "invoke",
+                name,
+            });
+        }
+        if tag_end == gt && known_tool(tag) {
+            return Some(XmlOpen {
+                start: at,
+                open_len,
+                name: tag.to_string(),
+                close: format!("</{tag}>"),
+                parameter_children: false,
+            });
+        }
+    }
+    None
+}
+
+/// `name="x"`, `name='x'` or `name=x` inside an opening tag.
+fn attr_value(head: &str, attr: &str) -> Option<String> {
+    let key = format!("{attr}=");
+    let at = head.find(&key)? + key.len();
+    let rest = &head[at..];
+    let value = match rest.chars().next()? {
+        quote @ ('"' | '\'') => {
+            let body = &rest[1..];
+            &body[..body.find(quote)?]
+        }
+        _ => &rest[..rest.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(rest.len())],
+    };
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Read the call that `open` starts. Returns the calls and how far into `text` they reach.
+fn take_xml_call(text: &str, open: &XmlOpen) -> Option<(Vec<ToolCall>, usize)> {
+    let body_at = open.start + open.open_len;
+    // The call ends at its last closing tag before the next call opens, so a file
+    // body that happens to contain `</tool>` does not cut it short.
+    let next_open = find_xml_open(&text[body_at..]).map(|next| body_at + next.start).unwrap_or(text.len());
+    let window = &text[body_at..next_open];
+    let (body, end) = match window.rfind(&open.close) {
+        Some(close) => (&window[..close], body_at + close + open.close.len()),
+        // Never closed (the reply was cut, or the model stopped): read what is there.
+        None => (window, next_open),
+    };
+    let args = parse_xml_args(body, open.parameter_children);
+    // A bare `<read_file>` with nothing inside is prose, unless the tool needs no arguments.
+    if args.is_empty() && !body.trim().is_empty() && !body.trim().starts_with('{') {
+        return None;
+    }
+    let arguments = if args.is_empty() && body.trim().starts_with('{') {
+        // `<tool name="x">{"path":"a"}</tool>`: JSON arguments inside the tag.
+        match serde_json::from_str::<Value>(trim_literal_newlines(body)) {
+            Ok(Value::Object(map)) => match map.get("arguments") {
+                Some(Value::Object(inner)) => Value::Object(inner.clone()),
+                _ => Value::Object(map),
+            },
+            _ => return None,
+        }
+    } else {
+        Value::Object(args)
+    };
+    Some((vec![ToolCall { name: open.name.clone(), arguments }], end))
+}
+
+/// `<path>a.rs</path><content>…</content>` or `<parameter name="path">a.rs</parameter>`.
+fn parse_xml_args(body: &str, parameter_children: bool) -> serde_json::Map<String, Value> {
+    let mut args = serde_json::Map::new();
+    let mut cursor = 0;
+    while let Some(rel) = body[cursor..].find('<') {
+        let at = cursor + rel;
+        let rest = &body[at + 1..];
+        let Some(gt) = rest.find('>') else { break };
+        let head = &rest[..gt];
+        if head.starts_with('/') || head.contains('\n') {
+            cursor = at + 1;
+            continue;
+        }
+        let tag = head.split_whitespace().next().unwrap_or("");
+        let (key, close) = if parameter_children || tag == "parameter" || tag == "arg" || tag == "param" {
+            match attr_value(head, "name") {
+                Some(key) => (key, format!("</{tag}>")),
+                None => {
+                    cursor = at + 1;
+                    continue;
+                }
+            }
+        } else {
+            (tag.to_string(), format!("</{tag}>"))
+        };
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            cursor = at + 1;
+            continue;
+        }
+        let value_at = at + 1 + gt + 1;
+        let tail = &body[value_at..];
+        // File text may contain its own closing tag; take the last one for raw arguments.
+        let close_rel = if RAW_ARGS.contains(&key.as_str()) { tail.rfind(&close) } else { tail.find(&close) };
+        let Some(close_rel) = close_rel else {
+            // An argument that was never closed runs to the end of the call.
+            args.insert(key.clone(), xml_value(&key, tail));
+            break;
+        };
+        args.insert(key.clone(), xml_value(&key, &tail[..close_rel]));
+        cursor = value_at + close_rel + close.len();
+    }
+    args
+}
+
+fn xml_value(key: &str, raw: &str) -> Value {
+    let raw = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|inner| inner.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    if RAW_ARGS.contains(&key) {
+        // Keep the text as written, minus the line break after the opening tag and the one
+        // before the closing tag.
+        let raw = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n')).unwrap_or(raw);
+        let raw = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw);
+        return Value::String(raw.to_string());
+    }
+    let trimmed = raw.trim();
+    if NUMBER_ARGS.contains(&key) {
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return Value::from(n);
+        }
+    }
+    if BOOL_ARGS.contains(&key) {
+        match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => return Value::Bool(true),
+            "false" | "no" | "0" => return Value::Bool(false),
+            _ => {}
+        }
+    }
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            return value;
+        }
+    }
+    if key == "paths" {
+        let items: Vec<Value> = trimmed
+            .split(['\n', ','])
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| Value::String(item.to_string()))
+            .collect();
+        return Value::Array(items);
+    }
+    Value::String(trimmed.to_string())
+}
+
+/// A tool call in the tag form the instructions teach. History keeps calls in this form so the
+/// model sees its own earlier calls written the right way, and copies that.
+pub fn render_call(call: &ToolCall) -> String {
+    let mut out = format!("<tool name=\"{}\">\n", call.name);
+    if let Some(map) = call.arguments.as_object() {
+        for (key, value) in map {
+            let text = match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            if RAW_ARGS.contains(&key.as_str()) {
+                out.push_str(&format!("<{key}>\n{text}\n</{key}>\n"));
+            } else {
+                out.push_str(&format!("<{key}>{text}</{key}>\n"));
+            }
+        }
+    }
+    out.push_str("</tool>");
+    out
 }
 
 fn find_fence(text: &str) -> Option<(usize, usize, &'static str, bool)> {
@@ -419,20 +663,59 @@ fn partial_tool_open(text: &str) -> Option<usize> {
     best
 }
 
+/// A tag-style tool call whose opening tag has only partly arrived (`<tool name="repl`).
+fn partial_xml_open(text: &str) -> Option<usize> {
+    let lt = text.rfind('<')?;
+    let tail = &text[lt + 1..];
+    if tail.contains('>') || tail.contains('\n') || tail.len() > 100 {
+        return None;
+    }
+    let word = tail.split([' ', '/']).next().unwrap_or("");
+    let maybe = |name: &str| name.starts_with(word) || word.starts_with(name);
+    let hold = maybe("tool") || maybe("invoke") || KNOWN_TOOLS.iter().any(|tool| maybe(tool));
+    (hold && !word.is_empty() || tail.is_empty()).then_some(lt)
+}
+
 /// What the model should see again. Tool tokens stay out of later requests.
 pub fn sanitize_for_model(role: &str, content: &str) -> String {
     if role != "assistant" {
         return content.to_string();
     }
     let (visible, _, calls) = extract_reasoning_and_tool_calls(content);
-    if visible.trim().is_empty() && calls.iter().any(|call| !call.name.is_empty()) {
-        return called_summary(&calls);
+    // The calls stay, rewritten in the one form the instructions teach. A model that sees
+    // "Called write_file a.rs." in its history starts answering with that sentence instead
+    // of a call. Think blocks and Solar's special tokens are left out.
+    let rendered: Vec<String> = calls
+        .iter()
+        .filter(|call| !call.name.is_empty())
+        .map(|call| render_call(&clip_call(call)))
+        .collect();
+    match (visible.trim().is_empty(), rendered.is_empty()) {
+        (_, true) => visible,
+        (true, false) => rendered.join("\n"),
+        (false, false) => format!("{visible}\n\n{}", rendered.join("\n")),
     }
-    if visible.is_empty() {
-        String::new()
-    } else {
-        visible
+}
+
+/// A call as history keeps it: a huge file body is cut so it does not crowd out the
+/// conversation. The file itself is on disk; the model can read it again.
+fn clip_call(call: &ToolCall) -> ToolCall {
+    const KEEP: usize = 6_000;
+    let mut call = call.clone();
+    if let Some(map) = call.arguments.as_object_mut() {
+        for key in ["content", "patch"] {
+            if let Some(Value::String(text)) = map.get(key) {
+                if text.len() > KEEP {
+                    let lines = text.lines().count();
+                    map.insert(
+                        key.to_string(),
+                        Value::String(format!("[{lines} lines, written in full; read the file to see them again]")),
+                    );
+                }
+            }
+        }
     }
+    call
 }
 
 pub fn called_summary(calls: &[ToolCall]) -> String {
@@ -461,7 +744,7 @@ pub fn called_summary(calls: &[ToolCall]) -> String {
 pub struct ThinkStreamSplitter {
     pending: String,
     in_think: bool,
-    hiding: Option<&'static str>,
+    hiding: Option<String>,
 }
 
 impl ThinkStreamSplitter {
@@ -477,8 +760,8 @@ impl ThinkStreamSplitter {
     ) {
         self.pending.push_str(chunk);
         loop {
-            if let Some(close) = self.hiding {
-                if let Some(idx) = self.pending.find(close) {
+            if let Some(close) = self.hiding.clone() {
+                if let Some(idx) = self.pending.find(close.as_str()) {
                     let mut end = idx + close.len();
                     if self.pending[end..].starts_with('\n') {
                         end += 1;
@@ -515,7 +798,15 @@ impl ThinkStreamSplitter {
                 }
                 break;
             } else {
-                if let Some((idx, open_len, close)) = find_tool_open(&self.pending) {
+                let fenced = find_tool_open(&self.pending);
+                let tagged = find_xml_open(&self.pending);
+                let first = match (&fenced, &tagged) {
+                    (Some((f, ..)), Some(t)) if t.start < *f => None,
+                    (Some(found), _) => Some((found.0, found.1, found.2.to_string())),
+                    (None, _) => None,
+                }
+                .or_else(|| tagged.map(|t| (t.start, t.open_len, t.close)));
+                if let Some((idx, open_len, close)) = first {
                     if idx > 0 {
                         let emit_part = self.pending[..idx].to_string();
                         on_content(&emit_part);
@@ -524,7 +815,7 @@ impl ThinkStreamSplitter {
                     self.hiding = Some(close);
                     continue;
                 }
-                if let Some(idx) = partial_tool_open(&self.pending) {
+                if let Some(idx) = partial_xml_open(&self.pending).or_else(|| partial_tool_open(&self.pending)) {
                     if idx > 0 {
                         let emit_part = self.pending[..idx].to_string();
                         self.pending.replace_range(..idx, "");
@@ -724,6 +1015,75 @@ fn solar_value(raw: &str) -> Value {
     Value::String(raw.to_string())
 }
 
+/// The tools as OpenAI function definitions, sent with each Serika request as `clientTools`.
+/// A model that calls tools natively (Gemini, GPT, DeepSeek…) calls these; the server streams
+/// the call back and this app runs it. Text tool blocks keep working for the rest.
+pub fn native_tool_schemas(browser: bool, subagents: bool, skills: bool) -> Vec<Value> {
+    use serde_json::json;
+    let s = |d: &str| json!({"type": "string", "description": d});
+    let n = |d: &str| json!({"type": "integer", "description": d});
+    let b = |d: &str| json!({"type": "boolean", "description": d});
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({"type": "function", "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required}
+        }})
+    };
+    let mut out = vec![
+        tool("list_dir", "List files and folders in the project.", json!({"path": s("Folder, relative to the project root"), "depth": n("How many levels deep (default 2)")}), &[]),
+        tool("read_file", "Read a text file.", json!({"path": s("File path"), "offset": n("First line, from 1"), "limit": n("Number of lines")}), &["path"]),
+        tool("search_text", "Search file contents in the project.", json!({"query": s("Text or regex to find"), "path": s("Folder to search"), "regex": b("Treat query as a regex"), "max_results": n("Most matches to return")}), &["query"]),
+        tool("search_files", "Find files by name pattern.", json!({"pattern": s("Glob, e.g. *ticket*")}), &["pattern"]),
+        tool("write_file", "Create or overwrite a file with the complete text.", json!({"path": s("File path"), "content": s("The complete file text")}), &["path", "content"]),
+        tool("replace_in_file", "Replace exact text in a file. Read the file first and copy the text exactly.", json!({"path": s("File path"), "search": s("Exact existing text"), "replace": s("New text"), "all": b("Replace every occurrence")}), &["path", "search", "replace"]),
+        tool("apply_patch", "Apply a unified diff.", json!({"patch": s("Unified diff")}), &["patch"]),
+        tool("delete_file", "Delete a file.", json!({"path": s("File path")}), &["path"]),
+        tool("move_file", "Move or rename a file.", json!({"from": s("Current path"), "to": s("New path")}), &["from", "to"]),
+        tool("run_command", "Run a shell command in the project (tests, builds, programs).", json!({"command": s("The command, in this computer's shell"), "timeout_secs": n("Time limit in seconds")}), &["command"]),
+        tool("web_search", "Search the web; returns titles, links, snippets and the top page's text.", json!({"query": s("What to look up"), "limit": n("Number of results")}), &["query"]),
+        tool("git_status", "Show git status.", json!({}), &[]),
+        tool("git_diff", "Show the git diff.", json!({"path": s("Limit to this path")}), &[]),
+        tool("git_log", "Show recent commits.", json!({"limit": n("Number of commits")}), &[]),
+        tool("git_commit", "Commit the listed paths. Only when the user asked.", json!({"message": s("Commit message"), "paths": {"type": "array", "items": {"type": "string"}}}), &["message", "paths"]),
+    ];
+    if browser {
+        out.extend([
+            tool("browser_open", "Open a page in the browser the user watches (a plain phrase searches).", json!({"url": s("Address or search phrase")}), &["url"]),
+            tool("browser_snapshot", "Page text and numbered interactive elements.", json!({}), &[]),
+            tool("browser_click", "Click element N from the latest snapshot.", json!({"id": n("Element number")}), &["id"]),
+            tool("browser_type", "Type into element N (or the focused field).", json!({"id": n("Element number"), "text": s("Text to type"), "submit": b("Press Enter after")}), &["text"]),
+            tool("browser_press", "Press a key: Enter, Tab, Escape, Backspace, ArrowDown, ArrowUp, PageDown, PageUp, Home, End.", json!({"key": s("Key name")}), &["key"]),
+            tool("browser_scroll", "Scroll the page.", json!({"amount": n("Pixels"), "direction": s("up or down")}), &[]),
+            tool("browser_back", "Go back.", json!({}), &[]),
+            tool("browser_new_tab", "Open a new tab.", json!({"url": s("Address")}), &[]),
+            tool("browser_switch_tab", "Show another tab.", json!({"tab": n("Tab number")}), &["tab"]),
+        ]);
+    }
+    if subagents {
+        out.push(tool("delegate_task", "Hand a self-contained task to a sub-agent; call several times to run them in parallel.", json!({"task": s("What to do, with every detail it needs"), "name": s("Short label"), "model": s("Only if the user asked for another model")}), &["task"]));
+    }
+    if skills {
+        out.push(tool("use_skill", "Load a skill's instructions, or one of its files.", json!({"name": s("Skill name"), "file": s("Relative path inside the skill")}), &["name"]));
+    }
+    out
+}
+
+/// A natively called tool, as the server streams it back: `arguments` is JSON text.
+pub fn native_call(name: &str, arguments: &str) -> ToolCall {
+    let text = trim_literal_newlines(arguments);
+    let arguments = match serde_json::from_str::<Value>(if text.is_empty() { "{}" } else { text }) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        _ => {
+            return ToolCall {
+                name: String::new(),
+                arguments: Value::String(format!("invalid tool block: the arguments of {name} were not a JSON object")),
+            }
+        }
+    };
+    ToolCall { name: name.to_string(), arguments }
+}
+
 /// True for models that were trained to emit `<|tool_call:start|>` rather than a fence.
 pub fn prefers_native_tools(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
@@ -742,62 +1102,75 @@ pub fn tool_instructions_for(model: &str) -> &'static str {
     }
 }
 
-const FENCE_INSTRUCTIONS: &str = r#"You are Serika Code, a coding agent in the user's project. A local host runs tools for you and returns the result. You then continue until the task is done.
+const FENCE_INSTRUCTIONS: &str = r#"You are Serika Code, a coding agent working inside the user's project. You act by calling tools. A local host runs each call and sends you the result, and you keep going until the task is done.
 
-How to reply:
-- Start with a short <think>...</think> block: what was asked, what you know, and the one next step.
-- Close </think> before a tool call. A tool call inside the think block does not run.
-- If work remains, call the tool in this same reply. Copy this shape. Put a real line break before the closing fence:
+Build, don't interview. When a request is open-ended ("make a game about fishing"), pick a sensible, simple version yourself (for a small game: one Python or HTML file) and start creating files in your first reply. Say in one line what you chose. Do not ask which language, style or platform; the user can ask for changes afterwards.
 
-```serika-tool
-{"name":"read_file","arguments":{"path":"src/lib.rs"}}
-```
+## How to call a tool
+Write a tool block. The host runs every tool block in your reply, in order, then sends you all the results:
 
-- One JSON object per fence. Escape quotes and newlines inside strings. Several fences in one reply are fine.
-- A long file is a short write_file, then replace_in_file for each next piece.
-- Wait for the tool result before saying a file or a command changed.
-- After a result, call the next tool, or answer in Markdown with no tool fence.
-- Do the step in this reply. Announcing it does not run it.
+<tool name="read_file">
+<path>src/main.rs</path>
+</tool>
 
-Tools:
-- list_dir {"path":".","depth":2}
-- read_file {"path":"src/lib.rs","offset":1,"limit":400}
-- search_text {"query":"ticket","path":".","regex":false,"max_results":40}
-- search_files {"pattern":"*ticket*"}
-- web_search {"query":"rust async drop","limit":5}
-- write_file {"path":"src/new.rs","content":"..."}
-- replace_in_file {"path":"src/lib.rs","search":"exact existing text","replace":"new text","all":false}
-- apply_patch {"patch":"--- a/file\n+++ b/file\n@@ ..."}
-- delete_file {"path":"src/old.rs"}
-- move_file {"from":"a.rs","to":"b.rs"}
-- run_command {"command":"cargo test","timeout_secs":120}
-- git_status {}
-- git_diff {"path":"src/lib.rs"}
-- git_log {"limit":10}
-- git_commit {"message":"why this change","paths":["src/lib.rs"]}
+Each argument is its own tag. File text goes in as it is, with no escaping:
 
-run_command runs in the shell described in the paragraph after these instructions. Copy the commands there. Use read_file, list_dir, and search_text for files. Use run_command for programs, tests, and builds.
+<tool name="write_file">
+<path>game.py</path>
+<content>
+import random
 
-web_search uses OpenSERP. It returns titles, links, snippets, and the text of the top page. Use it for documentation, errors, and anything that changes. browser_open is for a page the user should see.
+def main():
+    print("Cast your line!")
 
-Browser (a real browser with JavaScript; the user watches it in a panel):
-- browser_open {"url":"https://example.com"} (a plain phrase searches the web)
-- browser_snapshot {} returns the page text and numbered interactive elements
-- browser_click {"id":3} clicks element 3 from the latest snapshot
-- browser_type {"id":2,"text":"hello","submit":true} types into element 2 (omit id to type into the focused field)
-- browser_press {"key":"Enter"} (Enter, Tab, Escape, Backspace, ArrowDown, ArrowUp, PageDown, PageUp, Home, End)
-- browser_scroll {"amount":600,"direction":"down"}
-- browser_back {}
-- browser_new_tab {"url":"https://example.com"} opens a tab (url optional); links that open a new window become tabs too
-- browser_switch_tab {"tab":2} shows another tab by its number in the tab list
-Every browser tool returns a fresh snapshot. Use it to read documentation, check a running dev server, or follow links. Element numbers change after each action, so use the latest ones.
+main()
+</content>
+</tool>
 
-search must be copied exactly from the file, including whitespace. Do not commit, push, reset, or delete unless the user asked. git_commit only stages the paths you list."#;
+Rules:
+- To do something, write the tool block in this reply. Saying "I will create the file" does nothing; only a tool block runs.
+- Do not stop after planning. If you know the next step, call the tool for it now.
+- You may write a sentence before a tool block, and several tool blocks in one reply.
+- Wait for the result before saying that a file or command changed.
+- To edit part of a file, use replace_in_file with text copied exactly from the file (read it first).
+- When the whole task is done, reply with a short summary of what you did and no tool block. That ends your turn.
+- If the request is only a question, answer it directly without tools.
+- Ask the user something only when a wrong guess would waste real work, never to confirm a detail.
+
+## Tools
+- list_dir: <path>.</path> <depth>2</depth>
+- read_file: <path>src/lib.rs</path> <offset>1</offset> <limit>400</limit>
+- search_text: <query>ticket</query> <path>.</path> <regex>false</regex> <max_results>40</max_results>
+- search_files: <pattern>*ticket*</pattern>
+- web_search: <query>rust async drop</query> <limit>5</limit>
+- write_file: <path>src/new.rs</path> <content>full file text</content>   (creates or overwrites)
+- replace_in_file: <path>src/lib.rs</path> <search>exact existing text</search> <replace>new text</replace> <all>false</all>
+- apply_patch: <patch>unified diff</patch>
+- delete_file: <path>src/old.rs</path>
+- move_file: <from>a.rs</from> <to>b.rs</to>
+- run_command: <command>cargo test</command> <timeout_secs>120</timeout_secs>
+- git_status, git_diff: <path>src/lib.rs</path>, git_log: <limit>10</limit>
+- git_commit: <message>why this change</message> <paths>["src/lib.rs"]</paths>
+
+run_command runs in the shell described in the paragraph after these instructions; use its syntax. Use read_file, list_dir and search_text to look at files, and run_command for programs, tests and builds.
+
+web_search returns titles, links, snippets and the text of the top page. Use it for documentation, error messages and anything that changes.
+
+## Browser
+A real browser the user watches in a panel. Every browser tool returns a fresh snapshot with numbered elements; numbers change after each action, so use the latest ones.
+- browser_open: <url>https://example.com</url> (a plain phrase searches the web)
+- browser_snapshot, browser_back
+- browser_click: <id>3</id>
+- browser_type: <id>2</id> <text>hello</text> <submit>true</submit>
+- browser_press: <key>Enter</key>
+- browser_scroll: <amount>600</amount> <direction>down</direction>
+- browser_new_tab: <url>https://example.com</url>, browser_switch_tab: <tab>2</tab>
+
+Do not commit, push, reset or delete unless the user asked. git_commit only stages the paths you list."#;
 
 const SOLAR_INSTRUCTIONS: &str = r#"You are Serika Code, a coding agent in the user's project. A local host runs tools for you and returns the result. You then continue until the task is done.
 
 How to reply:
-- A short <think>...</think> block is optional. Close it before the tool call. A tool call inside the think block does not run.
 - Call a tool with these tokens. The host runs this shape:
 
 <|tool_call:start|>read_file
@@ -933,7 +1306,9 @@ mod tests {
         assert!(solar.contains("shell described in the paragraph"));
         assert!(!solar.contains("```serika-tool"));
         let other = tool_instructions_for("openai/gpt");
-        assert!(other.contains("```serika-tool"));
+        assert!(other.contains("<tool name=\"write_file\">"));
+        // Telling every model to open with a think block made small models stop after it.
+        assert!(!other.contains("<think>"));
         assert!(other.contains("shell described in the paragraph"));
         assert!(other.contains("web_search"));
         assert!(solar.contains("web_search"));
@@ -947,7 +1322,7 @@ mod tests {
         let raw = "<|tool_call:start|>read_file\n<|tool_arg:start|>path<|tool_arg:value|>index.html<|tool_arg:end|>\n<|tool_call:end|>";
         let clean = sanitize_for_model("assistant", raw);
         assert!(!clean.contains("<|"));
-        assert_eq!(clean, "Called read_file index.html.");
+        assert_eq!(clean, "<tool name=\"read_file\">\n<path>index.html</path>\n</tool>");
         let prose = sanitize_for_model("assistant", "The page is ready.");
         assert_eq!(prose, "The page is ready.");
     }
@@ -996,4 +1371,79 @@ mod tests {
         assert_eq!(reasoning, "Step 1: search files");
         assert_eq!(content, "Hello world!");
     }
+
+    #[test]
+    fn reads_a_tag_style_write_with_raw_text() {
+        let text = "Creating it now.\n<tool name=\"write_file\">\n<path>README.md</path>\n<content>\n# Fish\n\n```py\nprint(\"hi\")\n```\n</content>\n</tool>\nDone soon.";
+        let (visible, calls) = extract_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        assert_eq!(calls[0].arguments["path"], "README.md");
+        assert_eq!(calls[0].arguments["content"], "# Fish\n\n```py\nprint(\"hi\")\n```");
+        assert!(visible.contains("Creating it now."));
+        assert!(visible.contains("Done soon."));
+        assert!(!visible.contains("<tool"));
+    }
+
+    #[test]
+    fn reads_invoke_and_bare_tool_tags() {
+        let invoke = "<function_calls>\n<invoke name=\"run_command\">\n<parameter name=\"command\">cargo test</parameter>\n<parameter name=\"timeout_secs\">90</parameter>\n</invoke>\n</function_calls>";
+        let (_, calls) = extract_tool_calls(invoke);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["command"], "cargo test");
+        assert_eq!(calls[0].arguments["timeout_secs"], 90);
+
+        let bare = "<replace_in_file>\n<path>a.rs</path>\n<search>old</search>\n<replace>new</replace>\n<all>true</all>\n</replace_in_file>";
+        let (_, calls) = extract_tool_calls(bare);
+        assert_eq!(calls[0].name, "replace_in_file");
+        assert_eq!(calls[0].arguments["search"], "old");
+        assert_eq!(calls[0].arguments["replace"], "new");
+        assert_eq!(calls[0].arguments["all"], true);
+    }
+
+    #[test]
+    fn a_file_that_contains_closing_tags_survives() {
+        let text = "<tool name=\"write_file\">\n<path>t.xml</path>\n<content>\n<content>inner</content>\n</tool>\n</content>\n</tool>";
+        let (_, calls) = extract_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["content"], "<content>inner</content>\n</tool>");
+    }
+
+    #[test]
+    fn prose_that_mentions_a_tool_tag_is_text() {
+        let text = "Use <read_file> to open files, then edit them.";
+        let (visible, calls) = extract_tool_calls(text);
+        assert!(calls.is_empty());
+        assert_eq!(visible, text);
+    }
+
+    #[test]
+    fn history_keeps_calls_in_tag_form_and_round_trips() {
+        let reply = "<think>plan</think>\nOn it.\n```serika-tool\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.py\",\"content\":\"x = 1\\n\"}}\n```";
+        let kept = sanitize_for_model("assistant", reply);
+        assert!(kept.starts_with("On it."));
+        assert!(kept.contains("<tool name=\"write_file\">"));
+        assert!(!kept.contains("<think>"));
+        let (_, again) = extract_tool_calls(&kept);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].arguments["path"], "a.py");
+        assert_eq!(again[0].arguments["content"], "x = 1\n");
+        // Idempotent: sanitising twice gives the same text.
+        assert_eq!(sanitize_for_model("assistant", &kept), kept);
+    }
+
+    #[test]
+    fn streaming_hides_tag_style_calls_even_when_the_tag_is_split() {
+        let mut splitter = ThinkStreamSplitter::new();
+        let mut shown = String::new();
+        for piece in ["Writing it.\n<tool na", "me=\"write_", "file\">\n<path>a.py</path>\n<content>\nprint(1)\n</con", "tent>\n</tool>\nAll set."] {
+            splitter.feed(piece, |t| shown.push_str(t), |_| {});
+        }
+        splitter.flush(|t| shown.push_str(t), |_| {});
+        assert!(shown.contains("Writing it."));
+        assert!(shown.contains("All set."));
+        assert!(!shown.contains("<tool"), "{shown}");
+        assert!(!shown.contains("print(1)"), "{shown}");
+    }
+
 }

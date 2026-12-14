@@ -208,8 +208,8 @@ pub fn instructions(skills: &[Skill]) -> String {
     }
     let mut out = String::from(
         "Skills (packaged know-how for specific tasks). When the user's request matches one, load it first with use_skill and follow it:\n\
-         - use_skill {\"name\":\"skill name\"} returns its instructions and lists its files\n\
-         - use_skill {\"name\":\"skill name\",\"file\":\"relative/path\"} reads one of those files\n",
+         - use_skill: <name>skill name</name> returns its instructions and lists its files\n\
+         - use_skill: <name>skill name</name> <file>relative/path</file> reads one of those files\n",
     );
     for skill in usable.iter().take(80) {
         let description: String = skill.description.chars().take(240).collect();
@@ -248,7 +248,7 @@ pub fn load(skills: &[Skill], name: &str, file: Option<&str>) -> Result<String, 
                 String::new()
             } else {
                 format!(
-                    "\n\nFiles in this skill (read with use_skill {{\"name\":\"{}\",\"file\":\"...\"}}; scripts run from {}):\n{}",
+                    "\n\nFiles in this skill (read with use_skill: <name>{}</name> <file>...</file>; scripts run from {}):\n{}",
                     skill.name,
                     skill.dir.display(),
                     files.iter().take(60).map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")

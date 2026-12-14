@@ -25,7 +25,10 @@ ApplicationWindow {
         if (width > area.width - 24) width = Math.max(minimumWidth, area.width - 24)
         if (height > area.height - 24) height = Math.max(minimumHeight, area.height - 24)
     }
-    Component.onCompleted: if (!fixedFrame) Qt.callLater(fitOnScreen)
+    Component.onCompleted: {
+        syncPage()
+        if (!fixedFrame) Qt.callLater(fitOnScreen)
+    }
 
     // Saved appearance preferences drive the theme. --theme and --preset are for screenshots.
     readonly property string presetId: {
@@ -42,12 +45,26 @@ ApplicationWindow {
     Binding { target: Theme; property: "reduceMotion"; value: win.prefs.reduceMotion === true }
     Binding { target: Theme; property: "systemDark"; value: Qt.styleHints.colorScheme !== Qt.ColorScheme.Light }
 
-    readonly property string page: {
+    // Which page the window wants to show. "pending": signed in, but the app is still loading
+    // (its first lists, or the page itself); whatever is on screen stays until it is ready.
+    readonly property string target: {
         if (startPage === "login") return "login"
-        if (!ipc.accountLoaded) return ipc.bridgeError.length > 0 ? "error" : "loading"
+        if (startPage === "splash") return "loading"
+        if (startPage === "error") return "error"
+        if (ipc.bridgeError.length > 0) return "error"
+        if (!ipc.accountLoaded) return "loading"
         if (!ipc.signedIn) return "login"
+        if (!ipc.workspaceReady || shellLoader.status !== Loader.Ready) return "pending"
         return "app"
     }
+    property string page: "loading"
+    // The account was there before the agent went away: the app was open.
+    property bool everOpened: false
+    function syncPage() {
+        page = target === "pending" ? (page === "login" ? "login" : "loading") : target
+        if (page === "app") everOpened = true
+    }
+    onTargetChanged: syncPage()
 
     // Drag strip. It sits under the pages, so buttons and menus on top still win.
     Item {
@@ -67,42 +84,58 @@ ApplicationWindow {
         }
     }
 
-    Loader {
+    // The pages: splash, sign-in and the app. They cross-fade into each other over Theme.bg,
+    // the one arriving settling from slightly small, the one leaving easing away, so start-up,
+    // signing in and signing out read as one continuous motion.
+    component PageLayer: Item {
+        property bool current: false
+        property real leaveScale: 0.985
         anchors.fill: parent
-        active: win.page === "login"
-        sourceComponent: Component { LoginPage {} }
-    }
-    Loader {
-        anchors.fill: parent
-        active: win.page === "app"
-        sourceComponent: Component { ShellPage {} }
+        opacity: current ? 1 : 0
+        scale: current ? 1 : leaveScale
+        visible: opacity > 0.001
+        enabled: current
+        Behavior on opacity { NumberAnimation { duration: Theme.motionSlow; easing.type: Theme.easeOut } }
+        Behavior on scale { NumberAnimation { duration: Theme.reduceMotion ? 0 : Theme.motionSlow + 120; easing.type: Theme.easeEmphasis } }
     }
 
-    Item {
-        anchors.fill: parent
-        visible: win.page === "loading" || win.page === "error"
-        Column {
-            anchors.centerIn: parent
-            spacing: 10
-            Text {
-                anchors.horizontalCenter: parent.horizontalCenter
-                text: "serika"
-                color: Theme.text
-                font.family: Theme.brand
-                font.pixelSize: 30
-                font.weight: Font.DemiBold
-            }
-            Text {
-                anchors.horizontalCenter: parent.horizontalCenter
-                width: Math.min(440, win.width - 80)
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-                visible: win.page === "error"
-                text: ipc.bridgeError
-                color: Theme.danger
-                font.family: Theme.sans
-                font.pixelSize: 13
-            }
+    PageLayer {
+        id: splashLayer
+        current: win.page === "loading" || win.page === "error"
+        // The splash moves toward you as it goes, as if the app opened through it.
+        leaveScale: 1.04
+        Splash {
+            anchors.fill: parent
+            error: win.page === "error"
+                   ? (ipc.bridgeError.length > 0 ? ipc.bridgeError
+                      : "serika ipc exited with code 101\nthread 'main' panicked at crates/serika-runtime/src/sessions.rs:88:\ndatabase is locked")
+                   : ""
+            lostConnection: win.everOpened
+            stage: startPage === "splash" ? "models" : ipc.startupStage
+            progress: startPage === "splash" ? 0.62 : ipc.startupProgress
+            onRetryRequested: ipc.restartBridge()
+        }
+    }
+    PageLayer {
+        id: loginLayer
+        current: win.page === "login"
+        Loader {
+            anchors.fill: parent
+            active: loginLayer.current || loginLayer.visible
+            sourceComponent: Component { LoginPage {} }
+        }
+    }
+    PageLayer {
+        id: shellLayer
+        current: win.page === "app"
+        Loader {
+            id: shellLoader
+            anchors.fill: parent
+            // Built behind the splash as soon as the account is known, while the first lists load.
+            // Not asynchronous: incubating ShellPage in the background never finished.
+            active: (ipc.accountLoaded && ipc.signedIn && startPage !== "login" && startPage !== "splash" && startPage !== "error")
+                    || shellLayer.visible
+            sourceComponent: Component { ShellPage {} }
         }
     }
 

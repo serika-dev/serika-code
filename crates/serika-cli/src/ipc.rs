@@ -275,6 +275,61 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             Ok(serde_json::to_value(usage).unwrap_or(Value::Null))
         }
         "projects.list" => Ok(projects(&host)),
+        // The project picker: git repositories on this machine that are not projects yet,
+        // and the branch each known project is on. Scanned off the async threads, cached.
+        "projects.suggest" => {
+            let refresh = params.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+            let known: Vec<PathBuf> = runtime
+                .sessions
+                .projects()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(p, _)| PathBuf::from(p))
+                .collect();
+            let current = host.project();
+            let scratch = runtime.paths.scratch_dir();
+            tokio::task::spawn_blocking(move || picker_suggestions(known, current, scratch, refresh))
+                .await
+                .map_err(|err| err.to_string())
+        }
+        "projects.createFolder" => {
+            let parent = PathBuf::from(text(&params, "parent"));
+            let git = params.get("git").and_then(Value::as_bool).unwrap_or(false);
+            let path = serika_runtime::discover::create_folder(&parent, &raw(&params, "name"), git)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(json!({"path": plain(&path.display().to_string())}))
+        }
+        // git clone with `cloneProgress` events (same id) while it runs.
+        "projects.clone" => {
+            let id = text(&params, "id");
+            let cancel = CancellationToken::new();
+            clone_jobs().lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), cancel.clone());
+            let progress_host = host.clone();
+            let progress_id = id.clone();
+            let result = serika_runtime::discover::clone(
+                &text(&params, "url"),
+                Path::new(&text(&params, "parent")),
+                optional_text(&params, "name").as_deref(),
+                cancel,
+                move |p| {
+                    progress_host.emit(&json!({
+                        "event": "cloneProgress", "id": progress_id, "phase": p.phase,
+                        "percent": p.percent, "overall": p.overall, "line": p.line,
+                    }));
+                },
+            )
+            .await;
+            clone_jobs().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            let path = result.map_err(|err| err.to_string())?;
+            Ok(json!({"id": id, "path": plain(&path.display().to_string())}))
+        }
+        "projects.cloneCancel" => {
+            if let Some(token) = clone_jobs().lock().unwrap_or_else(|e| e.into_inner()).get(&text(&params, "id")) {
+                token.cancel();
+            }
+            Ok(json!({}))
+        }
         // A project's folder moved or was renamed: its chats and settings follow it.
         "projects.relocate" => {
             let from = text(&params, "from");
@@ -1495,6 +1550,63 @@ fn projects(host: &Host) -> Value {
         .collect();
     json!({"projects": out})
 }
+/// Clones in progress, by the id the app gave them, so they can be cancelled.
+fn clone_jobs() -> &'static Mutex<HashMap<String, CancellationToken>> {
+    static JOBS: std::sync::OnceLock<Mutex<HashMap<String, CancellationToken>>> = std::sync::OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Suggested folders for the project picker. Blocking: it reads the disk.
+fn picker_suggestions(known: Vec<PathBuf>, current: PathBuf, scratch: PathBuf, refresh: bool) -> Value {
+    use serika_runtime::discover;
+    let home = discover::home();
+    let scratch_key = canon_key(&scratch.display().to_string());
+    let mut mine: Vec<PathBuf> = known;
+    mine.push(current.clone());
+    mine.retain(|p| canon_key(&p.display().to_string()) != scratch_key);
+    let defaults = home.as_deref().map(discover::default_roots).unwrap_or_default();
+    let mut roots = defaults.clone();
+    for parent in discover::parents_of(&mine, home.as_deref()) {
+        if !roots.iter().any(|r| discover::key_of(r) == discover::key_of(&parent)) {
+            roots.push(parent);
+        }
+    }
+    let mut excluded = mine.clone();
+    excluded.push(scratch);
+    let repos = discover::suggest(&roots, &excluded, refresh, discover::ScanLimits::default());
+    // Local folders only: asking a share that is down could hold this up for half a minute.
+    let mut branches = Map::new();
+    for path in &mine {
+        let text = path.display().to_string();
+        if text.starts_with("\\\\") || text.starts_with("//") {
+            continue;
+        }
+        if let Some(branch) = discover::head_branch(path) {
+            branches.insert(canon_key(&text), json!(branch));
+        }
+    }
+    let current_parent = current
+        .parent()
+        .filter(|p| canon_key(&current.display().to_string()) != scratch_key && p.parent().is_some())
+        .map(Path::to_path_buf);
+    let default_parent = defaults
+        .first()
+        .cloned()
+        .or(current_parent)
+        .or_else(|| home.clone())
+        .map(|p| plain(&p.display().to_string()))
+        .unwrap_or_default();
+    json!({
+        "repos": repos.into_iter().map(|r| json!({
+            "path": plain(&r.path), "name": r.name, "branch": r.branch, "modified": r.modified,
+        })).collect::<Vec<_>>(),
+        "branches": branches,
+        "roots": roots.iter().map(|r| plain(&r.display().to_string())).collect::<Vec<_>>(),
+        "defaultParent": default_parent,
+        "home": home.map(|h| plain(&h.display().to_string())).unwrap_or_default(),
+    })
+}
+
 /// Which of these folders are there. Each is looked at on its own thread with a shared deadline,
 /// so a network share or mapped drive that does not answer (which can take half a minute to
 /// fail) counts as not found instead of holding up the list.

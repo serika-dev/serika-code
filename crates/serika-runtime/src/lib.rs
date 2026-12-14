@@ -15,6 +15,7 @@ pub mod config;
 pub mod context;
 pub mod credentials;
 pub mod diffutil;
+pub mod discover;
 pub mod doctor;
 pub mod error;
 pub mod events;
