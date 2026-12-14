@@ -331,6 +331,8 @@ QtObject {
         if (lower === "delete_file") return { label: "Deleted", icon: "trash-2", tint: "danger" }
         if (lower === "move_file") return { label: "Moved", icon: "arrow-right", tint: "success" }
         if (lower === "run_command" || lower === "bash" || lower === "powershell" || lower === "bashoutput") return { label: "Ran", icon: "terminal", tint: "warning" }
+        if (lower === "command_output") return { label: "Checked", icon: "terminal", tint: "warning" }
+        if (lower === "command_stop") return { label: "Stopped", icon: "terminal", tint: "warning" }
         if (lower === "git_status") return { label: "Git status", icon: "git-branch", tint: "warning" }
         if (lower === "git_diff") return { label: "Git diff", icon: "git-branch", tint: "warning" }
         if (lower === "git_log") return { label: "Git log", icon: "git-branch", tint: "warning" }

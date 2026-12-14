@@ -134,6 +134,8 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
     host.runtime.approvals.deny_all();
     host.runtime.browser.shutdown().await;
     host.runtime.mcp.shutdown().await;
+    // Dev servers and watchers the agent started stop with the app.
+    serika_runtime::jobs::stop_all().await;
     host.terminals.close_all().await;
     Ok(0)
 }

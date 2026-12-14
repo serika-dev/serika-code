@@ -4,12 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
-use crate::events::{emit, AgentEvent, EventSender};
+use crate::events::EventSender;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandClass {
@@ -247,6 +246,9 @@ pub fn command_hint() -> String {
 pub struct CommandOutput {
     pub exit_code: i32,
     pub output: String,
+    /// Set when the command is still running in the background (see `jobs`): it outlived its
+    /// time limit, or it was started there. `exit_code` is then meaningless.
+    pub job: Option<String>,
 }
 
 pub async fn run_command(
@@ -263,7 +265,7 @@ pub async fn run_command(
     let host = host_shell();
     let family = family_for(command, host.family);
     let first = run_in(family, command, &host, false, cwd, timeout, cancel, events, tool_id).await?;
-    if first.exit_code == 0 {
+    if first.exit_code == 0 || first.job.is_some() {
         return Ok(first);
     }
     let Some(retry) = fallback(family, command, &first.output) else {
@@ -315,76 +317,100 @@ async fn run_in(
     events: &EventSender,
     tool_id: &str,
 ) -> Result<CommandOutput> {
+    let job = start_job(family, command, host, force_rewrite, cwd, Some((events.clone(), tool_id.to_string())))?;
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            job.stop();
+            job.wait_exit().await;
+            crate::jobs::forget(&job.id);
+            Err(Error::Cancelled)
+        }
+        code = job.wait_exit() => {
+            let output = job.all_output();
+            crate::jobs::forget(&job.id);
+            Ok(CommandOutput { exit_code: code, output, job: None })
+        }
+        _ = tokio::time::sleep(timeout) => {
+            // Still going: leave it running in the background instead of killing it.
+            job.detach();
+            let output = job.all_output();
+            job.mark_read();
+            Ok(CommandOutput { exit_code: 0, output, job: Some(job.id.clone()) })
+        }
+    }
+}
+
+/// Start `command` in the background and wait up to `settle` for its first output (a server's
+/// "listening on" line) or for it to exit. Returns what it printed so far and its job id.
+pub async fn run_command_background(
+    command: &str,
+    cwd: &Path,
+    settle: Duration,
+    cancel: &CancellationToken,
+    events: &EventSender,
+    tool_id: &str,
+) -> Result<(CommandOutput, Option<i32>)> {
+    if command.trim().is_empty() {
+        return Err(Error::msg("refusing to run an empty command"));
+    }
+    let host = host_shell();
+    let family = family_for(command, host.family);
+    let job = start_job(family, command, &host, false, cwd, Some((events.clone(), tool_id.to_string())))?;
+    let deadline = tokio::time::Instant::now() + settle;
+    // Give it until the deadline, but return early once it exits, or once output has stopped
+    // arriving for a moment after it started (a server that printed its banner).
+    let mut quiet_since: Option<tokio::time::Instant> = None;
+    let mut seen = 0usize;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                job.stop();
+                job.wait_exit().await;
+                crate::jobs::forget(&job.id);
+                return Err(Error::Cancelled);
+            }
+            _ = job.wait_exit() => break,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let len = job.all_output().len();
+        if len > 0 && len == seen {
+            let since = *quiet_since.get_or_insert(now);
+            if now - since >= Duration::from_millis(1500) {
+                break;
+            }
+        } else {
+            quiet_since = None;
+            seen = len;
+        }
+    }
+    job.detach();
+    let output = job.all_output();
+    job.mark_read();
+    let exit = job.exit_code();
+    if exit.is_some() {
+        crate::jobs::forget(&job.id);
+    }
+    Ok((CommandOutput { exit_code: exit.unwrap_or(0), output, job: exit.is_none().then(|| job.id.clone()) }, exit))
+}
+
+fn start_job(
+    family: ShellFamily,
+    command: &str,
+    host: &HostShell,
+    force_rewrite: bool,
+    cwd: &Path,
+    live: Option<(EventSender, String)>,
+) -> Result<std::sync::Arc<crate::jobs::Job>> {
     let script_file = match family {
         ShellFamily::PowerShell => Some(write_powershell_script(command, host.core, force_rewrite)?),
         _ => None,
     };
-    let mut child = spawn_shell(family, command, host, script_file.as_ref().map(|file| file.0.as_path()), cwd)?;
-    let output = collect_child(&mut child, timeout, cancel, events, tool_id).await?;
-    drop(script_file);
-    Ok(output)
-}
-
-async fn collect_child(
-    child: &mut tokio::process::Child,
-    timeout: Duration,
-    cancel: &CancellationToken,
-    events: &EventSender,
-    tool_id: &str,
-) -> Result<CommandOutput> {
-    let stdout = child.stdout.take().ok_or_else(|| Error::msg("stdout was not piped"))?;
-    let stderr = child.stderr.take().ok_or_else(|| Error::msg("stderr was not piped"))?;
-    let mut out_lines = BufReader::new(stdout).lines();
-    let mut err_lines = BufReader::new(stderr).lines();
-    let mut collected = String::new();
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut stdout_open = true;
-    let mut stderr_open = true;
-
-    while stdout_open || stderr_open {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                kill_child(child).await;
-                return Err(Error::Cancelled);
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                kill_child(child).await;
-                return Err(Error::msg(format!("command timed out after {}s", timeout.as_secs())));
-            }
-            line = out_lines.next_line(), if stdout_open => {
-                match line {
-                    Ok(Some(line)) => push_line(&mut collected, tool_id, &line, events),
-                    Ok(None) => stdout_open = false,
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            line = err_lines.next_line(), if stderr_open => {
-                match line {
-                    Ok(Some(line)) => push_line(&mut collected, tool_id, &line, events),
-                    Ok(None) => stderr_open = false,
-                    Err(err) => return Err(err.into()),
-                }
-            }
-        }
-    }
-    let status = child.wait().await?;
-    let code = status.code().unwrap_or(-1);
-    if collected.len() > 64_000 {
-        collected.truncate(64_000);
-        collected.push_str("\n… output truncated");
-    }
-    Ok(CommandOutput { exit_code: code, output: collected })
-}
-
-fn push_line(collected: &mut String, tool_id: &str, line: &str, events: &EventSender) {
-    if collected.len() < 64_000 {
-        collected.push_str(line);
-        collected.push('\n');
-    }
-    emit(events, AgentEvent::ToolOutput {
-        id: tool_id.to_string(),
-        stream: line.to_string(),
-    });
+    let child = spawn_shell(family, command, host, script_file.as_ref().map(|file| file.0.as_path()), cwd)?;
+    Ok(crate::jobs::start(child, Box::new(script_file), command, cwd.to_path_buf(), live))
 }
 
 struct ScriptFile(PathBuf);
@@ -465,7 +491,56 @@ fn spawn_shell(
         .kill_on_drop(true)
         .env_remove("SERIKA_TOKEN")
         .env_remove("SERIKA_REFRESH_TOKEN");
-    cmd.spawn().map_err(|err| Error::msg(format!("could not start {}: {err}", program_name(family, host))))
+    let child = cmd.spawn().map_err(|err| Error::msg(format!("could not start {}: {err}", program_name(family, host))))?;
+    #[cfg(windows)]
+    windows_job::adopt(&child);
+    Ok(child)
+}
+
+/// On Windows, every command runs inside one job object that this process holds. When the
+/// process ends, however it ends, Windows kills everything in the job: a dev server, a watcher
+/// and the programs they started. Without it a crash or a hard exit left them running.
+#[cfg(windows)]
+mod windows_job {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    struct Job(HANDLE);
+    // The handle is only passed to Win32 calls, which are thread-safe for job objects.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    fn job() -> Option<HANDLE> {
+        static JOB: OnceLock<Option<Job>> = OnceLock::new();
+        JOB.get_or_init(|| unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            (ok != 0).then_some(Job(handle))
+        })
+        .as_ref()
+        .map(|job| job.0)
+    }
+
+    pub fn adopt(child: &tokio::process::Child) {
+        let (Some(job), Some(process)) = (job(), child.raw_handle()) else { return };
+        unsafe {
+            AssignProcessToJobObject(job, process as HANDLE);
+        }
+    }
 }
 
 fn program_name(family: ShellFamily, host: &HostShell) -> String {
@@ -647,9 +722,10 @@ fn family_label(family: ShellFamily, core: bool) -> &'static str {
     }
 }
 
-async fn kill_child(child: &mut tokio::process::Child) {
+pub(crate) async fn kill_child(child: &mut tokio::process::Child) {
     let pid = child.id();
-    let _ = child.start_kill();
+    // Kill the tree first, while the shell is alive: `taskkill /T` finds the programs it started
+    // through it. Killing the shell first orphaned them (a dev server kept running after Stop).
     if let Some(pid) = pid {
         #[cfg(windows)]
         {
@@ -672,6 +748,7 @@ async fn kill_child(child: &mut tokio::process::Child) {
                 .await;
         }
     }
+    let _ = child.start_kill();
     let _ = child.wait().await;
 }
 

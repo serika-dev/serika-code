@@ -494,7 +494,7 @@ impl Renderer {
 const TOOL_TAGS: &[&str] = &[
     "tool", "invoke", "tool_call", "function_calls", "list_dir", "list_files", "read_file", "search_text", "grep",
     "ripgrep", "search_files", "find_files", "glob", "write_file", "replace_in_file", "apply_patch", "delete_file",
-    "move_file", "run_command", "git_status", "git_diff", "git_log", "git_commit", "browser_open",
+    "move_file", "run_command", "command_output", "command_stop", "git_status", "git_diff", "git_log", "git_commit", "browser_open",
     "browser_snapshot", "browser_click", "browser_type", "browser_press", "browser_scroll", "browser_back",
     "browser_new_tab", "browser_switch_tab", "delegate_task", "use_skill", "web_search", "websearch",
 ];

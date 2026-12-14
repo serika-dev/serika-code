@@ -225,6 +225,11 @@ pub fn describe(name: &str, args: &Value) -> ToolInfo {
             let target = if more > 0 { format!("{first} (+{more} lines)") } else { first };
             t("Ran", "Running", target, Kind::Command)
         }
+        "command_output" => {
+            let id = arg(args, &["id"]);
+            t("Checked", "Checking", if id.is_empty() { "background commands".into() } else { id }, Kind::Command)
+        }
+        "command_stop" => t("Stopped", "Stopping", arg(args, &["id"]), Kind::Command),
         "read_file" | "Read" | "view" => t("Read", "Reading", arg(args, &["path", "file_path"]), Kind::Read),
         "list_dir" | "list_files" | "LS" => {
             let p = arg(args, &["path"]);

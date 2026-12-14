@@ -31,6 +31,8 @@ const KNOWN_TOOLS: &[&str] = &[
     "delete_file",
     "move_file",
     "run_command",
+    "command_output",
+    "command_stop",
     "git_status",
     "git_diff",
     "git_log",
@@ -228,8 +230,8 @@ struct XmlOpen {
 
 /// Arguments whose value is file text or a patch: raw, possibly long, possibly holding tags.
 const RAW_ARGS: &[&str] = &["content", "patch", "replace", "search", "text"];
-const NUMBER_ARGS: &[&str] = &["depth", "offset", "limit", "max_results", "timeout_secs", "id", "amount", "tab"];
-const BOOL_ARGS: &[&str] = &["regex", "all", "submit"];
+const NUMBER_ARGS: &[&str] = &["depth", "offset", "limit", "max_results", "timeout_secs", "wait_secs", "id", "amount", "tab"];
+const BOOL_ARGS: &[&str] = &["regex", "all", "submit", "background"];
 
 /// The first tag-style tool call in `text`:
 /// `<tool name="write_file">`, `<invoke name="write_file">`, or `<write_file>` for a known tool.
@@ -1036,11 +1038,13 @@ pub fn native_tool_schemas(browser: bool, subagents: bool, skills: bool) -> Vec<
         tool("search_text", "Search file contents in the project.", json!({"query": s("Text or regex to find"), "path": s("Folder to search"), "regex": b("Treat query as a regex"), "max_results": n("Most matches to return")}), &["query"]),
         tool("search_files", "Find files by name pattern.", json!({"pattern": s("Glob, e.g. *ticket*")}), &["pattern"]),
         tool("write_file", "Create or overwrite a file with the complete text.", json!({"path": s("File path"), "content": s("The complete file text")}), &["path", "content"]),
-        tool("replace_in_file", "Replace exact text in a file. Read the file first and copy the text exactly.", json!({"path": s("File path"), "search": s("Exact existing text"), "replace": s("New text"), "all": b("Replace every occurrence")}), &["path", "search", "replace"]),
+        tool("replace_in_file", "Replace exact text in a file. Read the file first and copy the text exactly. For several changes to one file, pass edits instead of search/replace; they apply in order, all or nothing.", json!({"path": s("File path"), "search": s("Exact existing text"), "replace": s("New text"), "all": b("Replace every occurrence"), "edits": {"type": "array", "description": "Several edits to this file", "items": {"type": "object", "properties": {"search": s("Exact existing text"), "replace": s("New text"), "all": b("Replace every occurrence")}, "required": ["search", "replace"]}}}), &["path"]),
         tool("apply_patch", "Apply a unified diff.", json!({"patch": s("Unified diff")}), &["patch"]),
         tool("delete_file", "Delete a file.", json!({"path": s("File path")}), &["path"]),
         tool("move_file", "Move or rename a file.", json!({"from": s("Current path"), "to": s("New path")}), &["from", "to"]),
-        tool("run_command", "Run a shell command in the project (tests, builds, programs).", json!({"command": s("The command, in this computer's shell"), "timeout_secs": n("Time limit in seconds")}), &["command"]),
+        tool("run_command", "Run a shell command in the project (tests, builds, programs). Dev servers and watchers start in the background on their own; a command that outlives its time limit moves to the background instead of being stopped.", json!({"command": s("The command, in this computer's shell"), "timeout_secs": n("Time limit in seconds before it moves to the background"), "background": b("Start it in the background and return after its first output"), "wait_secs": n("For background: how long to wait for first output (default 8)")}), &["command"]),
+        tool("command_output", "New output of a background command, or the list of them when id is left out.", json!({"id": s("Job id such as bg1"), "wait_secs": n("Wait up to this long for new output or for it to finish")}), &[]),
+        tool("command_stop", "Stop a background command.", json!({"id": s("Job id such as bg1")}), &["id"]),
         tool("web_search", "Search the web; returns titles, links, snippets and the top page's text.", json!({"query": s("What to look up"), "limit": n("Number of results")}), &["query"]),
         tool("git_status", "Show git status.", json!({}), &[]),
         tool("git_diff", "Show the git diff.", json!({"path": s("Limit to this path")}), &[]),
@@ -1104,7 +1108,7 @@ pub fn tool_instructions_for(model: &str) -> &'static str {
 
 const FENCE_INSTRUCTIONS: &str = r#"You are Serika Code, a coding agent working inside the user's project. You act by calling tools. A local host runs each call and sends you the result, and you keep going until the task is done.
 
-Build, don't interview. When a request is open-ended ("make a game about fishing"), pick a sensible, simple version yourself (for a small game: one Python or HTML file) and start creating files in your first reply. Say in one line what you chose. Do not ask which language, style or platform; the user can ask for changes afterwards.
+Build, don't interview. When a request is open-ended, pick a sensible, simple version yourself (fit the project's existing language and tools; for something new and small, the plainest stack that runs here) and start working in your first reply. Say in one line what you chose. Do not ask which language, style or platform; the user can ask for changes afterwards.
 
 ## How to call a tool
 Write a tool block. The host runs every tool block in your reply, in order, then sends you all the results:
@@ -1116,14 +1120,10 @@ Write a tool block. The host runs every tool block in your reply, in order, then
 Each argument is its own tag. File text goes in as it is, with no escaping:
 
 <tool name="write_file">
-<path>game.py</path>
+<path>src/greet.py</path>
 <content>
-import random
-
-def main():
-    print("Cast your line!")
-
-main()
+def greet(name: str) -> str:
+    return f"Hello, {name}!"
 </content>
 </tool>
 
@@ -1145,14 +1145,22 @@ Rules:
 - web_search: <query>rust async drop</query> <limit>5</limit>
 - write_file: <path>src/new.rs</path> <content>full file text</content>   (creates or overwrites)
 - replace_in_file: <path>src/lib.rs</path> <search>exact existing text</search> <replace>new text</replace> <all>false</all>
+  (several changes to one file: <edits>[{"search":"…","replace":"…"}, …]</edits> instead of search/replace)
 - apply_patch: <patch>unified diff</patch>
 - delete_file: <path>src/old.rs</path>
 - move_file: <from>a.rs</from> <to>b.rs</to>
 - run_command: <command>cargo test</command> <timeout_secs>120</timeout_secs>
+- run_command in the background: <command>npm run dev</command> <background>true</background>
+- command_output: <id>bg1</id> <wait_secs>20</wait_secs>   (no id: list background commands)
+- command_stop: <id>bg1</id>
 - git_status, git_diff: <path>src/lib.rs</path>, git_log: <limit>10</limit>
 - git_commit: <message>why this change</message> <paths>["src/lib.rs"]</paths>
 
 run_command runs in the shell described in the paragraph after these instructions; use its syntax. Use read_file, list_dir and search_text to look at files, and run_command for programs, tests and builds.
+
+Long-running commands: dev servers, watchers and anything that never exits on its own (npm run dev, vite, uvicorn, flask run, cargo watch, docker compose up) start in the background automatically and return their first output and a job id like bg1. A command that is still running at its time limit also moves to the background rather than being stopped. Check a background job with command_output (add wait_secs to wait for it, for example until a long build finishes), and stop it with command_stop when you no longer need it. Do not start a second copy of a server that is already running: call command_output with no id to see what is running.
+
+Several read-only tools in one reply (read_file, list_dir, search_text, search_files, git_status, git_diff, git_log, web_search, command_output) run at the same time, so read everything you need in one reply.
 
 web_search returns titles, links, snippets and the text of the top page. Use it for documentation, error messages and anything that changes.
 

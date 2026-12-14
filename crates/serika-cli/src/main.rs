@@ -200,6 +200,8 @@ async fn main() {
             err.exit_code()
         }
     };
+    // A dev server or watcher the agent started does not outlive the CLI.
+    serika_runtime::jobs::stop_all().await;
     std::process::exit(code);
 }
 

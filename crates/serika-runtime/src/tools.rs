@@ -10,7 +10,7 @@ use crate::diffutil::unified_diff;
 use crate::error::Error;
 use crate::events::{emit, AgentEvent, ApprovalHub, EventSender, FileDiff};
 use crate::gitinfo;
-use crate::patch::{apply_unified_diff, replace_exact};
+use crate::patch::{apply_unified_diff, replace_flexible};
 use crate::permissions::{gate, ActionKind, Gate, PermissionMode};
 use crate::protocol::ToolCall;
 use crate::shell::{classify_command, run_command, CommandClass};
@@ -92,6 +92,8 @@ async fn dispatch(name: &str, args: &Value, ctx: &ToolContext<'_>, id: &str) -> 
         "delete_file" => delete_file(args, ctx).await,
         "move_file" => move_file(args, ctx).await,
         "run_command" => run_shell(args, ctx, id).await,
+        "command_output" => command_output(args, ctx).await,
+        "command_stop" => command_stop(args),
         "git_status" => Ok((gitinfo::status(ctx.root).await?, true, None)),
         "git_diff" => {
             let path = args.get("path").and_then(|v| v.as_str());
@@ -393,16 +395,51 @@ async fn write_file(args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> 
 
 async fn replace_in_file(args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {
     let path = arg_str(args, "path")?;
-    let search = arg_str(args, "search")?;
-    let replace = arg_str(args, "replace")?;
-    let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+    // One edit (search / replace / all), or several in `edits`, applied in order. If any edit
+    // fails, the file is left as it was.
+    let edits: Vec<(String, String, bool)> = match args.get("edits").and_then(|v| v.as_array()) {
+        Some(items) if !items.is_empty() => items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let field = |k: &str| item.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                match (field("search"), field("replace")) {
+                    (Some(search), Some(replace)) => {
+                        Ok((search, replace, item.get("all").and_then(|v| v.as_bool()).unwrap_or(false)))
+                    }
+                    _ => Err(Error::msg(format!("edit {} needs \"search\" and \"replace\"", i + 1))),
+                }
+            })
+            .collect::<Result<_, _>>()?,
+        _ => vec![(
+            arg_str(args, "search")?.to_string(),
+            arg_str(args, "replace")?.to_string(),
+            args.get("all").and_then(|v| v.as_bool()).unwrap_or(false),
+        )],
+    };
     let full = resolve_inside(ctx.root, path)?;
     ensure(ctx, ActionKind::Write, path, "edit a file", false).await?;
     let previous = std::fs::read_to_string(&full)?;
-    let updated = replace_exact(&previous, search, replace, all)?;
+    let mut updated = previous.clone();
+    let mut notes = Vec::new();
+    for (i, (search, replace, all)) in edits.iter().enumerate() {
+        match replace_flexible(&updated, search, replace, *all) {
+            Ok((next, note)) => {
+                updated = next;
+                if let Some(note) = note {
+                    notes.push(format!("edit {}: {note}", i + 1));
+                }
+            }
+            Err(err) if edits.len() > 1 => {
+                return Err(Error::msg(format!("edit {} of {}: {err} Nothing was changed.", i + 1, edits.len())))
+            }
+            Err(err) => return Err(err),
+        }
+    }
     std::fs::write(&full, updated.as_bytes())?;
     let diff = unified_diff(path, &previous, &updated);
-    Ok((format!("updated {path}\n{diff}"), true, Some(FileDiff { path: path.to_string(), diff })))
+    let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
+    Ok((format!("updated {path}{notes}\n{diff}"), true, Some(FileDiff { path: path.to_string(), diff })))
 }
 
 async fn apply_patch(args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {
@@ -478,10 +515,110 @@ async fn run_shell(args: &Value, ctx: &ToolContext<'_>, id: &str) -> Result<Done
         CommandClass::Other => ActionKind::Command,
     };
     ensure(ctx, action, command, "run a command", class == CommandClass::Destructive).await?;
+    // Servers and watchers never exit, so they start in the background on their own.
+    let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false)
+        || crate::jobs::looks_long_running(command);
+    if background {
+        let settle = args
+            .get("wait_secs")
+            .and_then(|v| v.as_u64())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(8))
+            .min(Duration::from_secs(60));
+        let (result, exit) =
+            crate::shell::run_command_background(command, ctx.root, settle, ctx.cancel, ctx.events, id).await?;
+        return Ok(match (result.job, exit) {
+            (Some(job), _) => (
+                format!(
+                    "started in the background as {job} (still running). Output so far:\n{}\nRead more with command_output {{\"id\":\"{job}\"}}; stop it with command_stop.",
+                    clip_middle(&result.output, 4_000, 8_000)
+                ),
+                true,
+                None,
+            ),
+            (None, Some(code)) => (
+                format!("exit {code} (it finished before going to the background)\n{}", clip_middle(&result.output, 4_000, 12_000)),
+                code == 0,
+                None,
+            ),
+            (None, None) => (clip_middle(&result.output, 4_000, 12_000), true, None),
+        });
+    }
     let result = run_command(command, ctx.root, timeout, ctx.cancel, ctx.events, id).await?;
+    if let Some(job) = result.job {
+        return Ok((
+            format!(
+                "still running after {}s, so it was moved to the background as {job} instead of being stopped. Output so far:\n{}\nCheck it with command_output {{\"id\":\"{job}\",\"wait_secs\":30}}, or stop it with command_stop.",
+                timeout.as_secs(),
+                clip_middle(&result.output, 4_000, 8_000)
+            ),
+            true,
+            None,
+        ));
+    }
     let ok = result.exit_code == 0;
-    let output = format!("exit {}\n{}", result.exit_code, result.output);
+    let output = format!("exit {}\n{}", result.exit_code, clip_middle(&result.output, 4_000, 12_000));
     Ok((output, ok, None))
+}
+
+/// New output of a background command (`id`), or the list of them when no id is given.
+async fn command_output(args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {
+    let Some(id) = args.get("id").and_then(|v| v.as_str()).filter(|id| !id.trim().is_empty()) else {
+        let jobs = crate::jobs::list(Some(ctx.root));
+        if jobs.is_empty() {
+            return Ok(("no background commands in this project".into(), true, None));
+        }
+        let lines: Vec<String> = jobs.iter().map(|job| job.describe()).collect();
+        return Ok((lines.join("\n"), true, None));
+    };
+    let Some(job) = crate::jobs::get(id) else {
+        return Ok((format!("no background command {id}. Call command_output with no id to list them."), false, None));
+    };
+    let wait = args
+        .get("wait_secs")
+        .and_then(|v| v.as_u64())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(2))
+        .min(Duration::from_secs(120));
+    tokio::select! {
+        _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+        _ = job.wait_for_more(wait) => {}
+    }
+    let fresh = job.take_new_output();
+    let header = job.describe();
+    let body = if fresh.trim().is_empty() { "(no new output)".to_string() } else { clip_middle(&fresh, 4_000, 12_000) };
+    if job.exit_code().is_some() {
+        crate::jobs::forget(&job.id);
+    }
+    Ok((format!("{header}\n{body}"), true, None))
+}
+
+fn command_stop(args: &Value) -> Result<Done, Error> {
+    let id = arg_str(args, "id")?;
+    let Some(job) = crate::jobs::get(id) else {
+        return Ok((format!("no background command {id}"), false, None));
+    };
+    job.stop();
+    crate::jobs::forget(&job.id);
+    let tail = clip_middle(&job.take_new_output(), 0, 4_000);
+    Ok((format!("stopped {} ({})\n{tail}", job.id, job.command), true, None))
+}
+
+/// Keep the start and the end of a long output: errors and summaries are usually at the end.
+fn clip_middle(text: &str, head: usize, tail: usize) -> String {
+    if text.len() <= head + tail + 200 {
+        return text.to_string();
+    }
+    let mut a = head.min(text.len());
+    while !text.is_char_boundary(a) {
+        a -= 1;
+    }
+    let mut b = text.len() - tail;
+    while !text.is_char_boundary(b) {
+        b += 1;
+    }
+    let skipped = text[a..b].lines().count();
+    format!("{}\n… ({skipped} lines skipped) …\n{}", &text[..a], &text[b..])
 }
 
 async fn git_commit(args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {

@@ -358,11 +358,29 @@ impl Runtime {
                 self.run_subagents(&session_id, &project, &refs, &request, permission, &model).await
             };
             reports.reverse();
-            for call in calls {
+            // Read-only calls next to each other run at the same time; anything that changes
+            // files or runs a program runs alone, in the order the model wrote it.
+            let mut index = 0;
+            while index < calls.len() {
                 if request.cancel.is_cancelled() {
                     emit(&request.events, AgentEvent::Cancelled);
                     return Err(Error::Cancelled);
                 }
+                let mut end = index;
+                while end < calls.len() && runs_in_parallel(&calls[end].name) {
+                    end += 1;
+                }
+                let batch: Vec<(protocol::ToolCall, ToolOutcome)> = if end > index + 1 {
+                    let outcomes = futures_util::future::join_all(
+                        calls[index..end].iter().map(|call| tools::execute(call, &ctx)),
+                    )
+                    .await;
+                    let batch = calls[index..end].iter().cloned().zip(outcomes).collect();
+                    index = end;
+                    batch
+                } else {
+                let call = calls[index].clone();
+                index += 1;
                 for path in checkpoint_paths(&call) {
                     let Ok(full) = crate::workspace::resolve_inside(&project, &path) else {
                         continue;
@@ -389,6 +407,9 @@ impl Runtime {
                 } else {
                     tools::execute(&call, &ctx).await
                 };
+                vec![(call, outcome)]
+                };
+                for (call, outcome) in batch {
                 if outcome.output == "cancelled" {
                     emit(&request.events, AgentEvent::Cancelled);
                     return Err(Error::Cancelled);
@@ -410,6 +431,7 @@ impl Runtime {
                     }
                 }
                 packed.push_str(&format_result(&call.name, &outcome));
+                }
             }
             self.sessions.append_message(&session_id, "user", &packed)?;
         }
@@ -906,7 +928,28 @@ fn format_result(name: &str, outcome: &ToolOutcome) -> String {
     format!(
         "[{name}] {}\n{}\n\n",
         if outcome.ok { "ok" } else { "failed" },
-        clip_chars(&outcome.output, 12_000)
+        clip_ends(&outcome.output, 4_000, 10_000)
+    )
+}
+
+/// The start and the end of a long result: a log's errors and a test run's summary are at the
+/// end, and cutting only the tail threw them away.
+fn clip_ends(text: &str, head: usize, tail: usize) -> String {
+    let chars = text.chars().count();
+    if chars <= head + tail + 100 {
+        return text.to_string();
+    }
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(chars - tail).collect();
+    format!("{start}\n… ({} characters skipped) …\n{end}", chars - head - tail)
+}
+
+/// Tools that only read, so several can run at once.
+fn runs_in_parallel(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "list_dir" | "list_files" | "search_text" | "grep" | "ripgrep" | "search_files" | "find_files"
+            | "glob" | "git_status" | "git_diff" | "git_log" | "web_search" | "websearch" | "command_output" | "use_skill"
     )
 }
 

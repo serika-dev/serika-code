@@ -4,6 +4,27 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Background commands.** Dev servers, watchers and log tails (`npm run dev`, `vite`,
+  `uvicorn`, `flask run`, `python -m http.server`, `cargo watch`, `docker compose up`…) start
+  in the background on their own, and the agent gets their first output and an id such as
+  `bg1`. A command still running at its time limit moves to the background instead of being
+  killed. `command_output` reads new output (and can wait for more, or list what is running)
+  and `command_stop` ends one. They keep running between messages and stop when the app or
+  the CLI exits.
+- Several reads, searches and git or web lookups in one reply run at the same time.
+- `replace_in_file` takes several edits at once (all or nothing), ignores CRLF and
+  trailing-space differences, and when the text is not found shows the closest lines with
+  line numbers so the model can correct itself.
+
+### Fixed
+- Stopping a command (or exiting) ends the programs it started too. A dev server used to keep
+  running after Stop. On Windows every command also runs in a job object, so nothing it
+  started outlives Serika even after a crash.
+- Long command output keeps its start and its end; the end (errors, test summaries) used to be
+  cut off.
+- The tool instructions no longer use a fishing game as their example.
+
 ## [0.2.3] - 2026-12-14
 
 ### Added

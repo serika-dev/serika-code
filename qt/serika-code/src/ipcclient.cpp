@@ -30,6 +30,8 @@ QString toolDetail(const QString &arguments) {
         if (!value.isEmpty())
             return value.length() > 140 ? value.left(139) + QStringLiteral("…") : value;
     }
+    if (obj.value(QStringLiteral("id")).isString())
+        return obj.value(QStringLiteral("id")).toString();   // a background command, e.g. bg1
     if (obj.contains(QStringLiteral("id")))
         return QStringLiteral("element %1").arg(obj.value(QStringLiteral("id")).toInt());
     return {};
