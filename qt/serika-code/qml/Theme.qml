@@ -100,8 +100,8 @@ QtObject {
 
     readonly property FontLoader interFont: FontLoader { source: Qt.resolvedUrl("fonts/Inter.ttf") }
     readonly property FontLoader outfitFont: FontLoader { source: Qt.resolvedUrl("fonts/Outfit.ttf") }
-    readonly property string sans: interFont.status === FontLoader.Ready ? interFont.name : "Segoe UI"
-    readonly property string brand: outfitFont.status === FontLoader.Ready ? outfitFont.name : "Segoe UI"
+    readonly property string sans: interFont.status === FontLoader.Ready ? interFont.name : Qt.application.font.family
+    readonly property string brand: outfitFont.status === FontLoader.Ready ? outfitFont.name : Qt.application.font.family
     // A monospace family each system has: an unknown name would fall back to a proportional font.
     readonly property string mono: Qt.platform.os === "windows" ? "Cascadia Mono" : (Qt.platform.os === "osx" ? "Menlo" : "monospace")
 }

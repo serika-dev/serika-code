@@ -2691,7 +2691,10 @@ void IpcClient::loadDemo() {
         painter.setRenderHint(QPainter::TextAntialiasing);
         painter.scale(2, 2);
         const auto px = [](const char *family, int size, int weight = QFont::Normal) {
-            QFont font(QString::fromLatin1(family));
+            // "Segoe UI" means the system UI font: that is Segoe on Windows, and a missing font
+            // elsewhere costs a slow alias search on start.
+            const QString name = qstrcmp(family, "Segoe UI") == 0 ? QGuiApplication::font().family() : QString::fromLatin1(family);
+            QFont font(name);
             font.setPixelSize(size);
             font.setWeight(QFont::Weight(weight));
             return font;
