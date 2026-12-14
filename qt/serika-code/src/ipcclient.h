@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QProcess>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
@@ -126,6 +127,13 @@ class IpcClient : public QObject {
     Q_PROPERTY(QVariantMap browser READ browser NOTIFY browserChanged)
     Q_PROPERTY(bool browserBusy READ browserBusy NOTIFY browserChanged)
     Q_PROPERTY(QString browserError READ browserError NOTIFY browserChanged)
+    // The page in front is loading, and roughly how far along (0..1), from the browser's own events.
+    Q_PROPERTY(bool browserLoading READ browserLoading NOTIFY browserLoadChanged)
+    Q_PROPERTY(double browserProgress READ browserProgress NOTIFY browserLoadChanged)
+    // CSS cursor under the mouse on the page ("pointer", "text", ...).
+    Q_PROPERTY(QString browserCursor READ browserCursor NOTIFY browserCursorChanged)
+    // Browsers found on this machine: {browsers: [{name, path}], detected, detectedName, profile}.
+    Q_PROPERTY(QVariantMap browserInstalls READ browserInstalls NOTIFY browserInstallsChanged)
 
 public:
     explicit IpcClient(bool demo = false, QObject *parent = nullptr);
@@ -210,6 +218,10 @@ public:
     QVariantMap browser() const { return m_browser; }
     bool browserBusy() const { return m_browserBusy; }
     QString browserError() const { return m_browserError; }
+    bool browserLoading() const { return m_browserLoading; }
+    double browserProgress() const { return m_browserProgress; }
+    QString browserCursor() const { return m_browserCursor; }
+    QVariantMap browserInstalls() const { return m_browserInstalls; }
 
     void setPlanMode(bool on);
 
@@ -284,9 +296,17 @@ public:
     Q_INVOKABLE void browserBack();
     Q_INVOKABLE void browserForward();
     Q_INVOKABLE void browserReload();
+    Q_INVOKABLE void browserStop();
     Q_INVOKABLE void browserClick(double x, double y);
-    Q_INVOKABLE void browserWheel(double x, double y, double dy);
+    // Wheel turns are merged and sent at most ~60 times a second.
+    Q_INVOKABLE void browserWheel(double x, double y, double dy, double dx = 0, int modifiers = 0);
     Q_INVOKABLE void browserInput(const QString &key, const QString &text);
+    // A key from the panel: a key name ("enter", or a letter with Ctrl/Cmd), typed text, and
+    // DevTools modifier bits (Alt 1, Ctrl 2, Meta/Cmd 4, Shift 8). Sent at once, in order.
+    Q_INVOKABLE void browserKey(const QString &key, const QString &text, int modifiers = 0);
+    Q_INVOKABLE void browserCut();
+    // Which browsers are installed (browserInstalls), for Settings and the "no browser" page.
+    Q_INVOKABLE void browserDetect();
     Q_INVOKABLE void browserClose();
     // Turn actions. `row` is the turn's row in the thread.
     Q_INVOKABLE void rewindTo(int row);
@@ -315,7 +335,9 @@ public:
     Q_INVOKABLE void terminalClear(const QString &id);
     // Browser: live picture, raw mouse, clipboard
     Q_INVOKABLE void browserStream(bool on);
-    Q_INVOKABLE void browserMouse(const QString &type, double x, double y, const QString &button, int buttons, int clicks);
+    // Moves are merged to the latest and sent at most ~60 times a second; presses go at once.
+    Q_INVOKABLE void browserMouse(const QString &type, double x, double y, const QString &button, int buttons, int clicks,
+                                  int modifiers = 0);
     Q_INVOKABLE void browserCopy();
     Q_INVOKABLE void browserPaste();
     Q_INVOKABLE void browserSelectAll();
@@ -331,7 +353,8 @@ public:
     Q_INVOKABLE void browserNewTab(const QString &url = QString());
     Q_INVOKABLE void browserSwitchTab(const QString &id);
     Q_INVOKABLE void browserCloseTab(const QString &id);
-    Q_INVOKABLE void browserResize(int width, int height);
+    // width/height in CSS pixels; scale = devicePixelRatio x zoom, so frames match the screen.
+    Q_INVOKABLE void browserResize(int width, int height, double scale = 1.0);
     Q_INVOKABLE void browserPoll();
     Q_INVOKABLE QString folderName(const QString &path) const;
     Q_INVOKABLE void focusDiff(const QString &path);
@@ -385,6 +408,9 @@ signals:
     void mcpChanged();
     void skillsChanged();
     void browserImageChanged();
+    void browserLoadChanged();
+    void browserCursorChanged();
+    void browserInstallsChanged();
     // Put text back in the message box (edit a sent or queued message).
     void composerFill(const QString &text);
     void diffFocus(const QString &path);
@@ -511,6 +537,27 @@ private:
     quint64 m_browserEpoch = 0;
     void browserAction(const QString &method, const QJsonObject &params);
     void browserNext();
+    // Live frames are decoded on a worker thread; only the newest waiting frame is kept.
+    QThreadPool m_decodePool;
+    QByteArray m_pendingFrame;
+    bool m_decoding = false;
+    void queueFrame(const QByteArray &line);
+    void decodeNext();
+    // Mouse moves and wheel turns waiting for the next ~16 ms slot.
+    QTimer m_moveTimer;
+    QJsonObject m_pendingMove;
+    QTimer m_wheelTimer;
+    double m_wheelX = 0, m_wheelY = 0, m_wheelDx = 0, m_wheelDy = 0;
+    int m_wheelModifiers = 0;
+    bool m_cutPending = false;
+    void flushMove();
+    void flushWheel();
+    void sendScaleHint();
+    void applyLoad(bool loading, double progress);
+    bool m_browserLoading = false;
+    double m_browserProgress = 0;
+    QString m_browserCursor;
+    QVariantMap m_browserInstalls;
     bool m_folderMissing = false;
     QString m_folderMissingPath;
     bool m_projectsChecking = false;

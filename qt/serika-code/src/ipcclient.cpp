@@ -15,6 +15,7 @@
 #include <QDesktopServices>
 #include <QMimeData>
 #include <QPainter>
+#include <QScreen>
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTextStream>
@@ -49,8 +50,6 @@ QString toStringValue(const QVariant &value) {
         return value.toBool() ? QStringLiteral("true") : QStringLiteral("false");
     return value.toString();
 }
-
-QString dataUrl(const QString &base64) { return QStringLiteral("data:image/jpeg;base64,") + base64; }
 } // namespace
 
 IpcClient::IpcClient(bool demo, QObject *parent) : QObject(parent), m_demo(demo) {
@@ -69,6 +68,24 @@ IpcClient::IpcClient(bool demo, QObject *parent) : QObject(parent), m_demo(demo)
     });
     m_queueTimer.setSingleShot(true);
     connect(&m_queueTimer, &QTimer::timeout, this, &IpcClient::resumeQueue);
+    // Browser: one decode thread for live frames, and ~60 Hz slots for moves and wheel turns.
+    m_decodePool.setMaxThreadCount(1);
+    m_moveTimer.setSingleShot(true);
+    m_moveTimer.setInterval(16);
+    connect(&m_moveTimer, &QTimer::timeout, this, [this]() {
+        if (!m_pendingMove.isEmpty()) {
+            flushMove();
+            m_moveTimer.start();
+        }
+    });
+    m_wheelTimer.setSingleShot(true);
+    m_wheelTimer.setInterval(16);
+    connect(&m_wheelTimer, &QTimer::timeout, this, [this]() {
+        if (m_wheelDx != 0 || m_wheelDy != 0) {
+            flushWheel();
+            m_wheelTimer.start();
+        }
+    });
     // Model lists change on the server (staff edits, new models). Fetch again every few
     // minutes, and when the window comes back to the front after a while.
     m_modelsTimer.setInterval(5 * 60 * 1000);
@@ -91,6 +108,8 @@ IpcClient::IpcClient(bool demo, QObject *parent) : QObject(parent), m_demo(demo)
 }
 
 IpcClient::~IpcClient() {
+    // A frame being decoded reports back to this object; let it finish first.
+    m_decodePool.waitForDone();
     if (m_process.state() != QProcess::NotRunning) {
         m_process.closeWriteChannel();
         if (!m_process.waitForFinished(1500)) {
@@ -122,6 +141,12 @@ void IpcClient::startProcess() {
     if (!m_accountLoaded)
         m_startupWaiting.insert(QStringLiteral("account"));
     updateStartup();
+    sendScaleHint();
+    if (m_streamHolders > 0) {
+        // A restarted agent: the panel still wants its live picture.
+        m_browserStreaming = true;
+        request(QStringLiteral("browser.stream"), {{QStringLiteral("on"), true}}, QStringLiteral("browserStream"));
+    }
     request(QStringLiteral("settings.get"), {}, QStringLiteral("settings"));
     request(QStringLiteral("ui.get"), {}, QStringLiteral("ui"));
     request(QStringLiteral("auth.background"), {}, QStringLiteral("background"));
@@ -158,7 +183,20 @@ QString IpcClient::findSerika() const {
         if (!dir.cdUp())
             break;
     }
-    return QStandardPaths::findExecutable(QStringLiteral("serika"));
+    const QString onPath = QStandardPaths::findExecutable(QStringLiteral("serika"));
+#ifdef Q_OS_WIN
+    return onPath;
+#else
+    if (!onPath.isEmpty())
+        return onPath;
+    // Started from a desktop menu or Finder, PATH may lack the folders install.sh and cargo use.
+    // (The packages carry their own serika beside the app: Serika Code.app/Contents/MacOS,
+    // the AppImage's and the .deb's bin folder, found above.)
+    const QString home = QDir::homePath();
+    return QStandardPaths::findExecutable(QStringLiteral("serika"),
+                                          {home + QStringLiteral("/.local/bin"), home + QStringLiteral("/.cargo/bin"),
+                                           QStringLiteral("/usr/local/bin"), QStringLiteral("/opt/homebrew/bin")});
+#endif
 }
 
 void IpcClient::request(const QString &method, const QJsonObject &params, const QString &tag) {
@@ -174,13 +212,24 @@ void IpcClient::request(const QString &method, const QJsonObject &params, const 
 
 void IpcClient::onReadyRead() {
     m_buffer += m_process.readAllStandardOutput();
-    while (true) {
-        const int nl = m_buffer.indexOf('\n');
+    // Take every complete line out of the buffer at once: browser frames make lines of
+    // hundreds of kilobytes, and shifting the rest of the buffer after each line adds up.
+    const qsizetype last = m_buffer.lastIndexOf('\n');
+    if (last < 0)
+        return;
+    const QByteArray chunk = m_buffer.left(last + 1);
+    m_buffer.remove(0, last + 1);
+    qsizetype start = 0;
+    while (start < chunk.size()) {
+        const qsizetype nl = chunk.indexOf('\n', start);
         if (nl < 0)
             break;
-        const QByteArray line = m_buffer.left(nl).trimmed();
-        m_buffer.remove(0, nl + 1);
-        if (!line.isEmpty())
+        const QByteArray line = chunk.mid(start, nl - start).trimmed();
+        start = nl + 1;
+        // Live browser frames are large; they are parsed and decoded off the UI thread.
+        if (line.startsWith("{\"event\":\"browserImage\""))
+            queueFrame(line);
+        else if (!line.isEmpty())
             handleLine(line);
     }
 }
@@ -438,6 +487,12 @@ void IpcClient::handleResponse(const QString &tag, const QJsonObject &result) {
         const QString text = result.value(QStringLiteral("text")).toString();
         if (!text.isEmpty())
             copyText(text);
+        // Cut: the text is on the clipboard, now remove it from the field.
+        if (std::exchange(m_cutPending, false) && !text.isEmpty())
+            browserKey(QStringLiteral("backspace"), QString(), 0);
+    } else if (tag == QLatin1String("browserDetect")) {
+        m_browserInstalls = result.toVariantMap();
+        emit browserInstallsChanged();
     } else if (tag == QLatin1String("agents")) {
         m_agents = result.value(QStringLiteral("agents")).toArray().toVariantList();
         emit agentsChanged();
@@ -493,6 +548,7 @@ void IpcClient::applyFrame(const QJsonObject &frame) {
         return;
     if (frame.value(QStringLiteral("running")).toBool(true) == false) {
         m_browserBusy = false;
+        applyLoad(false, 0);
         if (!m_browser.isEmpty() || !m_browserImage.isEmpty()) {
             m_browser.clear();
             m_browserImage.clear();
@@ -508,16 +564,71 @@ void IpcClient::applyFrame(const QJsonObject &frame) {
     else if (m_browser.contains(QStringLiteral("agentAt")))
         map.insert(QStringLiteral("agentAt"), m_browser.value(QStringLiteral("agentAt")));
     const QString image = frame.value(QStringLiteral("image")).toString();
-    if (!image.isEmpty())
+    // While the live picture runs it is sharper (device pixels) and newer than a screenshot.
+    if (!image.isEmpty() && (!m_browserStreaming || m_browserImage.isEmpty()))
         setBrowserFrame(image);
     // A frame without a picture (streaming, or a quick tab switch) keeps the last one.
     map.insert(QStringLiteral("imageUrl"), m_browserImage);
     map.insert(QStringLiteral("running"), true);
     map.remove(QStringLiteral("image"));
+    map.remove(QStringLiteral("event"));
+    const bool tabChanged = map.value(QStringLiteral("activeTab")) != m_browser.value(QStringLiteral("activeTab"));
     m_browser = map;
     m_browserBusy = false;
     m_browserError.clear();
     emit browserChanged();
+    // The page's own loading state; a switch to another tab takes that tab's.
+    const bool loading = frame.value(QStringLiteral("loading")).toBool();
+    if (loading != m_browserLoading || tabChanged)
+        applyLoad(loading, loading ? qMax(m_browserProgress, 0.12) : 1.0);
+}
+
+void IpcClient::applyLoad(bool loading, double progress) {
+    if (loading == m_browserLoading && qFuzzyCompare(progress + 1, m_browserProgress + 1))
+        return;
+    // Progress only moves forward within one load.
+    if (loading && m_browserLoading)
+        progress = qMax(progress, m_browserProgress);
+    m_browserLoading = loading;
+    m_browserProgress = qBound(0.0, progress, 1.0);
+    emit browserLoadChanged();
+}
+
+void IpcClient::queueFrame(const QByteArray &line) {
+    // Only the newest waiting frame matters: a slow decode drops the ones in between.
+    m_pendingFrame = line;
+    if (!m_decoding)
+        decodeNext();
+}
+
+void IpcClient::decodeNext() {
+    if (m_pendingFrame.isEmpty()) {
+        m_decoding = false;
+        return;
+    }
+    m_decoding = true;
+    const QByteArray line = std::exchange(m_pendingFrame, QByteArray());
+    m_decodePool.start([this, line]() {
+        QImage image;
+        const QJsonObject obj = QJsonDocument::fromJson(line).object();
+        const QByteArray data = QByteArray::fromBase64(obj.value(QStringLiteral("image")).toString().toLatin1());
+        image.loadFromData(data, "JPEG");
+        if (!image.isNull())
+            image = image.convertToFormat(QImage::Format_RGB32);
+        QMetaObject::invokeMethod(
+            this,
+            [this, image]() {
+                // A broken frame keeps the last good one on screen; a closed browser shows none.
+                if (!image.isNull() && m_browserStreaming && m_browser.value(QStringLiteral("running")).toBool()) {
+                    m_frames->set(image);
+                    // A new name each time, or the Image would think nothing changed.
+                    m_browserImage = QStringLiteral("image://browser/%1").arg(++m_frameSerial);
+                    emit browserImageChanged();
+                }
+                decodeNext();
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void IpcClient::setBrowserFrame(const QString &base64) {
@@ -745,6 +856,45 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
         emit browserActivity();
     } else if (event == QLatin1String("browserImage")) {
         setBrowserFrame(obj.value(QStringLiteral("image")).toString());
+    } else if (event == QLatin1String("browserLoad")) {
+        // Loading progress straight from the browser's events, per tab.
+        const QString tab = obj.value(QStringLiteral("tab")).toString();
+        const bool loading = obj.value(QStringLiteral("loading")).toBool();
+        QVariantList tabs = m_browser.value(QStringLiteral("tabs")).toList();
+        bool changed = false;
+        for (QVariant &item : tabs) {
+            QVariantMap row = item.toMap();
+            if (row.value(QStringLiteral("id")).toString() == tab && row.value(QStringLiteral("loading")).toBool() != loading) {
+                row.insert(QStringLiteral("loading"), loading);
+                item = row;
+                changed = true;
+            }
+        }
+        if (changed) {
+            m_browser.insert(QStringLiteral("tabs"), tabs);
+            emit browserChanged();
+        }
+        if (tab == m_browser.value(QStringLiteral("activeTab")).toString())
+            applyLoad(loading, obj.value(QStringLiteral("progress")).toDouble());
+    } else if (event == QLatin1String("browserState")) {
+        // The page committed, changed its title, or opened a popup. A tab action on its way
+        // will describe the browser itself, so this one would only undo what it shows.
+        if (!m_browserInFlight && m_browserQueue.isEmpty()) {
+            const bool busy = m_browserBusy;
+            const QString error = m_browserError;   // a failed address stays on screen
+            applyFrame(obj);
+            m_browserBusy = busy;
+            if (!error.isEmpty() && m_browserError != error) {
+                m_browserError = error;
+                emit browserChanged();
+            }
+        }
+    } else if (event == QLatin1String("browserCursor")) {
+        const QString cursor = obj.value(QStringLiteral("cursor")).toString();
+        if (cursor != m_browserCursor) {
+            m_browserCursor = cursor;
+            emit browserCursorChanged();
+        }
     } else if (event == QLatin1String("terminal")) {
         const QString id = obj.value(QStringLiteral("id")).toString();
         const QString kind = obj.value(QStringLiteral("kind")).toString();
@@ -2031,20 +2181,101 @@ void IpcClient::browserReload() {
     browserAction(QStringLiteral("browser.reload"), {});
 }
 
+void IpcClient::browserStop() {
+    if (m_demo)
+        return;
+    applyLoad(false, 1.0);
+    request(QStringLiteral("browser.stop"), {}, QStringLiteral("browserPoll#%1").arg(m_browserEpoch));
+}
+
 void IpcClient::browserClick(double x, double y) {
     request(QStringLiteral("browser.click"), {{QStringLiteral("x"), x}, {QStringLiteral("y"), y}}, QStringLiteral("browser"));
 }
 
-void IpcClient::browserWheel(double x, double y, double dy) {
-    // While streaming, the picture follows by itself, so skip the screenshot round trip.
-    if (m_browserStreaming)
-        request(QStringLiteral("browser.scroll"), {{QStringLiteral("x"), x}, {QStringLiteral("y"), y}, {QStringLiteral("dy"), dy}}, QStringLiteral("browserMouse"));
-    else
+void IpcClient::browserWheel(double x, double y, double dy, double dx, int modifiers) {
+    if (m_demo)
+        return;
+    if (!m_browserStreaming) {
+        // No live picture: scroll and take a screenshot.
         request(QStringLiteral("browser.wheel"), {{QStringLiteral("x"), x}, {QStringLiteral("y"), y}, {QStringLiteral("dy"), dy}}, QStringLiteral("browser"));
+        return;
+    }
+    // Turns add up and go out at most every 16 ms; the first one at once.
+    if (modifiers != m_wheelModifiers)
+        flushWheel();
+    m_wheelX = x;
+    m_wheelY = y;
+    m_wheelDx += dx;
+    m_wheelDy += dy;
+    m_wheelModifiers = modifiers;
+    if (!m_wheelTimer.isActive()) {
+        flushWheel();
+        m_wheelTimer.start();
+    }
+}
+
+void IpcClient::flushWheel() {
+    if (m_wheelDx == 0 && m_wheelDy == 0)
+        return;
+    request(QStringLiteral("browser.scroll"),
+            {{QStringLiteral("x"), m_wheelX}, {QStringLiteral("y"), m_wheelY}, {QStringLiteral("dx"), m_wheelDx},
+             {QStringLiteral("dy"), m_wheelDy}, {QStringLiteral("modifiers"), m_wheelModifiers}},
+            QStringLiteral("browserMouse"));
+    m_wheelDx = 0;
+    m_wheelDy = 0;
 }
 
 void IpcClient::browserInput(const QString &key, const QString &text) {
     request(QStringLiteral("browser.input"), {{QStringLiteral("key"), key}, {QStringLiteral("text"), text}}, QStringLiteral("browser"));
+}
+
+void IpcClient::browserKey(const QString &key, const QString &text, int modifiers) {
+    if (m_demo)
+        return;
+    if (!m_browserStreaming) {
+        // No live picture: the old path answers with a screenshot.
+        browserInput(key, text);
+        return;
+    }
+    // A key must not overtake the mouse move or wheel turn before it.
+    flushMove();
+    flushWheel();
+    request(QStringLiteral("browser.key"),
+            {{QStringLiteral("key"), key}, {QStringLiteral("text"), text}, {QStringLiteral("modifiers"), modifiers}},
+            QStringLiteral("browserMouse"));
+}
+
+void IpcClient::browserCut() {
+    // Copy the selection first; the cut key goes out once the text is on the clipboard.
+    m_cutPending = true;
+    request(QStringLiteral("browser.copy"), {}, QStringLiteral("browserCopy"));
+}
+
+void IpcClient::browserDetect() {
+    if (m_demo && qEnvironmentVariable("SERIKA_DEMO_BROWSER") == QLatin1String("missing")) {
+        m_browserInstalls = QVariantMap{{QStringLiteral("browsers"), QVariantList{}}, {QStringLiteral("detected"), QVariant::fromValue(nullptr)}};
+        emit browserInstallsChanged();
+        return;
+    }
+    if (m_demo) {
+        m_browserInstalls = QVariantMap{
+            {QStringLiteral("browsers"), QVariantList{
+                QVariantMap{{QStringLiteral("name"), QStringLiteral("Microsoft Edge")}, {QStringLiteral("path"), QStringLiteral("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")}},
+                QVariantMap{{QStringLiteral("name"), QStringLiteral("Google Chrome")}, {QStringLiteral("path"), QStringLiteral("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")}}}},
+            {QStringLiteral("detected"), QStringLiteral("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")},
+            {QStringLiteral("detectedName"), QStringLiteral("Microsoft Edge")}};
+        emit browserInstallsChanged();
+        return;
+    }
+    request(QStringLiteral("browser.detect"), {}, QStringLiteral("browserDetect"));
+}
+
+void IpcClient::sendScaleHint() {
+    // The densest screen, so a browser the agent starts before the panel is shown is sharp too.
+    double scale = 1.0;
+    for (const QScreen *screen : QGuiApplication::screens())
+        scale = qMax(scale, screen->devicePixelRatio());
+    request(QStringLiteral("browser.scaleHint"), {{QStringLiteral("scale"), scale}}, QStringLiteral("browserMouse"));
 }
 
 void IpcClient::browserNewTab(const QString &url) {
@@ -2127,10 +2358,12 @@ void IpcClient::browserCloseTab(const QString &id) {
     browserAction(QStringLiteral("browser.closeTab"), {{QStringLiteral("id"), id}});
 }
 
-void IpcClient::browserResize(int width, int height) {
+void IpcClient::browserResize(int width, int height, double scale) {
     if (m_demo)
         return;
-    request(QStringLiteral("browser.resize"), {{QStringLiteral("width"), width}, {QStringLiteral("height"), height}}, QStringLiteral("browserPoll#%1").arg(m_browserEpoch));
+    request(QStringLiteral("browser.resize"),
+            {{QStringLiteral("width"), width}, {QStringLiteral("height"), height}, {QStringLiteral("scale"), scale}},
+            QStringLiteral("browserPoll#%1").arg(m_browserEpoch));
 }
 
 void IpcClient::browserPoll() {
@@ -2155,23 +2388,44 @@ void IpcClient::browserStream(bool on) {
     request(QStringLiteral("browser.stream"), {{QStringLiteral("on"), on}}, QStringLiteral("browserStream"));
 }
 
-void IpcClient::browserMouse(const QString &type, double x, double y, const QString &button, int buttons, int clicks) {
+void IpcClient::browserMouse(const QString &type, double x, double y, const QString &button, int buttons, int clicks, int modifiers) {
     if (m_demo)
         return;
-    request(QStringLiteral("browser.mouse"),
-            {{QStringLiteral("type"), type}, {QStringLiteral("x"), x}, {QStringLiteral("y"), y},
-             {QStringLiteral("button"), button}, {QStringLiteral("buttons"), buttons}, {QStringLiteral("clicks"), clicks}},
-            QStringLiteral("browserMouse"));
+    const QJsonObject params{{QStringLiteral("type"), type}, {QStringLiteral("x"), x}, {QStringLiteral("y"), y},
+                             {QStringLiteral("button"), button}, {QStringLiteral("buttons"), buttons},
+                             {QStringLiteral("clicks"), clicks}, {QStringLiteral("modifiers"), modifiers}};
+    if (type == QLatin1String("move")) {
+        // Only the latest position matters; the first move of a burst goes at once.
+        m_pendingMove = params;
+        if (!m_moveTimer.isActive()) {
+            flushMove();
+            m_moveTimer.start();
+        }
+        return;
+    }
+    // A press lands where the pointer is now: send the waiting move first.
+    flushMove();
+    flushWheel();
+    request(QStringLiteral("browser.mouse"), params, QStringLiteral("browserMouse"));
 }
 
-void IpcClient::browserCopy() { request(QStringLiteral("browser.copy"), {}, QStringLiteral("browserCopy")); }
+void IpcClient::flushMove() {
+    if (m_pendingMove.isEmpty())
+        return;
+    request(QStringLiteral("browser.mouse"), std::exchange(m_pendingMove, QJsonObject()), QStringLiteral("browserMouse"));
+}
+
+void IpcClient::browserCopy() {
+    m_cutPending = false;
+    request(QStringLiteral("browser.copy"), {}, QStringLiteral("browserCopy"));
+}
 void IpcClient::browserSelectAll() { request(QStringLiteral("browser.selectAll"), {}, QStringLiteral("browserMouse")); }
 
 void IpcClient::browserPaste() {
     const QClipboard *clipboard = QGuiApplication::clipboard();
     const QString text = clipboard ? clipboard->text() : QString();
     if (!text.isEmpty())
-        browserInput(QString(), text);
+        browserKey(QString(), text, 0);   // in order with the keys typed around it
 }
 
 void IpcClient::updateTerminal(const QString &id, const QVariantMap &changes) {
@@ -2253,6 +2507,7 @@ void IpcClient::deleteProject(const QString &path) {
 void IpcClient::browserClose() {
     m_browser.clear();
     emit browserChanged();
+    applyLoad(false, 0);
     request(QStringLiteral("browser.close"), {}, QStringLiteral("browserClosed"));
 }
 
@@ -2426,43 +2681,122 @@ void IpcClient::loadDemo() {
                            {QStringLiteral("diff"), QStringLiteral("@@ -172,6 +172,12 @@ pub async fn discover_all_models(\n-    let models = builtin_static_models();\n+    let (ollama, openai, claude) = tokio::join!(\n+        fetch_ollama(http, cfg),\n+        fetch_openai(http, cfg),\n+        fetch_anthropic(http, cfg),\n+    );\n     report\n }")}}};
     emit diffsChanged();
 
-    // A sample page for the browser panel.
-    QImage page(1280, 800, QImage::Format_RGB32);
+    // A sample page for the browser panel, drawn at 2x like a live frame on a high-DPI screen.
+    const int pageW = 760, pageH = 880;
+    QImage page(pageW * 2, pageH * 2, QImage::Format_RGB32);
     page.fill(QColor(QStringLiteral("#ffffff")));
     {
         QPainter painter(&page);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.fillRect(QRect(0, 0, 1280, 72), QColor(QStringLiteral("#f4f4f5")));
-        QFont title(QStringLiteral("Segoe UI"), 34, QFont::DemiBold);
-        painter.setFont(title);
+        painter.setRenderHint(QPainter::TextAntialiasing);
+        painter.scale(2, 2);
+        const auto px = [](const char *family, int size, int weight = QFont::Normal) {
+            QFont font(QString::fromLatin1(family));
+            font.setPixelSize(size);
+            font.setWeight(QFont::Weight(weight));
+            return font;
+        };
+        // Site header
+        painter.fillRect(QRect(0, 0, pageW, 52), QColor(QStringLiteral("#353535")));
+        painter.setFont(px("Segoe UI", 17, QFont::DemiBold));
+        painter.setPen(QColor(QStringLiteral("#ffffff")));
+        painter.drawText(QRect(28, 0, 120, 52), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("Docs.rs"));
+        painter.setFont(px("Segoe UI", 13));
+        painter.setPen(QColor(QStringLiteral("#d4d4d4")));
+        painter.drawText(QRect(120, 0, 600, 52), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("tokio-1.47.1     Platform     Feature flags     Releases"));
+        // Body
+        painter.setFont(px("Segoe UI", 30, QFont::DemiBold));
         painter.setPen(QColor(QStringLiteral("#18181b")));
-        painter.drawText(QRect(80, 130, 1100, 60), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("tokio — Rust async runtime"));
-        QFont body(QStringLiteral("Segoe UI"), 15);
-        painter.setFont(body);
-        painter.setPen(QColor(QStringLiteral("#52525b")));
-        painter.drawText(QRect(80, 210, 1000, 300), Qt::AlignLeft | Qt::TextWordWrap,
-                         QStringLiteral("A runtime for writing reliable asynchronous applications with Rust. It provides I/O, networking, scheduling, timers, and more."));
-        painter.setPen(QColor(QStringLiteral("#8b5cf6")));
-        painter.drawText(QRect(80, 330, 600, 40), Qt::AlignLeft, QStringLiteral("Getting started   ·   Tutorial   ·   API docs"));
+        painter.drawText(QRect(28, 84, 700, 44), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("Crate tokio"));
+        painter.setFont(px("Segoe UI", 15));
+        painter.setPen(QColor(QStringLiteral("#3f3f46")));
+        painter.drawText(QRect(28, 140, 700, 90), Qt::AlignLeft | Qt::TextWordWrap,
+                         QStringLiteral("A runtime for writing reliable network applications without compromising speed. Tokio is an "
+                                        "event-driven, non-blocking I/O platform for writing asynchronous applications with Rust."));
+        painter.setFont(px("Segoe UI", 21, QFont::DemiBold));
+        painter.setPen(QColor(QStringLiteral("#18181b")));
+        painter.drawText(QRect(28, 236, 700, 36), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("A Tour of Tokio"));
+        painter.setFont(px("Segoe UI", 15));
+        painter.setPen(QColor(QStringLiteral("#3f3f46")));
+        painter.drawText(QRect(28, 280, 700, 70), Qt::AlignLeft | Qt::TextWordWrap,
+                         QStringLiteral("Tokio consists of a number of modules that provide a range of functionality essential for "
+                                        "implementing asynchronous applications in Rust: tasks, I/O, timers and synchronization."));
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(QStringLiteral("#f6f8fa")));
+        painter.drawRoundedRect(QRectF(28, 360, 704, 176), 8, 8);
+        painter.setFont(px("Cascadia Mono", 13));
+        painter.setPen(QColor(QStringLiteral("#24292f")));
+        painter.drawText(QRect(48, 378, 670, 150), Qt::AlignLeft | Qt::AlignTop,
+                         QStringLiteral("use tokio::net::TcpListener;\n\n#[tokio::main]\nasync fn main() -> std::io::Result<()> {\n"
+                                        "    let listener = TcpListener::bind(\"127.0.0.1:8080\").await?;\n"
+                                        "    loop {\n        let (socket, _) = listener.accept().await?;\n    }\n}"));
+        painter.setFont(px("Segoe UI", 15));
+        painter.setPen(QColor(QStringLiteral("#3d6aa2")));
+        painter.drawText(QRect(28, 560, 700, 30), Qt::AlignLeft, QStringLiteral("Getting started   ·   Tutorial   ·   API docs   ·   Examples"));
+        painter.setFont(px("Segoe UI", 21, QFont::DemiBold));
+        painter.setPen(QColor(QStringLiteral("#18181b")));
+        painter.drawText(QRect(28, 612, 700, 36), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("Modules"));
+        painter.setFont(px("Segoe UI", 15));
+        int y = 660;
+        for (const char *row : {"fs  —  Asynchronous file utilities.", "io  —  Traits, helpers, and type definitions for asynchronous I/O.",
+                                "net  —  TCP/UDP/Unix bindings for tokio.", "sync  —  Synchronization primitives for use in asynchronous contexts.",
+                                "time  —  Utilities for tracking time."}) {
+            painter.setPen(QColor(QStringLiteral("#e4e4e7")));
+            painter.drawLine(28, y, 732, y);
+            painter.setPen(QColor(QStringLiteral("#3f3f46")));
+            painter.drawText(QRect(28, y + 6, 700, 30), Qt::AlignLeft | Qt::AlignVCenter, s(row));
+            y += 42;
+        }
     }
-    QByteArray bytes;
-    QBuffer buffer(&bytes);
-    buffer.open(QIODevice::WriteOnly);
-    page.save(&buffer, "JPEG", 80);
-    m_browser = QVariantMap{{QStringLiteral("url"), QStringLiteral("https://docs.rs/tokio")},
+    m_frames->set(page);
+    m_browserImage = QStringLiteral("image://browser/%1").arg(++m_frameSerial);
+    emit browserImageChanged();
+    // Small site icons for the tab strip.
+    const auto favicon = [](const char *bg, const char *letter) {
+        QImage icon(32, 32, QImage::Format_ARGB32_Premultiplied);
+        icon.fill(Qt::transparent);
+        QPainter p(&icon);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(QString::fromLatin1(bg)));
+        p.drawRoundedRect(QRectF(0, 0, 32, 32), 8, 8);
+        p.setPen(Qt::white);
+        p.setFont(QFont(QStringLiteral("Segoe UI"), 15, QFont::Bold));
+        p.drawText(QRect(0, 0, 32, 32), Qt::AlignCenter, QString::fromLatin1(letter));
+        p.end();
+        QByteArray png;
+        QBuffer out(&png);
+        out.open(QIODevice::WriteOnly);
+        icon.save(&out, "PNG");
+        return QStringLiteral("data:image/png;base64,") + QString::fromLatin1(png.toBase64());
+    };
+    m_browser = QVariantMap{{QStringLiteral("url"), QStringLiteral("https://docs.rs/tokio/latest/tokio/")},
                             {QStringLiteral("title"), QStringLiteral("tokio - Rust")},
-                            {QStringLiteral("imageUrl"), dataUrl(QString::fromLatin1(bytes.toBase64()))},
-                            {QStringLiteral("width"), 1280},
-                            {QStringLiteral("height"), 800},
+                            {QStringLiteral("imageUrl"), m_browserImage},
+                            {QStringLiteral("running"), true},
+                            {QStringLiteral("width"), pageW},
+                            {QStringLiteral("height"), pageH},
                             {QStringLiteral("canGoBack"), true},
                             {QStringLiteral("canGoForward"), false},
+                            {QStringLiteral("loading"), true},
                             {QStringLiteral("activeTab"), QStringLiteral("t1")},
                             {QStringLiteral("agentAt"), QDateTime::currentMSecsSinceEpoch() + 60000},
                             {QStringLiteral("tabs"), QVariantList{
-                                QVariantMap{{QStringLiteral("id"), QStringLiteral("t1")}, {QStringLiteral("title"), QStringLiteral("tokio - Rust")}, {QStringLiteral("url"), QStringLiteral("https://docs.rs/tokio")}, {QStringLiteral("active"), true}},
-                                QVariantMap{{QStringLiteral("id"), QStringLiteral("t2")}, {QStringLiteral("title"), QStringLiteral("tokio-rs/axum: Ergonomic web framework")}, {QStringLiteral("url"), QStringLiteral("https://github.com/tokio-rs/axum")}, {QStringLiteral("active"), false}},
-                                QVariantMap{{QStringLiteral("id"), QStringLiteral("t3")}, {QStringLiteral("title"), QStringLiteral("localhost:5173")}, {QStringLiteral("url"), QStringLiteral("http://localhost:5173/")}, {QStringLiteral("active"), false}}}}};
+                                QVariantMap{{QStringLiteral("id"), QStringLiteral("t1")}, {QStringLiteral("title"), QStringLiteral("tokio - Rust")}, {QStringLiteral("url"), QStringLiteral("https://docs.rs/tokio/latest/tokio/")}, {QStringLiteral("active"), true}, {QStringLiteral("favicon"), favicon("#e57324", "D")}},
+                                QVariantMap{{QStringLiteral("id"), QStringLiteral("t2")}, {QStringLiteral("title"), QStringLiteral("tokio-rs/axum: Ergonomic web framework")}, {QStringLiteral("url"), QStringLiteral("https://github.com/tokio-rs/axum")}, {QStringLiteral("active"), false}, {QStringLiteral("favicon"), favicon("#24292f", "G")}},
+                                QVariantMap{{QStringLiteral("id"), QStringLiteral("t3")}, {QStringLiteral("title"), QStringLiteral("Vite + React")}, {QStringLiteral("url"), QStringLiteral("http://localhost:5173/")}, {QStringLiteral("active"), false}, {QStringLiteral("loading"), true}}}}};
+    m_browserLoading = true;
+    m_browserProgress = 0.62;
+    // SERIKA_DEMO_BROWSER=start shows the new tab page, =missing the "no browser" page.
+    const QString demoBrowser = qEnvironmentVariable("SERIKA_DEMO_BROWSER");
+    if (demoBrowser == QLatin1String("start") || demoBrowser == QLatin1String("missing")) {
+        m_browser.clear();
+        m_browserImage.clear();
+        m_browserLoading = false;
+        emit browserImageChanged();
+    }
     emit browserChanged();
+    emit browserLoadChanged();
 
     // A repository with stashes per ticket, an incoming commit and two to push.
     const auto commit = [now](const char *hash, const char *subject, const char *author, qint64 ago) {
@@ -2591,6 +2925,9 @@ void IpcClient::restartBridge() {
     }
     m_browserQueue.clear();
     m_browserInFlight = false;
+    m_browserStreaming = false;   // asked for again when the new process starts
+    m_pendingMove = QJsonObject();
+    m_wheelDx = m_wheelDy = 0;
     m_gitBusy.clear();
     m_startupWaiting.clear();
     m_bridgeError.clear();

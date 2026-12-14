@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Dialogs
 import QtQuick.Layouts
 
 ColumnLayout {
@@ -6,7 +7,31 @@ ColumnLayout {
     spacing: 24
     readonly property var dict: ipc.strings
     function t(key, fallback) { return Format.tr(dict, key, fallback) }
-    readonly property string detected: ipc.settings.browserDetected || ""
+    readonly property var installs: ipc.browserInstalls
+    readonly property var found: installs.browsers || []
+    readonly property string configured: ipc.settings.browserPath || ""
+    readonly property string detected: installs.detected || ipc.settings.browserDetected || ""
+    readonly property string detectedName: installs.detectedName || ""
+    readonly property string profile: installs.profile || ipc.settings.browserProfile || ""
+    readonly property string os: Qt.platform.os
+    readonly property bool mac: os === "osx" || os === "macos" || os === "darwin"
+    // The configured path is one of the found browsers, or a program picked by hand.
+    readonly property bool custom: configured.length > 0 && !found.some(function (b) { return b.path === configured })
+    property bool showCustom: false
+
+    Component.onCompleted: ipc.browserDetect()
+    Connections {
+        target: ipc
+        function onSettingsChanged() { ipc.browserDetect() }
+    }
+
+    FileDialog {
+        id: picker
+        title: section.t("BrowserPick", "Choose a Chromium-based browser")
+        currentFolder: section.mac ? "file:///Applications" : ""
+        nameFilters: Qt.platform.os === "windows" ? [section.t("Programs", "Programs") + " (*.exe)", section.t("AllFiles", "All files") + " (*)"] : []
+        onAccepted: ipc.setSetting("browser_path", ipc.localPath(selectedFile))
+    }
 
     SettingsCard {
         title: section.t("BrowserSection", "Agent browser")
@@ -33,15 +58,58 @@ ColumnLayout {
         SettingRow {
             heading: section.t("BrowserBinary", "Browser program")
             help: section.detected.length > 0
-                  ? section.t("BrowserDetected", "Found:") + " " + section.detected + ". " + section.t("BrowserBinaryHelp", "Leave empty to use it. Takes effect the next time Serika Code starts.")
-                  : section.t("BrowserMissingHelp", "Install Microsoft Edge or Google Chrome, or set a browser path in Settings → Browser.")
+                  ? (section.configured.length > 0 ? section.t("BrowserUsing", "Using") : section.t("BrowserDetected", "Found:"))
+                    + " " + (section.detectedName || section.detected) + ". "
+                    + section.t("BrowserBinaryHelp2", "Any Chromium-based browser works: Chrome, Edge, Chromium, Brave or Vivaldi. A change applies the next time the browser opens.")
+                  : section.t("BrowserNoneHelp", "No Chromium-based browser was found. Install Google Chrome, Microsoft Edge, Chromium, Brave or Vivaldi, or choose its program here.")
             stacked: true
-            PathField {
+            ColumnLayout {
                 width: parent.width
-                mono: true
-                value: ipc.settings.browserPath || ""
-                placeholder: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
-                onCommitted: (text) => ipc.setSetting("browser_path", text)
+                spacing: 8
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Select {
+                        Layout.fillWidth: true
+                        value: section.custom || section.showCustom ? "custom" : section.configured
+                        options: {
+                            const list = [{ value: "", label: section.t("BrowserAutomatic", "Automatic") +
+                                            (section.detectedName.length > 0 && section.configured.length === 0 ? " (" + section.detectedName + ")" : "") }]
+                            for (let i = 0; i < section.found.length; i++)
+                                list.push({ value: section.found[i].path, label: section.found[i].name })
+                            list.push({ value: "custom", label: section.t("BrowserOther", "Another program…") })
+                            return list
+                        }
+                        onPicked: (value) => {
+                            if (value === "custom") { section.showCustom = true; picker.open(); return }
+                            section.showCustom = false
+                            ipc.setSetting("browser_path", value)
+                        }
+                    }
+                    ChipButton {
+                        text: section.t("Browse", "Browse…")
+                        iconName: "folder"
+                        onClicked: picker.open()
+                    }
+                }
+                PathField {
+                    visible: section.custom || section.showCustom
+                    Layout.fillWidth: true
+                    mono: true
+                    value: section.configured
+                    placeholder: Qt.platform.os === "windows" ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+                               : section.mac ? "/Applications/Google Chrome.app" : "/usr/bin/chromium"
+                    onCommitted: (text) => ipc.setSetting("browser_path", text)
+                }
+                Text {
+                    visible: section.detected.length > 0
+                    Layout.fillWidth: true
+                    text: section.detected
+                    elide: Text.ElideMiddle
+                    color: Theme.textDim
+                    font.family: Theme.mono
+                    font.pixelSize: 11
+                }
             }
         }
     }
@@ -59,11 +127,12 @@ ColumnLayout {
         }
         SettingRow {
             heading: section.t("BrowserOpenData", "Browser data")
-            help: ipc.settings.dataDir ? ipc.settings.dataDir + "\\browser-profile" : ""
+            help: section.profile
             ChipButton {
+                enabled: section.profile.length > 0
                 text: section.t("OpenFolder", "Open folder")
                 iconName: "folder"
-                onClicked: Qt.openUrlExternally("file:///" + (ipc.settings.dataDir || "").replace(/\\/g, "/") + "/browser-profile")
+                onClicked: Qt.openUrlExternally(ipc.folderUrl(section.profile))
             }
         }
     }

@@ -35,8 +35,11 @@ jobs:
           TAG="${{ github.ref_name != 'main' && github.ref_name || inputs.tag }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            # Install steps for each system (and the macOS first-open hint) above the
+            # generated change list.
             gh release create "${TAG}" \
               --title "Serika Code ${TAG}" \
+              --notes-file packaging/release-notes.md \
               --generate-notes \
               --latest
           fi
@@ -139,6 +142,7 @@ jobs:
           "`n" | Out-File -FilePath "dist/$archive.sha256" -Encoding ascii -Append -NoNewline
           gh release upload $env:TAG "dist/$archive" "dist/$archive.sha256" --clobber
 
+  # Windows installer, Linux AppImage and .deb, macOS universal .dmg (desktop.yml).
   desktop:
     name: Desktop packages
     needs: prepare-release

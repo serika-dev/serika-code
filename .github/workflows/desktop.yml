@@ -1,6 +1,7 @@
 name: Desktop packages
 
-# The Qt desktop app, packaged: a Windows installer and zip, a Linux AppImage and a .deb.
+# The Qt desktop app, packaged: a Windows installer and zip, a Linux AppImage and a .deb, and a
+# universal macOS app in a .dmg.
 # The release workflow calls this with its tag and the packages go onto that release. Run it by
 # hand without a tag to try the packaging: the files are kept as workflow artifacts only.
 
@@ -175,3 +176,91 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "${{ inputs.tag }}" dist/serika-code-*-x86_64.AppImage* dist/serika-code_*_amd64.deb* --clobber
+
+  macos:
+    name: macOS app (universal .dmg)
+    runs-on: blacksmith-6vcpu-macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      # One serika for both CPUs: packaging/macos/build.sh joins them with lipo and puts the
+      # result in Serika Code.app/Contents/MacOS, where the app looks for it.
+      - name: Build the serika command line (Apple Silicon and Intel)
+        run: |
+          cargo build --release --locked -p serika-cli --target aarch64-apple-darwin
+          cargo build --release --locked -p serika-cli --target x86_64-apple-darwin
+
+      - name: Install Qt
+        id: qt_mac
+        # download.qt.io hands out a random mirror, and some serve corrupt archives (checksum
+        # errors that failed the v0.2.2 Windows build). Use a known mirror, then another.
+        continue-on-error: true
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: mac
+          target: desktop
+          arch: clang_64
+          cache: true
+          extra: '--base https://qt.mirror.constant.com/'
+
+      - name: Install Qt (retry)
+        if: steps.qt_mac.outcome == 'failure'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: mac
+          target: desktop
+          arch: clang_64
+          cache: false
+          extra: '--base https://mirrors.ocf.berkeley.edu/qt/'
+
+      - name: Package
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          bash packaging/macos/build.sh \
+            target/aarch64-apple-darwin/release/serika \
+            target/x86_64-apple-darwin/release/serika
+
+      - name: Check the .dmg
+        run: |
+          DMG=$(ls dist/serika-code-*-macos-universal.dmg)
+          (cd dist && shasum -a 256 -c "$(basename "$DMG").sha256")
+          MOUNT=$(mktemp -d)
+          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT"
+          APP="$MOUNT/Serika Code.app"
+          test -L "$MOUNT/Applications"
+          codesign --verify --deep --strict "$APP"
+          for bin in serika-code serika; do
+            lipo "$APP/Contents/MacOS/$bin" -verify_arch arm64 x86_64
+          done
+          "$APP/Contents/MacOS/serika" --version
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist"
+          test -f "$APP/Contents/Resources/serika-code.icns"
+          ditto "$APP" "$RUNNER_TEMP/Serika Code.app"
+          hdiutil detach "$MOUNT"
+
+      # Opening a window needs the runner's desktop session; report, do not fail the release.
+      - name: Check the app starts
+        continue-on-error: true
+        run: |
+          perl -e 'alarm 60; exec @ARGV' -- "$RUNNER_TEMP/Serika Code.app/Contents/MacOS/serika-code" \
+            --demo --shot "$RUNNER_TEMP/shot-mac.png"
+          test -s "$RUNNER_TEMP/shot-mac.png"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: serika-code-macos
+          path: |
+            dist/serika-code-*-macos-universal.dmg*
+
+      - name: Upload to the release
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ inputs.tag }}" dist/serika-code-*-macos-universal.dmg* --clobber

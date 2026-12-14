@@ -94,13 +94,17 @@ Item {
         }
     }
 
-    // Chat title, centered between the controls
+    // Chat title: centered in the header when that fits, otherwise between the model button and
+    // the tools, shortened, so it never runs under either of them.
     Text {
         id: title
-        readonly property real room: header.width - modelButton.width - header.rightInset - (header.toolsCollapsed ? 96 : 280)
+        readonly property real leftEdge: modelButton.x + modelButton.width + 12
+        readonly property real rightEdge: tools.x - 12
+        readonly property real room: rightEdge - leftEdge
         visible: ipc.activeSession.length > 0 && room > 72
-        anchors.centerIn: parent
-        width: Math.min(Math.max(0, room), 420)
+        anchors.verticalCenter: parent.verticalCenter
+        width: Math.min(implicitWidth, Math.max(0, room), 420)
+        x: Math.max(leftEdge, Math.min((header.width - width) / 2, rightEdge - width))
         horizontalAlignment: Text.AlignHCenter
         elide: Text.ElideRight
         text: {
@@ -114,6 +118,7 @@ Item {
     }
 
     Row {
+        id: tools
         anchors.right: parent.right
         anchors.rightMargin: header.rightInset
         anchors.verticalCenter: parent.verticalCenter

@@ -3637,6 +3637,7 @@ dependencies = [
  "futures-util",
  "ignore",
  "keyring",
+ "libc",
  "regex",
  "reqwest",
  "rusqlite",

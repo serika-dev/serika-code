@@ -1,18 +1,91 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 
 // The browser Serika and you share: tabs, an address bar, and the live page filling the pane.
-// The page renders at the pane's own size (divided by the zoom), so nothing is letterboxed.
-Item {
+// The page renders at the pane's own size (divided by the zoom) and at the screen's pixel
+// density, so it is never letterboxed and stays sharp on high-DPI screens.
+FocusScope {
     id: panel
     readonly property var dict: ipc.strings
     readonly property var frame: ipc.browser
     readonly property var tabs: frame.tabs || []
     // Running as soon as the browser reports tabs; a blank new tab has no picture yet.
     readonly property bool running: frame.running === true && tabs.length > 0
-    readonly property bool blank: !running || (frame.url || "") === "about:blank" || (frame.url || "") === ""
-    readonly property bool wantStream: visible && running && !blank && Qt.application.state === Qt.ApplicationActive
+    readonly property string url: frame.url || ""
+    readonly property bool blank: !running || url === "about:blank" || url === ""
+    // The live picture runs whenever the panel is on screen, also while another app has focus
+    // (watching Serika browse from elsewhere is the point); only a minimized window pauses it.
+    readonly property bool onScreen: visible && Window.visibility !== Window.Minimized && Window.visibility !== Window.Hidden
+                                     && Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    readonly property bool wantStream: onScreen && running && !blank
+    readonly property bool loading: ipc.browserLoading && running && !blank
+    readonly property bool enabledInSettings: ipc.settings.browserEnabled !== false
+    // A fresh check (browserInstalls) wins over the one settings made at start.
+    readonly property bool detected: ipc.browserInstalls.detected !== undefined
+                                     ? (ipc.browserInstalls.detected || "").length > 0
+                                     : (ipc.settings.browserDetected || "").length > 0
+    readonly property real zoom: Number(ipc.ui.browserZoom) > 0 ? Number(ipc.ui.browserZoom) : 1
+    // Device pixels per logical pixel of the screen this panel is on.
+    readonly property real dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
+    readonly property bool mac: Qt.platform.os === "osx" || Qt.platform.os === "macos" || Qt.platform.os === "darwin"
+    // Serika is driving: a tool call just ran (or, in the demo, the sample says so).
+    property bool agentActive: Number(frame.agentAt || 0) > Date.now()
+    property string dismissedError: ""
+    property string lastAddress: ""
+
+    function tr(key, fallback, values) { return Format.tr(dict, key, fallback, values) }
+    function go(text) {
+        const value = (text || "").trim()
+        if (value.length === 0) return
+        lastAddress = value
+        ipc.browserOpen(value)
+        viewport.forceActiveFocus()
+    }
+    function setZoom(value) {
+        const z = Math.max(0.5, Math.min(2, Math.round(value * 10) / 10))
+        ipc.setUi("browserZoom", z)
+    }
+    function host(u) {
+        const m = (u || "").match(/^[a-z]+:\/\/([^\/?#]+)/i)
+        return m ? m[1].replace(/^www\./, "") : (u || "")
+    }
+    function isLocal(u) { return /^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\]|[^\/]*\.localhost)/i.test(u || "") }
+    function activeTabId() {
+        const active = tabs.filter(function (t) { return t.active === true })[0]
+        return active ? active.id : ""
+    }
+    function closeTab(id) { if (running && id) ipc.browserCloseTab(id) }
+    function switchTo(id) {
+        if (!running || id === activeTabId()) return
+        ghost.hold()
+        ipc.browserSwitchTab(id)
+    }
+    function newTab() {
+        if (running) ipc.browserNewTab("")
+        Qt.callLater(function () { startPage.focusSearch() })
+    }
+    function reloadOrStop() {
+        if (!running || blank) return
+        if (loading) ipc.browserStop()
+        else ipc.browserReload()
+    }
+    function focusAddress() {
+        address.forceActiveFocus()
+        address.selectAll()
+    }
+    // DevTools modifier bits: Alt 1, Ctrl 2, Meta/Command 4, Shift 8. Qt reports Command as
+    // Control on macOS, and the Control key as Meta.
+    function modifiers(m) {
+        let out = 0
+        if (m & Qt.AltModifier) out |= 1
+        if (m & Qt.ControlModifier) out |= mac ? 4 : 2
+        if (m & Qt.MetaModifier) out |= mac ? 2 : 4
+        if (m & Qt.ShiftModifier) out |= 8
+        return out
+    }
+
     // Each panel holds the live picture while it shows a page; moving between docks makes a new panel.
     property bool streamHeld: false
     function holdStream(on) {
@@ -21,20 +94,25 @@ Item {
         ipc.browserStream(on)
     }
     onWantStreamChanged: holdStream(wantStream)
-    Component.onCompleted: { holdStream(wantStream); syncTabs() }
+    Component.onCompleted: {
+        holdStream(wantStream)
+        syncTabs()
+        ipc.browserDetect()
+    }
     Component.onDestruction: holdStream(false)
 
-    // Tabs live in a model that is updated in place, so polls never rebuild (and flicker) the strip.
+    // Tabs live in a model that is updated in place, so updates never rebuild (and flicker) the strip.
     ListModel { id: tabModel }
     onFrameChanged: syncTabs()
     function syncTabs() {
         // From ipc directly: the panel's own bindings may not have caught up inside this handler.
         const f = ipc.browser
         const live = f.running === true && (f.tabs || []).length > 0
-        const list = live ? f.tabs : [{ id: "", title: "", url: "", favicon: "", active: true }]
+        const list = live ? f.tabs : [{ id: "", title: "", url: "", favicon: "", active: true, loading: false }]
         for (let i = 0; i < list.length; i++) {
             const t = list[i]
-            const row = { tabId: t.id || "", title: t.title || "", url: t.url || "", favicon: t.favicon || "", active: t.active === true }
+            const row = { tabId: t.id || "", title: t.title || "", url: t.url || "", favicon: t.favicon || "",
+                          active: t.active === true, tabLoading: t.loading === true }
             if (i < tabModel.count && tabModel.get(i).tabId !== row.tabId) {
                 let found = -1
                 for (let j = i + 1; j < tabModel.count; j++)
@@ -44,7 +122,8 @@ Item {
             }
             if (i < tabModel.count) {
                 const old = tabModel.get(i)
-                if (old.title !== row.title || old.url !== row.url || old.favicon !== row.favicon || old.active !== row.active)
+                if (old.title !== row.title || old.url !== row.url || old.favicon !== row.favicon
+                        || old.active !== row.active || old.tabLoading !== row.tabLoading)
                     tabModel.set(i, row)
             } else {
                 tabModel.append(row)
@@ -52,73 +131,32 @@ Item {
         }
         while (tabModel.count > list.length) tabModel.remove(tabModel.count - 1)
     }
-    readonly property bool loading: ipc.browserBusy || frame.loading === true
-    readonly property bool enabledInSettings: ipc.settings.browserEnabled !== false
-    readonly property bool detected: (ipc.settings.browserDetected || "").length > 0
-    readonly property real zoom: Number(ipc.ui.browserZoom) > 0 ? Number(ipc.ui.browserZoom) : 1
-    property bool agentActive: false
-    property string dismissedError: ""
-    property real wheelAccumulated: 0
-    property real wheelX: 0
-    property real wheelY: 0
-
-    function tr(key, fallback, values) { return Format.tr(dict, key, fallback, values) }
-    function go(text) {
-        const value = text.trim()
-        if (value.length > 0) ipc.browserOpen(value)
-    }
-    function setZoom(value) {
-        const z = Math.max(0.5, Math.min(2, Math.round(value * 10) / 10))
-        ipc.setUi("browserZoom", z)
-    }
-    function host(url) {
-        const m = (url || "").match(/^[a-z]+:\/\/([^\/?#]+)/i)
-        return m ? m[1].replace(/^www\./, "") : (url || "")
-    }
-    function closeTab(id) {
-        ipc.browserCloseTab(id)
-    }
-    function newTab() {
-        if (panel.running) ipc.browserNewTab("")
-        Qt.callLater(function () { startSearch.forceActiveFocus() })
-    }
-    function tabTitle(tab) {
-        if (!tab.url || tab.url === "about:blank") return panel.tr("NewTab", "New tab")
-        return tab.title || panel.host(tab.url)
-    }
 
     Connections {
         target: ipc
         function onBrowserActivity() { panel.agentActive = true; idle.restart() }
         function onRunningChanged() { if (!ipc.running) panel.agentActive = false }
+        function onBrowserImageChanged() { ghost.release() }
     }
     Timer { id: idle; interval: 4000; onTriggered: panel.agentActive = false }
+    // A safety net; loads, addresses and titles arrive as events.
     Timer {
-        id: wheelFlush
-        interval: 33
-        onTriggered: {
-            if (panel.wheelAccumulated !== 0)
-                ipc.browserWheel(panel.wheelX, panel.wheelY, panel.wheelAccumulated)
-            panel.wheelAccumulated = 0
-        }
-    }
-    // Keep tabs and the address current; while streaming the picture arrives on its own.
-    Timer {
-        interval: panel.wantStream ? 1200 : (panel.loading ? 450 : 1000)
+        interval: panel.wantStream ? 4000 : (panel.loading ? 600 : 1500)
         repeat: true
-        running: panel.visible && panel.running && Qt.application.state === Qt.ApplicationActive
+        running: panel.onScreen && panel.running
         onTriggered: ipc.browserPoll()
     }
-    // Tell the browser how large the pane is, once resizing settles.
+    // Tell the browser how large the pane is and how dense its pixels are, once resizing settles.
     Timer {
         id: resizeTimer
-        interval: 220
+        interval: 160
         onTriggered: {
             if (!panel.visible || viewport.width < 40 || viewport.height < 40) return
-            ipc.browserResize(Math.round(viewport.width / panel.zoom), Math.round(viewport.height / panel.zoom))
+            ipc.browserResize(Math.round(viewport.width / panel.zoom), Math.round(viewport.height / panel.zoom), panel.dpr * panel.zoom)
         }
     }
     onZoomChanged: resizeTimer.restart()
+    onDprChanged: resizeTimer.restart()
     onVisibleChanged: if (visible) resizeTimer.restart()
     onRunningChanged: if (running) resizeTimer.restart()
 
@@ -126,128 +164,56 @@ Item {
         anchors.fill: parent
         spacing: 0
 
-        // Tab strip
+        // ---- Tab strip
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 40
             color: Theme.bg
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 8
-                anchors.rightMargin: 8
+                anchors.leftMargin: 6
+                anchors.rightMargin: 6
                 anchors.topMargin: 6
-                spacing: 2
+                spacing: 0
                 Repeater {
+                    id: tabRepeater
                     model: tabModel
-                    delegate: Rectangle {
-                        id: tabItem
-                        required property string tabId
-                        required property string title
-                        required property string url
-                        required property string favicon
-                        required property bool active
-                        readonly property var modelData: ({ id: tabId, title: title, url: url, favicon: favicon, active: active })
-                        readonly property bool current: active
-                        opacity: 0
-                        Component.onCompleted: opacity = 1
-                        Behavior on opacity { NumberAnimation { duration: Theme.motionFast } }
+                    delegate: BrowserTab {
+                        required property int index
+                        required property var model
                         Layout.fillWidth: true
-                        Layout.maximumWidth: 210
-                        Layout.minimumWidth: 70
                         Layout.fillHeight: true
-                        topLeftRadius: 9
-                        topRightRadius: 9
-                        color: current ? Theme.card : (tabArea.containsMouse ? Theme.hover : "transparent")
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 6
-                            spacing: 7
-                            Item {
-                                Layout.preferredWidth: 14
-                                Layout.preferredHeight: 14
-                                Icon {
-                                    id: tabSpinner
-                                    anchors.fill: parent
-                                    visible: tabItem.current && panel.loading
-                                    name: "loader"
-                                    size: 14
-                                    color: Theme.accentSecondary
-                                    RotationAnimator on rotation { running: tabSpinner.visible; from: 0; to: 360; duration: 900; loops: Animation.Infinite }
-                                }
-                                Image {
-                                    id: faviconImage
-                                    anchors.fill: parent
-                                    visible: !tabSpinner.visible && status === Image.Ready
-                                    source: (tabItem.modelData.favicon || "").indexOf("http") === 0 || (tabItem.modelData.favicon || "").indexOf("data:") === 0 ? tabItem.modelData.favicon : ""
-                                    sourceSize: Qt.size(28, 28)
-                                    smooth: true
-                                    asynchronous: true
-                                }
-                                Icon {
-                                    anchors.fill: parent
-                                    visible: !tabSpinner.visible && !faviconImage.visible
-                                    name: (tabItem.modelData.url || "").indexOf("localhost") >= 0 || (tabItem.modelData.url || "").indexOf("127.0.0.1") >= 0 ? "terminal" : "globe"
-                                    size: 14
-                                    color: tabItem.current ? Theme.textSecondary : Theme.textDim
-                                }
-                            }
-                            Text {
-                                Layout.fillWidth: true
-                                text: panel.tabTitle(tabItem.modelData)
-                                elide: Text.ElideRight
-                                color: tabItem.current ? Theme.text : Theme.textSecondary
-                                font.family: Theme.sans
-                                font.pixelSize: 12
-                            }
-                            Rectangle {
-                                visible: panel.running && (tabItem.current || tabArea.containsMouse)
-                                Layout.preferredWidth: 18
-                                Layout.preferredHeight: 18
-                                radius: 5
-                                color: closeArea.containsMouse ? Theme.active : "transparent"
-                                Icon { anchors.centerIn: parent; name: "x"; size: 12; color: Theme.textSecondary }
-                                MouseArea {
-                                    id: closeArea
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: panel.closeTab(tabItem.modelData.id)
-                                }
-                            }
-                        }
-                        MouseArea {
-                            id: tabArea
-                            anchors.fill: parent
-                            z: -1
-                            hoverEnabled: true
-                            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: (mouse) => {
-                                if (!panel.running) return
-                                if (mouse.button === Qt.MiddleButton) panel.closeTab(tabItem.modelData.id)
-                                else if (!tabItem.current) ipc.browserSwitchTab(tabItem.modelData.id)
-                            }
-                        }
-                        ToolTip.visible: tabArea.containsMouse && (tabItem.modelData.url || "").length > 0
-                        ToolTip.delay: 700
-                        ToolTip.text: (tabItem.modelData.title || "") + "\n" + (tabItem.modelData.url || "")
+                        Layout.maximumWidth: 220
+                        Layout.minimumWidth: 64
+                        tabId: model.tabId
+                        title: model.title
+                        url: model.url
+                        favicon: model.favicon
+                        current: model.active
+                        loading: model.tabLoading || (model.active && panel.loading)
+                        closable: panel.running
+                        agent: model.active && panel.agentActive
+                        nextHighlighted: index + 1 < panel.tabs.length && panel.tabs[index + 1].active === true
+                        onActivated: panel.switchTo(model.tabId)
+                        onCloseRequested: panel.closeTab(model.tabId)
                     }
                 }
                 IconButton {
                     Layout.alignment: Qt.AlignVCenter
+                    Layout.leftMargin: 4
+                    Layout.bottomMargin: 4
                     implicitWidth: 28
                     implicitHeight: 28
                     icon: "plus"
                     iconSize: 15
-                    tip: panel.tr("NewTab", "New tab") + "  (Ctrl T)"
+                    tip: panel.tr("NewTab", "New tab") + (panel.mac ? "  ⌘T" : "  Ctrl+T")
                     onClicked: panel.newTab()
                 }
                 Item { Layout.fillWidth: true; Layout.minimumWidth: 0 }
             }
         }
 
-        // Toolbar
+        // ---- Toolbar
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 46
@@ -258,52 +224,104 @@ Item {
                 anchors.rightMargin: 8
                 spacing: 2
                 IconButton {
+                    objectName: "browserBack"
                     icon: "arrow-left"
                     iconSize: 16
-                    opacity: panel.frame.canGoBack ? 1 : 0.35
-                    tip: panel.tr("Back", "Back")
-                    onClicked: if (panel.frame.canGoBack) ipc.browserBack()
+                    enabled: panel.frame.canGoBack === true
+                    opacity: enabled ? 1 : 0.32
+                    tip: panel.tr("Back", "Back") + (panel.mac ? "  ⌘[" : "  Alt+←")
+                    onClicked: ipc.browserBack()
                 }
                 IconButton {
                     icon: "arrow-right"
                     iconSize: 16
-                    opacity: panel.frame.canGoForward ? 1 : 0.35
-                    tip: panel.tr("Forward", "Forward")
-                    onClicked: if (panel.frame.canGoForward) ipc.browserForward()
+                    enabled: panel.frame.canGoForward === true
+                    opacity: enabled ? 1 : 0.32
+                    tip: panel.tr("Forward", "Forward") + (panel.mac ? "  ⌘]" : "  Alt+→")
+                    onClicked: ipc.browserForward()
                 }
                 IconButton {
-                    icon: "rotate-cw"
-                    iconSize: 15
-                    opacity: panel.running && !panel.blank ? 1 : 0.35
-                    tip: panel.tr("Reload", "Reload")
-                    onClicked: if (panel.running && !panel.blank) ipc.browserReload()
+                    icon: panel.loading ? "x" : "rotate-cw"
+                    iconSize: panel.loading ? 16 : 15
+                    enabled: panel.running && !panel.blank
+                    opacity: enabled ? 1 : 0.32
+                    tip: panel.loading ? panel.tr("StopLoading", "Stop") + "  Esc"
+                                       : panel.tr("Reload", "Reload") + (panel.mac ? "  ⌘R" : "  Ctrl+R")
+                    onClicked: panel.reloadOrStop()
                 }
+
+                // Address bar
                 Rectangle {
+                    id: addressBox
                     Layout.fillWidth: true
                     Layout.leftMargin: 4
                     Layout.rightMargin: 4
                     Layout.preferredHeight: 32
-                    radius: 16
-                    color: address.activeFocus ? Theme.input : Theme.hover
+                    radius: 10
+                    color: address.activeFocus ? Theme.input : (addressHover.hovered ? Theme.active : Theme.hover)
                     border.width: 1
                     border.color: address.activeFocus ? Theme.accent : "transparent"
-                    Icon {
-                        id: addressIcon
+                    Behavior on color { ColorAnimation { duration: Theme.motionFast } }
+                    Behavior on border.color { ColorAnimation { duration: Theme.motionFast } }
+                    HoverHandler { id: addressHover; cursorShape: Qt.IBeamCursor }
+
+                    readonly property bool secure: /^https:\/\//i.test(panel.url)
+                    readonly property bool local: panel.isLocal(panel.url)
+                    readonly property bool insecure: /^http:\/\//i.test(panel.url) && !local
+
+                    // Security: lock for https, a warning for plain http, a server for local pages.
+                    Rectangle {
+                        id: badge
                         anchors.left: parent.left
-                        anchors.leftMargin: 12
+                        anchors.leftMargin: 4
                         anchors.verticalCenter: parent.verticalCenter
-                        name: (panel.frame.url || "").indexOf("https://") === 0 ? "lock" : (panel.blank ? "search" : "globe")
-                        size: 13
-                        color: Theme.textDim
+                        height: 24
+                        width: badgeRow.implicitWidth + 14
+                        radius: 7
+                        color: badgeArea.containsMouse ? Theme.active : (addressBox.insecure ? Theme.warningSoft : "transparent")
+                        visible: !address.activeFocus || panel.blank
+                        Row {
+                            id: badgeRow
+                            anchors.centerIn: parent
+                            spacing: 5
+                            Icon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: panel.blank ? "search" : (addressBox.secure ? "lock" : (addressBox.local ? "server" : "alert-triangle"))
+                                size: 13
+                                color: addressBox.insecure ? Theme.warning : Theme.textDim
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: !panel.blank && addressBox.insecure && addressBox.width > 300
+                                text: panel.tr("NotSecure", "Not secure")
+                                color: Theme.warning
+                                font.family: Theme.sans
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                            }
+                        }
+                        MouseArea {
+                            id: badgeArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: !panel.blank
+                        }
+                        ToolTip.visible: badgeArea.containsMouse
+                        ToolTip.delay: 300
+                        ToolTip.text: addressBox.secure ? panel.tr("ConnectionSecure", "Connection is secure (HTTPS)")
+                                      : addressBox.local ? panel.tr("ConnectionLocal", "A server on this computer")
+                                      : panel.tr("ConnectionInsecure", "Not secure: this page is sent without encryption (HTTP)")
                     }
                     TextField {
                         id: address
+                        objectName: "browserAddress"
                         anchors.fill: parent
-                        anchors.leftMargin: 31
-                        anchors.rightMargin: zoomChip.visible ? zoomChip.width + 14 : 12
+                        anchors.leftMargin: (address.activeFocus && !panel.blank) ? 10 : badge.width + 1
+                        anchors.rightMargin: zoomChip.visible ? zoomChip.width + 12 : 10
                         background: null
-                        color: Theme.text
-                        placeholderText: panel.tr("BrowserAddress", "Search or enter a web address")
+                        // While it is not being edited, the address is drawn below (host bright, the rest dim).
+                        color: activeFocus ? Theme.text : "transparent"
+                        placeholderText: activeFocus || panel.blank ? panel.tr("BrowserAddress", "Search or enter a web address") : ""
                         placeholderTextColor: Theme.textDim
                         selectionColor: Theme.accent
                         selectedTextColor: "white"
@@ -311,30 +329,60 @@ Item {
                         font.family: Theme.sans
                         font.pixelSize: 13
                         verticalAlignment: TextInput.AlignVCenter
-                        text: (panel.frame.url || "") === "about:blank" ? "" : (panel.frame.url || "")
-                        onAccepted: { panel.go(text); viewport.forceActiveFocus() }
-                        onActiveFocusChanged: if (activeFocus) selectAll()
-                        Keys.onEscapePressed: { text = panel.blank ? "" : (panel.frame.url || ""); viewport.forceActiveFocus() }
+                        text: panel.blank ? "" : panel.url
+                        inputMethodHints: Qt.ImhUrlCharactersOnly | Qt.ImhNoPredictiveText
+                        onAccepted: panel.go(text)
+                        Keys.onEscapePressed: {
+                            text = panel.blank ? "" : panel.url
+                            viewport.forceActiveFocus()
+                        }
+                        onActiveFocusChanged: if (!activeFocus) text = panel.blank ? "" : panel.url
                         Connections {
                             target: panel
-                            // Read the frame itself: panel.blank may not have caught up with it yet.
-                        function onFrameChanged() {
-                            if (address.activeFocus) return
-                            const url = panel.frame.url || ""
-                            address.text = url === "about:blank" ? "" : url
+                            function onUrlChanged() {
+                                if (!address.activeFocus) address.text = panel.blank ? "" : panel.url
+                            }
                         }
+                    }
+                    // The address at rest: scheme and path dim, the site itself bright.
+                    Text {
+                        id: pretty
+                        anchors.left: address.left
+                        anchors.right: address.right
+                        anchors.leftMargin: address.leftPadding
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: !address.activeFocus && !panel.blank
+                        elide: Text.ElideRight
+                        textFormat: Text.StyledText
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        color: Theme.textDim
+                        function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") }
+                        text: {
+                            const m = panel.url.match(/^([a-z]+:\/\/)([^\/?#]*)(.*)$/i)
+                            if (!m) return esc(panel.url)
+                            const scheme = /^https:/i.test(m[1]) ? "" : esc(m[1])
+                            const rest = m[3] === "/" ? "" : esc(m[3])
+                            return scheme + "<font color='" + Theme.text + "'>" + esc(m[2]) + "</font>" + rest
                         }
+                    }
+                    // A first click selects the whole address, ready to type over.
+                    MouseArea {
+                        anchors.fill: address
+                        visible: !address.activeFocus
+                        cursorShape: Qt.IBeamCursor
+                        onPressed: panel.focusAddress()
                     }
                     // Zoom, shown when it is not 100 %
                     Rectangle {
                         id: zoomChip
                         visible: panel.zoom !== 1
                         anchors.right: parent.right
-                        anchors.rightMargin: 6
+                        anchors.rightMargin: 5
                         anchors.verticalCenter: parent.verticalCenter
                         width: zoomText.implicitWidth + 14
                         height: 22
-                        radius: 11
+                        radius: 7
                         color: zoomArea.containsMouse ? Theme.active : Theme.accentSoft
                         Text {
                             id: zoomText
@@ -368,7 +416,7 @@ Item {
                         id: moreMenu
                         x: moreButton.width - width
                         y: moreButton.height + 6
-                        width: 230
+                        width: 240
                         contentItem: ColumnLayout {
                             spacing: 2
                             RowLayout {
@@ -393,13 +441,18 @@ Item {
                                 icon: "external-link"
                                 label: panel.tr("OpenInBrowser", "Open in your browser")
                                 enabledRow: panel.running && !panel.blank
-                                onTriggered: { moreMenu.close(); Qt.openUrlExternally(panel.frame.url) }
+                                onTriggered: { moreMenu.close(); Qt.openUrlExternally(panel.url) }
                             }
                             MenuRow {
                                 icon: "copy"
                                 label: panel.tr("CopyAddress", "Copy address")
                                 enabledRow: panel.running && !panel.blank
-                                onTriggered: { moreMenu.close(); ipc.copyText(panel.frame.url) }
+                                onTriggered: { moreMenu.close(); ipc.copyText(panel.url) }
+                            }
+                            MenuRow {
+                                icon: "settings"
+                                label: panel.tr("BrowserSettings", "Browser settings")
+                                onTriggered: { moreMenu.close(); ipc.panelRequested("settings:browser") }
                             }
                             MenuDivider {}
                             MenuRow {
@@ -412,36 +465,65 @@ Item {
                     }
                 }
             }
-            // Loading bar
+
+            // Loading bar: follows the browser's own load events and creeps on between them.
             Item {
+                id: progress
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 height: 2
-                clip: true
-                visible: panel.loading
+                property real value: 0
+                opacity: 0
                 Rectangle {
-                    id: sweep
-                    width: parent.width * 0.35
+                    width: parent.width * progress.value
                     height: parent.height
                     radius: 1
-                    color: Theme.accent
-                    NumberAnimation on x {
-                        running: panel.loading
-                        from: -sweep.width
-                        to: sweep.parent.width
-                        duration: 1100
-                        loops: Animation.Infinite
-                        easing.type: Easing.InOutQuad
+                    gradient: Gradient {
+                        orientation: Gradient.Horizontal
+                        GradientStop { position: 0; color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.55) }
+                        GradientStop { position: 1; color: Theme.accentSecondary }
+                    }
+                    Behavior on width { NumberAnimation { duration: Theme.reduceMotion ? 0 : 260; easing.type: Easing.OutCubic } }
+                }
+                states: State {
+                    name: "loading"
+                    when: panel.loading
+                    PropertyChanges { target: progress; opacity: 1 }
+                }
+                transitions: [
+                    Transition { to: "loading"; NumberAnimation { property: "opacity"; duration: 80 } },
+                    Transition {
+                        from: "loading"
+                        SequentialAnimation {
+                            ScriptAction { script: progress.value = 1 }
+                            PauseAnimation { duration: 260 }
+                            NumberAnimation { property: "opacity"; duration: 320 }
+                            ScriptAction { script: progress.value = 0 }
+                        }
+                    }
+                ]
+                Connections {
+                    target: ipc
+                    function onBrowserLoadChanged() {
+                        if (ipc.browserLoading) progress.value = Math.max(progress.value, Math.min(0.95, ipc.browserProgress))
                     }
                 }
+                Timer {
+                    interval: 220
+                    repeat: true
+                    running: panel.loading
+                    onTriggered: progress.value = Math.max(progress.value, Math.min(0.92, progress.value + (0.92 - progress.value) * 0.07))
+                    onRunningChanged: if (running) progress.value = Math.max(0.08, ipc.browserProgress < 1 ? ipc.browserProgress : 0.08)
+                }
             }
-            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.borderSubtle; visible: !panel.loading }
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.borderSubtle; visible: progress.opacity === 0 }
         }
 
-        // Page
+        // ---- Page
         Item {
             id: viewport
+            objectName: "browserViewport"
             Layout.fillWidth: true
             Layout.fillHeight: true
             focus: true
@@ -450,36 +532,87 @@ Item {
             onWidthChanged: resizeTimer.restart()
             onHeightChanged: resizeTimer.restart()
 
-            Rectangle { anchors.fill: parent; color: panel.running && !panel.blank ? "white" : Theme.card }
+            Rectangle { anchors.fill: parent; color: shot.visible ? "white" : Theme.card }
 
+            // The live picture, in device pixels, shown at the pane's logical size: one image
+            // pixel per screen pixel.
             Image {
                 id: shot
-                visible: panel.running && !panel.blank
+                visible: panel.running && !panel.blank && source.toString().length > 0
                 anchors.fill: parent
                 source: ipc.browserImage
                 fillMode: Image.PreserveAspectFit
                 horizontalAlignment: Image.AlignLeft
                 verticalAlignment: Image.AlignTop
-                // Frames come from C++ (image://browser), loaded at once; and should one ever
-                // take a moment, the last frame stays up instead of a blank page.
+                // Frames are decoded already (image://browser), so loading is instant; and should
+                // one ever take a moment, the last frame stays up instead of a blank page.
                 asynchronous: false
                 retainWhileLoading: true
                 cache: false
                 smooth: true
-                mipmap: panel.zoom < 1
+                mipmap: panel.zoom * panel.dpr < 1
+                opacity: visible ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: Theme.motionBase; easing.type: Theme.easeOut } }
             }
+            // The previous tab's picture, faded out once the new tab's first frame is in.
+            Image {
+                id: ghost
+                anchors.fill: parent
+                fillMode: Image.PreserveAspectFit
+                horizontalAlignment: Image.AlignLeft
+                verticalAlignment: Image.AlignTop
+                cache: false
+                smooth: true
+                visible: opacity > 0
+                opacity: 0
+                property bool waiting: false
+                function hold() {
+                    if (!shot.visible) return
+                    source = ""
+                    source = shot.source
+                    opacity = 1
+                    waiting = true
+                    ghostTimeout.restart()
+                }
+                function release() {
+                    if (!waiting) return
+                    waiting = false
+                    fadeGhost.restart()
+                }
+                NumberAnimation { id: fadeGhost; target: ghost; property: "opacity"; to: 0; duration: 160; easing.type: Easing.OutCubic }
+                Timer { id: ghostTimeout; interval: 700; onTriggered: ghost.release() }
+            }
+
             // The page gets real mouse events: hover menus, drag to select, double-click a word.
             MouseArea {
                 id: pageMouse
                 anchors.fill: parent
                 enabled: shot.visible
                 hoverEnabled: true
-                acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
-                cursorShape: Qt.ArrowCursor
-                property real lastMoveX: -1
-                property real lastMoveY: -1
-                property real pendingX: 0
-                property real pendingY: 0
+                acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton | Qt.BackButton | Qt.ForwardButton
+                cursorShape: {
+                    switch (ipc.browserCursor) {
+                    case "pointer": return Qt.PointingHandCursor
+                    case "text": case "vertical-text": return Qt.IBeamCursor
+                    case "wait": return Qt.WaitCursor
+                    case "progress": return Qt.BusyCursor
+                    case "crosshair": return Qt.CrossCursor
+                    case "move": case "all-scroll": return Qt.SizeAllCursor
+                    case "grab": return Qt.OpenHandCursor
+                    case "grabbing": return Qt.ClosedHandCursor
+                    case "not-allowed": case "no-drop": return Qt.ForbiddenCursor
+                    case "help": return Qt.WhatsThisCursor
+                    case "ew-resize": case "col-resize": case "e-resize": case "w-resize": return Qt.SizeHorCursor
+                    case "ns-resize": case "row-resize": case "n-resize": case "s-resize": return Qt.SizeVerCursor
+                    case "nwse-resize": case "nw-resize": case "se-resize": return Qt.SizeFDiagCursor
+                    case "nesw-resize": case "ne-resize": case "sw-resize": return Qt.SizeBDiagCursor
+                    default: return Qt.ArrowCursor
+                    }
+                }
+                property int clickCount: 0
+                property double lastPress: 0
+                property real lastX: 0
+                property real lastY: 0
                 function pageX(x) { return x * (panel.frame.width || 1280) / Math.max(1, shot.paintedWidth) }
                 function pageY(y) { return y * (panel.frame.height || 800) / Math.max(1, shot.paintedHeight) }
                 function buttonName(b) { return b === Qt.RightButton ? "right" : (b === Qt.MiddleButton ? "middle" : "left") }
@@ -492,260 +625,190 @@ Item {
                 }
                 onPressed: (mouse) => {
                     viewport.forceActiveFocus()
-                    ipc.browserMouse("down", pageX(mouse.x), pageY(mouse.y), buttonName(mouse.button), heldMask(), 1)
+                    // The mouse's side buttons move through history, as in any browser.
+                    if (mouse.button === Qt.BackButton || mouse.button === Qt.ForwardButton) {
+                        if (mouse.button === Qt.BackButton && panel.frame.canGoBack === true) ipc.browserBack()
+                        if (mouse.button === Qt.ForwardButton && panel.frame.canGoForward === true) ipc.browserForward()
+                        return
+                    }
+                    // Double and triple clicks: count presses close in time and place.
+                    const now = Date.now()
+                    const near = Math.abs(mouse.x - lastX) < 5 && Math.abs(mouse.y - lastY) < 5
+                    clickCount = (now - lastPress < Qt.styleHints.mouseDoubleClickInterval && near) ? Math.min(clickCount + 1, 3) : 1
+                    lastPress = now
+                    lastX = mouse.x
+                    lastY = mouse.y
+                    ipc.browserMouse("down", pageX(mouse.x), pageY(mouse.y), buttonName(mouse.button), heldMask(), clickCount, panel.modifiers(mouse.modifiers))
                 }
-                onReleased: (mouse) => ipc.browserMouse("up", pageX(mouse.x), pageY(mouse.y), buttonName(mouse.button), heldMask(), 1)
-                onDoubleClicked: (mouse) => {
-                    ipc.browserMouse("down", pageX(mouse.x), pageY(mouse.y), "left", 1, 2)
-                    ipc.browserMouse("up", pageX(mouse.x), pageY(mouse.y), "left", 0, 2)
+                onReleased: (mouse) => {
+                    if (mouse.button === Qt.BackButton || mouse.button === Qt.ForwardButton) return
+                    ipc.browserMouse("up", pageX(mouse.x), pageY(mouse.y), buttonName(mouse.button), heldMask(), clickCount, panel.modifiers(mouse.modifiers))
                 }
                 onPositionChanged: (mouse) => {
-                    pendingX = mouse.x
-                    pendingY = mouse.y
-                    if (!moveThrottle.running) moveThrottle.start()
+                    const held = heldMask()
+                    ipc.browserMouse("move", pageX(mouse.x), pageY(mouse.y), held & 1 ? "left" : (held & 2 ? "right" : (held & 4 ? "middle" : "none")),
+                                     held, 0, panel.modifiers(mouse.modifiers))
                 }
-                Timer {
-                    id: moveThrottle
-                    interval: 33
-                    onTriggered: {
-                        if (Math.abs(pageMouse.pendingX - pageMouse.lastMoveX) < 1 && Math.abs(pageMouse.pendingY - pageMouse.lastMoveY) < 1) return
-                        pageMouse.lastMoveX = pageMouse.pendingX
-                        pageMouse.lastMoveY = pageMouse.pendingY
-                        const held = pageMouse.heldMask()
-                        ipc.browserMouse("move", pageMouse.pageX(pageMouse.pendingX), pageMouse.pageY(pageMouse.pendingY),
-                                         held & 1 ? "left" : "none", held, 0)
-                    }
-                }
+                // Leaving the pane ends hover effects on the page.
+                onExited: if (pressedButtons === 0) ipc.browserMouse("move", -1, -1, "none", 0, 0, 0)
                 onWheel: (wheel) => {
                     if (wheel.modifiers & Qt.ControlModifier) {
                         panel.setZoom(panel.zoom + (wheel.angleDelta.y > 0 ? 0.1 : -0.1))
                     } else {
-                        // Throttle, not debounce: keep sending while the wheel keeps turning.
-                        panel.wheelAccumulated += wheel.pixelDelta.y !== 0 ? -wheel.pixelDelta.y : -wheel.angleDelta.y
-                        panel.wheelX = pageX(wheel.x)
-                        panel.wheelY = pageY(wheel.y)
-                        if (!wheelFlush.running) wheelFlush.start()
+                        const dy = wheel.pixelDelta.y !== 0 ? -wheel.pixelDelta.y : -wheel.angleDelta.y
+                        const dx = wheel.pixelDelta.x !== 0 ? -wheel.pixelDelta.x : -wheel.angleDelta.x
+                        ipc.browserWheel(pageX(wheel.x), pageY(wheel.y), dy, dx, panel.modifiers(wheel.modifiers))
                     }
                     wheel.accepted = true
                 }
             }
+
+            // Editing keys go to the page even when the app has a shortcut for them.
+            Keys.onShortcutOverride: (event) => {
+                const primary = event.modifiers & Qt.ControlModifier
+                const editing = [Qt.Key_A, Qt.Key_C, Qt.Key_V, Qt.Key_X, Qt.Key_Z, Qt.Key_Y,
+                                 Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End,
+                                 Qt.Key_Backspace, Qt.Key_Delete].indexOf(event.key) >= 0
+                if (primary && editing && shot.visible) event.accepted = true
+            }
             Keys.onPressed: (event) => {
-                if (event.modifiers & Qt.ControlModifier) {
+                if (!shot.visible) return
+                const mods = panel.modifiers(event.modifiers)
+                const primary = (event.modifiers & Qt.ControlModifier) && !(event.modifiers & Qt.AltModifier)
+                if (primary) {
                     let handled = true
-                    if (event.key === Qt.Key_L) address.forceActiveFocus()
-                    else if (event.key === Qt.Key_C) ipc.browserCopy()
+                    if (event.key === Qt.Key_C) ipc.browserCopy()
+                    else if (event.key === Qt.Key_X) ipc.browserCut()
                     else if (event.key === Qt.Key_V) ipc.browserPaste()
                     else if (event.key === Qt.Key_A) ipc.browserSelectAll()
-                    else if (event.key === Qt.Key_R) ipc.browserReload()
+                    else if (event.key === Qt.Key_Z) ipc.browserKey("z", "", mods)
+                    else if (event.key === Qt.Key_Y) ipc.browserKey("y", "", mods)
                     else handled = false
                     if (handled) { event.accepted = true; return }
+                }
+                if (event.key === Qt.Key_Escape && panel.loading) {
+                    ipc.browserStop()
+                    event.accepted = true
+                    return
                 }
                 const names = {}
                 names[Qt.Key_Return] = "enter"; names[Qt.Key_Enter] = "enter"
                 names[Qt.Key_Backspace] = "backspace"; names[Qt.Key_Delete] = "delete"
-                names[Qt.Key_Tab] = "tab"; names[Qt.Key_Escape] = "escape"
+                names[Qt.Key_Tab] = "tab"; names[Qt.Key_Backtab] = "tab"; names[Qt.Key_Escape] = "escape"
                 names[Qt.Key_Up] = "arrowup"; names[Qt.Key_Down] = "arrowdown"
                 names[Qt.Key_Left] = "arrowleft"; names[Qt.Key_Right] = "arrowright"
                 names[Qt.Key_PageUp] = "pageup"; names[Qt.Key_PageDown] = "pagedown"
-                names[Qt.Key_Home] = "home"; names[Qt.Key_End] = "end"; names[Qt.Key_Space] = "space"
-                if (names[event.key] !== undefined && !(event.modifiers & Qt.ControlModifier)) {
-                    ipc.browserInput(names[event.key], "")
+                names[Qt.Key_Home] = "home"; names[Qt.Key_End] = "end"
+                if (names[event.key] !== undefined) {
+                    ipc.browserKey(names[event.key], "", mods | (event.key === Qt.Key_Backtab ? 8 : 0))
                     event.accepted = true
-                } else if (event.text.length > 0 && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
-                    ipc.browserInput("", event.text)
+                    return
+                }
+                // Text: plain keys and Shift; Option on macOS; AltGr (Ctrl+Alt) elsewhere.
+                const ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+                const alt = (event.modifiers & Qt.AltModifier) !== 0
+                const meta = (event.modifiers & Qt.MetaModifier) !== 0
+                const typing = panel.mac ? (!ctrl && !meta) : ((!ctrl && !alt && !meta) || (ctrl && alt))
+                if (typing && event.text.length > 0 && event.text.charCodeAt(0) >= 32) {
+                    ipc.browserKey("", event.text, mods & 8)
                     event.accepted = true
                 }
             }
 
-            // New tab page, also shown before the browser has started
-            Flickable {
-                id: start
-                SmoothWheel { flickable: start }
-                visible: panel.blank && !ipc.browserBusy
+            // New tab page, browser off, or no browser installed.
+            BrowserStartPage {
+                id: startPage
                 anchors.fill: parent
-                contentHeight: startColumn.implicitHeight + 80
-                boundsBehavior: Flickable.StopAtBounds
-                clip: true
-                ColumnLayout {
-                    id: startColumn
-                    width: Math.min(parent.width - 48, 520)
-                    x: (start.width - width) / 2
-                    y: Math.max(32, (start.height - implicitHeight) / 2 - 30)
-                    spacing: 18
-                    Rectangle {
-                        Layout.alignment: Qt.AlignHCenter
-                        Layout.preferredWidth: 56
-                        Layout.preferredHeight: 56
-                        radius: 18
-                        gradient: Gradient {
-                            orientation: Gradient.Vertical
-                            GradientStop { position: 0; color: Theme.accent }
-                            GradientStop { position: 1; color: Theme.accentHover }
-                        }
-                        Icon { anchors.centerIn: parent; name: "globe"; size: 26; color: "white" }
-                    }
-                    Text {
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        text: !panel.enabledInSettings ? panel.tr("BrowserOff", "The browser is turned off")
-                              : (!panel.detected ? panel.tr("BrowserMissing", "No browser found") : panel.tr("BrowserReady", "Serika's browser"))
-                        color: Theme.text
-                        font.family: Theme.brand
-                        font.pixelSize: 20
-                        font.weight: Font.DemiBold
-                    }
-                    Text {
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.WordWrap
-                        text: !panel.enabledInSettings ? panel.tr("BrowserOffHelp", "Turn it on in Settings → Browser to let Serika read docs, check a dev server, or follow links.")
-                              : (!panel.detected ? panel.tr("BrowserMissingHelp", "Install Microsoft Edge or Google Chrome, or set a browser path in Settings → Browser.")
-                                                 : panel.tr("BrowserReadyHelp", "A real browser with JavaScript. Ask Serika to look something up, or open a page yourself."))
-                        color: Theme.textDim
-                        font.family: Theme.sans
-                        font.pixelSize: 13
-                    }
-                    // Search box
-                    Rectangle {
-                        visible: panel.enabledInSettings && panel.detected
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 46
-                        radius: 23
-                        color: Theme.input
-                        border.width: 1
-                        border.color: startSearch.activeFocus ? Theme.accent : Theme.border
-                        Icon { anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter; name: "search"; size: 16; color: Theme.textDim }
-                        TextField {
-                            id: startSearch
-                            anchors.fill: parent
-                            anchors.leftMargin: 42
-                            anchors.rightMargin: 16
-                            background: null
-                            color: Theme.text
-                            placeholderText: panel.tr("BrowserAddress", "Search or enter a web address")
-                            placeholderTextColor: Theme.textDim
-                            selectionColor: Theme.accent
-                            font.family: Theme.sans
-                            font.pixelSize: 14
-                            verticalAlignment: TextInput.AlignVCenter
-                            onAccepted: { panel.go(text); text = "" }
-                        }
-                    }
-                    // Quick links
-                    GridLayout {
-                        visible: panel.enabledInSettings && panel.detected
-                        Layout.alignment: Qt.AlignHCenter
-                        columns: Math.max(2, Math.min(4, Math.floor((startColumn.width + 10) / 120)))
-                        columnSpacing: 10
-                        rowSpacing: 10
-                        Repeater {
-                            model: {
-                                const home = ipc.settings.browserHome || "https://duckduckgo.com"
-                                return [
-                                    { label: panel.host(home), url: home, icon: "home" },
-                                    { label: "localhost:3000", url: "http://localhost:3000", icon: "terminal" },
-                                    { label: "localhost:5173", url: "http://localhost:5173", icon: "terminal" },
-                                    { label: "GitHub", url: "https://github.com", icon: "git-branch" },
-                                    { label: "MDN", url: "https://developer.mozilla.org", icon: "book-open" },
-                                    { label: "docs.rs", url: "https://docs.rs", icon: "file-text" },
-                                    { label: "npm", url: "https://www.npmjs.com", icon: "layers" },
-                                    { label: "Stack Overflow", url: "https://stackoverflow.com", icon: "list" }
-                                ]
-                            }
-                            delegate: Rectangle {
-                                required property var modelData
-                                Layout.preferredWidth: 110
-                                Layout.preferredHeight: 78
-                                radius: 14
-                                color: linkArea.containsMouse ? Theme.hover : "transparent"
-                                border.width: 1
-                                border.color: linkArea.containsMouse ? Theme.border : Theme.borderSubtle
-                                ColumnLayout {
-                                    anchors.centerIn: parent
-                                    spacing: 8
-                                    Rectangle {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        Layout.preferredWidth: 32
-                                        Layout.preferredHeight: 32
-                                        radius: 10
-                                        color: Theme.accentSoft
-                                        Icon { anchors.centerIn: parent; name: modelData.icon; size: 16; color: Theme.accentSecondary }
-                                    }
-                                    Text {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        Layout.maximumWidth: 96
-                                        text: modelData.label
-                                        elide: Text.ElideRight
-                                        color: Theme.textSecondary
-                                        font.family: Theme.sans
-                                        font.pixelSize: 12
-                                    }
-                                }
-                                MouseArea {
-                                    id: linkArea
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: ipc.browserOpen(modelData.url)
-                                }
-                            }
-                        }
-                    }
-                }
+                visible: panel.blank && !starting.visible
+                mode: !panel.enabledInSettings ? "off" : (!panel.detected ? "missing" : "ready")
+                onOpenRequested: (url) => panel.go(url)
             }
 
-            // Busy before the first picture
-            Icon {
-                id: firstLoad
-                visible: ipc.browserBusy && !shot.visible
+            // Starting the browser before the first picture
+            Column {
+                id: starting
+                // Starting the browser, or a page whose first live frame is on its way.
+                visible: !shot.visible && ((ipc.browserBusy && (!panel.running || !panel.blank)) || (panel.running && !panel.blank))
                 anchors.centerIn: parent
-                name: "loader"
-                size: 28
-                color: Theme.accentSecondary
-                RotationAnimator on rotation { running: firstLoad.visible; from: 0; to: 360; duration: 1000; loops: Animation.Infinite }
+                spacing: 14
+                Item {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: 30
+                    height: 30
+                    Icon {
+                        id: startSpinner
+                        anchors.fill: parent
+                        name: "loader"
+                        size: 30
+                        color: Theme.accentSecondary
+                        RotationAnimator on rotation { running: starting.visible; from: 0; to: 360; duration: 1000; loops: Animation.Infinite }
+                    }
+                }
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: panel.running ? panel.tr("BrowserLoading", "Loading…") : panel.tr("BrowserStarting", "Starting the browser…")
+                    color: Theme.textDim
+                    font.family: Theme.sans
+                    font.pixelSize: 13
+                }
             }
 
-            // The agent is driving: a soft accent glow and a badge
+            // The agent is driving: a soft accent frame and a badge that gets out of the way.
             Rectangle {
                 anchors.fill: parent
-                visible: panel.agentActive
+                visible: opacity > 0
+                opacity: panel.agentActive && shot.visible ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: Theme.motionBase } }
                 color: "transparent"
-                border.width: 3
-                border.color: Theme.accent
-                SequentialAnimation on opacity {
-                    running: panel.agentActive
+                border.width: 2
+                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, glow.value)
+                QtObject { id: glow; property real value: 0.8 }
+                SequentialAnimation {
+                    running: panel.agentActive && shot.visible
                     loops: Animation.Infinite
-                    NumberAnimation { from: 0.9; to: 0.35; duration: 900; easing.type: Easing.InOutSine }
-                    NumberAnimation { from: 0.35; to: 0.9; duration: 900; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: glow; property: "value"; from: 0.85; to: 0.3; duration: 1100; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: glow; property: "value"; from: 0.3; to: 0.85; duration: 1100; easing.type: Easing.InOutSine }
                 }
             }
             Rectangle {
-                visible: panel.agentActive
+                id: agentBadge
+                visible: opacity > 0
+                opacity: panel.agentActive && shot.visible ? (badgeHover.hovered ? 0.18 : 1) : 0
+                Behavior on opacity { NumberAnimation { duration: Theme.motionBase } }
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.bottom: parent.bottom
-                anchors.bottomMargin: 16
-                height: 30
-                width: badge.implicitWidth + 30
-                radius: 15
-                color: Qt.rgba(0.07, 0.06, 0.1, 0.86)
+                anchors.bottomMargin: 18
+                height: 32
+                width: badgeContent.implicitWidth + 28
+                radius: 16
+                color: Qt.rgba(0.06, 0.05, 0.09, 0.9)
                 border.width: 1
-                border.color: Qt.rgba(1, 1, 1, 0.12)
+                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+                HoverHandler { id: badgeHover }
                 Row {
-                    id: badge
+                    id: badgeContent
                     anchors.centerIn: parent
-                    spacing: 8
-                    Rectangle {
-                        width: 8
-                        height: 8
-                        radius: 4
-                        color: Theme.accent
+                    spacing: 9
+                    Item {
+                        width: 10
+                        height: 10
                         anchors.verticalCenter: parent.verticalCenter
-                        SequentialAnimation on opacity {
-                            running: panel.agentActive
-                            loops: Animation.Infinite
-                            NumberAnimation { to: 0.3; duration: 500 }
-                            NumberAnimation { to: 1; duration: 500 }
+                        Rectangle {
+                            id: pulse
+                            anchors.centerIn: parent
+                            width: 10
+                            height: 10
+                            radius: 5
+                            color: Theme.accent
+                            opacity: 0.35
+                            SequentialAnimation on scale {
+                                running: agentBadge.visible
+                                loops: Animation.Infinite
+                                NumberAnimation { from: 1; to: 1.9; duration: 900; easing.type: Easing.OutCubic }
+                                NumberAnimation { to: 1; duration: 0 }
+                            }
                         }
+                        Rectangle { anchors.centerIn: parent; width: 7; height: 7; radius: 3.5; color: Theme.accentSecondary }
                     }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
@@ -767,9 +830,9 @@ Item {
                 anchors.margins: 10
                 implicitHeight: errorRow.implicitHeight + 16
                 radius: 10
-                color: Theme.card
+                color: Theme.raised
                 border.width: 1
-                border.color: Theme.danger
+                border.color: Qt.rgba(Theme.danger.r, Theme.danger.g, Theme.danger.b, 0.5)
                 RowLayout {
                     id: errorRow
                     anchors.fill: parent
@@ -785,23 +848,69 @@ Item {
                         font.family: Theme.sans
                         font.pixelSize: 12
                     }
+                    ChipButton {
+                        visible: panel.lastAddress.length > 0
+                        text: panel.tr("TryAgain", "Try again")
+                        onClicked: { panel.dismissedError = ipc.browserError; panel.go(panel.lastAddress) }
+                    }
                     IconButton { icon: "x"; iconSize: 13; implicitWidth: 24; implicitHeight: 24; onClicked: panel.dismissedError = ipc.browserError }
                 }
             }
         }
     }
 
+    // ---- Shortcuts, as each platform's browsers have them. In Qt key strings "Ctrl" is the
+    // Command key on macOS, so "Ctrl+L" is ⌘L there.
+    readonly property bool focusInside: activeFocus
+    readonly property var keys: mac
+        ? { address: ["Ctrl+L"], reload: ["Ctrl+R"], newTab: ["Ctrl+T"], close: ["Ctrl+W"],
+            back: ["Ctrl+["], forward: ["Ctrl+]"] }
+        : { address: ["Ctrl+L", "Alt+D", "F6"], reload: ["Ctrl+R", "F5"], newTab: ["Ctrl+T"], close: ["Ctrl+W", "Ctrl+F4"],
+            back: ["Alt+Left"], forward: ["Alt+Right"] }
+    Shortcut {
+        enabled: panel.visible && panel.running
+        sequences: panel.keys.address
+        onActivated: panel.focusAddress()
+    }
+    Shortcut {
+        enabled: panel.visible && panel.focusInside && panel.running && !panel.blank
+        sequences: panel.keys.reload
+        onActivated: ipc.browserReload()
+    }
     Shortcut {
         enabled: panel.visible
-        sequence: "Ctrl+T"
+        sequences: panel.keys.newTab
         onActivated: panel.newTab()
     }
     Shortcut {
-        enabled: panel.visible && panel.running && (viewport.activeFocus || address.activeFocus)
-        sequence: "Ctrl+W"
-        onActivated: {
-            const active = panel.tabs.filter(function (t) { return t.active === true })[0]
-            if (active) panel.closeTab(active.id)
-        }
+        enabled: panel.visible && panel.focusInside && panel.running
+        sequences: panel.keys.close
+        onActivated: panel.closeTab(panel.activeTabId())
+    }
+    Shortcut {
+        // Only on the page: in the address bar Alt/Option+arrows move by word.
+        enabled: panel.visible && viewport.activeFocus && panel.frame.canGoBack === true
+        sequences: panel.keys.back
+        onActivated: ipc.browserBack()
+    }
+    Shortcut {
+        enabled: panel.visible && viewport.activeFocus && panel.frame.canGoForward === true
+        sequences: panel.keys.forward
+        onActivated: ipc.browserForward()
+    }
+    Shortcut {
+        enabled: panel.visible && panel.focusInside
+        sequences: ["Ctrl+=", "Ctrl++"]
+        onActivated: panel.setZoom(panel.zoom + 0.1)
+    }
+    Shortcut {
+        enabled: panel.visible && panel.focusInside
+        sequence: "Ctrl+-"
+        onActivated: panel.setZoom(panel.zoom - 0.1)
+    }
+    Shortcut {
+        enabled: panel.visible && panel.focusInside
+        sequence: "Ctrl+0"
+        onActivated: panel.setZoom(1)
     }
 }

@@ -101,14 +101,25 @@ Get the desktop app from [Releases](https://github.com/serika-dev/serika-code/re
 | Platform | Download |
 | --- | --- |
 | Windows 10/11 | `serika-code-<version>-windows-x64-setup.exe`: installs for you alone (no admin), adds a Start menu entry and the `serika` command. A portable `.zip` is there too. |
-| Linux, any distribution | `serika-code-<version>-x86_64.AppImage`: make it executable and run it. |
+| macOS 12 or newer (Apple Silicon and Intel) | `serika-code-<version>-macos-universal.dmg`: open it and drag Serika Code onto Applications. |
+| Linux, any distribution | `serika-code-<version>-x86_64.AppImage`: make it executable and run it. `serika update` replaces it with the next release. |
 | Debian, Ubuntu | `serika-code_<version>_amd64.deb`: `sudo apt install ./serika-code_*_amd64.deb` |
 
-Both desktop packages include the `serika` command line. To install only the CLI:
+**First start on macOS.** The app is signed but not notarized by Apple, so the first time you open
+a downloaded copy macOS says it cannot check it for malicious software. In Applications,
+right-click (or Control-click) Serika Code, choose **Open**, then **Open** again. On macOS 15 and
+later, if there is no Open button: try to open it once, then click **Open Anyway** in System
+Settings › Privacy & Security. Once is enough. The install script below installs the app
+without this prompt.
+
+Every desktop package includes the `serika` command line. To install only the CLI (on macOS the
+script also offers to install the app):
 
 ```bash
-# Linux and macOS
+# Linux and macOS: the CLI goes to ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/serika-dev/serika-code/main/install.sh | bash
+# macOS, CLI and app without asking
+curl -fsSL https://raw.githubusercontent.com/serika-dev/serika-code/main/install.sh | bash -s -- --desktop
 ```
 
 ```powershell
@@ -136,7 +147,12 @@ More in [docs/CLI.md](docs/CLI.md) and [docs/DESKTOP.md](docs/DESKTOP.md).
   [docs/SECURITY.md](docs/SECURITY.md).
 - Claude Code and Codex run on your own logins. Serika Code does not resell either.
 - Sessions are stored locally in SQLite; credentials go to your operating system's
-  credential store.
+  credential store. On Linux without a Secret Service (gnome-keyring, KWallet), such as a
+  server over SSH, they go to `~/.config/serika-code/credentials.json`, readable only by you,
+  and Serika warns about it.
+- `serika update` replaces the command line in place (release archive, install script, Windows
+  installer) and the AppImage. Inside `Serika Code.app` or a .deb it opens the download page
+  instead: the app updates as a whole, and the package manager owns the .deb's files.
 
 ## Docs
 

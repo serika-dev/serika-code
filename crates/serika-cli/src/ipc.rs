@@ -93,6 +93,7 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
             Err(err) => eprintln!("serika: Serika's MCP server did not start: {err}"),
         }
     }
+    watch_browser(&host);
     serika_runtime::git::warm_up(host.runtime.paths.data_dir.clone());
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines
@@ -119,6 +120,13 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
             .unwrap_or("")
             .to_string();
         let params = request.get("params").cloned().unwrap_or(Value::Null);
+        // Mouse, wheel and keys from the browser panel go straight into the browser's ordered
+        // input queue, in the order they were read, and are answered at once.
+        if let Some(input) = browser_input(&method, &params) {
+            host.runtime.browser.send_input(input);
+            host.emit(&json!({"id": id, "ok": true, "result": {"ok": true}}));
+            continue;
+        }
         let host = host.clone();
         tokio::spawn(async move {
             let payload = match handle(host.clone(), &method, params).await {
@@ -671,10 +679,30 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             let found = runtime.approvals.resolve(&text(&params, "id"), allow);
             Ok(json!({"resolved": found}))
         }
-        "browser.open" => frame_json(runtime.browser.open(&text(&params, "url")).await.map(|(_, f)| f)),
-        "browser.back" => frame_json(runtime.browser.back().await.map(|(_, f)| f)),
-        "browser.forward" => frame_json(runtime.browser.forward().await.map(|(_, f)| f)),
-        "browser.reload" => frame_json(runtime.browser.reload().await.map(|(_, f)| f)),
+        // The panel's own actions answer as soon as the browser is under way; loading
+        // progress, the final address and title follow as browserLoad / browserState events.
+        "browser.open" => frame_json(runtime.browser.panel_open(&text(&params, "url")).await),
+        "browser.back" => frame_json(runtime.browser.panel_history(-1).await),
+        "browser.forward" => frame_json(runtime.browser.panel_history(1).await),
+        "browser.reload" => frame_json(runtime.browser.panel_reload().await),
+        "browser.stop" => frame_json(runtime.browser.panel_stop().await),
+        "browser.scaleHint" => {
+            runtime.browser.set_scale_hint(number(&params, "scale"));
+            Ok(json!({"ok": true}))
+        }
+        "browser.detect" => {
+            let found: Vec<Value> = serika_runtime::browser::installed_browsers()
+                .into_iter()
+                .map(|(name, path)| json!({"name": name, "path": path.display().to_string()}))
+                .collect();
+            let detected = runtime.browser.detected_binary();
+            Ok(json!({
+                "browsers": found,
+                "detected": detected.as_ref().map(|p| p.display().to_string()),
+                "detectedName": detected.as_ref().map(|p| serika_runtime::browser::browser_name(p)),
+                "profile": runtime.browser.profile_path().display().to_string(),
+            }))
+        }
         "browser.frame" if params.get("meta").and_then(Value::as_bool) == Some(true) => {
             match runtime.browser.frame_meta().await {
                 Ok(Some(frame)) => Ok(frame_value(&frame)),
@@ -687,16 +715,8 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             Ok(None) => Ok(json!({"running": false})),
             Err(err) => Err(err.to_string()),
         },
-        "browser.newTab" => frame_json(
-            runtime
-                .browser
-                .new_tab(optional_text(&params, "url").as_deref())
-                .await
-                .map(|(_, f)| f),
-        ),
-        "browser.switchTab" => frame_json(
-            runtime.browser.switch_tab(&text(&params, "id")).await.map(|(_, f)| f),
-        ),
+        "browser.newTab" => frame_json(runtime.browser.panel_new_tab(optional_text(&params, "url").as_deref()).await),
+        "browser.switchTab" => frame_json(runtime.browser.panel_switch_tab(&text(&params, "id")).await),
         "browser.closeTab" => match runtime.browser.close_tab(&text(&params, "id")).await {
             Ok(Some(frame)) => Ok(frame_value(&frame)),
             Ok(None) => Ok(json!({"running": false})),
@@ -714,21 +734,7 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             runtime.browser.set_stream(sink).await;
             Ok(json!({"streaming": on}))
         }
-        "browser.mouse" => {
-            runtime
-                .browser
-                .mouse(
-                    &text(&params, "type"),
-                    number(&params, "x"),
-                    number(&params, "y"),
-                    &text(&params, "button"),
-                    number(&params, "buttons").max(0.0) as u32,
-                    number(&params, "clicks").max(0.0) as u32,
-                )
-                .await
-                .map_err(|err| err.to_string())?;
-            Ok(json!({"ok": true}))
-        }
+        // browser.mouse, browser.scroll and browser.key never get here: see browser_input.
         "browser.copy" => Ok(json!({"text": runtime.browser.selection().await.map_err(|err| err.to_string())?})),
         "browser.selectAll" => {
             runtime.browser.select_all().await.map_err(|err| err.to_string())?;
@@ -737,7 +743,9 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
         "browser.resize" => {
             let width = number(&params, "width").round().max(0.0) as u32;
             let height = number(&params, "height").round().max(0.0) as u32;
-            match runtime.browser.resize(width, height).await {
+            // Device pixels per CSS pixel: the screen's pixel ratio times the panel's zoom.
+            let scale = params.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+            match runtime.browser.resize(width, height, scale).await {
                 Ok(Some(frame)) => Ok(frame_value(&frame)),
                 Ok(None) => Ok(json!({"unchanged": true})),
                 Err(err) => Err(err.to_string()),
@@ -749,14 +757,6 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
                 .click_at(number(&params, "x"), number(&params, "y"))
                 .await,
         ),
-        "browser.scroll" => {
-            runtime
-                .browser
-                .scroll_by(number(&params, "x"), number(&params, "y"), number(&params, "dy"))
-                .await
-                .map_err(|err| err.to_string())?;
-            Ok(json!({"ok": true}))
-        }
         "browser.wheel" => frame_json(
             runtime
                 .browser
@@ -1006,6 +1006,74 @@ fn parse_attachments(params: &Value, key: &str) -> Vec<Attachment> {
         .unwrap_or_default()
 }
 
+/// Panel input that skips the request queue: mouse, wheel and keys, in arrival order.
+fn browser_input(method: &str, params: &Value) -> Option<serika_runtime::browser::Input> {
+    use serika_runtime::browser::Input;
+    let n = |key: &str| number(params, key);
+    let mask = |key: &str| number(params, key).max(0.0) as u32;
+    match method {
+        "browser.mouse" => Some(Input::Mouse {
+            kind: text(params, "type"),
+            x: n("x"),
+            y: n("y"),
+            button: text(params, "button"),
+            buttons: mask("buttons"),
+            clicks: mask("clicks"),
+            modifiers: mask("modifiers"),
+        }),
+        "browser.scroll" => Some(Input::Wheel {
+            x: n("x"),
+            y: n("y"),
+            dx: n("dx"),
+            dy: n("dy"),
+            modifiers: mask("modifiers"),
+        }),
+        "browser.key" => Some(Input::Key {
+            key: text(params, "key"),
+            text: raw(params, "text"),
+            modifiers: mask("modifiers"),
+        }),
+        _ => None,
+    }
+}
+
+/// Push browser changes to the panel as they happen: loading progress at once, and a fresh
+/// address, title, history and tab list shortly after a page commits or a popup opens.
+fn watch_browser(host: &Arc<Host>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let weak = Arc::downgrade(host);
+    let queued = Arc::new(AtomicBool::new(false));
+    let sink: serika_runtime::browser::ChangeSink = Arc::new(move |change: serika_runtime::browser::BrowserChange| {
+        let Some(host) = weak.upgrade() else { return };
+        if change.kind == "cursor" {
+            host.emit(&json!({"event": "browserCursor", "tab": change.tab, "cursor": change.cursor}));
+            return;
+        }
+        host.emit(&json!({"event": "browserLoad", "tab": change.tab, "kind": change.kind,
+                          "loading": change.loading, "progress": change.progress}));
+        let describes_page = matches!(change.kind.as_str(), "commit" | "url" | "info" | "stop" | "popup" | "closed");
+        if !describes_page || queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let queued = queued.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            queued.store(false, Ordering::SeqCst);
+            return;
+        };
+        handle.spawn(async move {
+            // Let a burst (commit, title, load) settle into one update.
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            queued.store(false, Ordering::SeqCst);
+            if let Ok(Some(frame)) = host.runtime.browser.frame_meta().await {
+                let mut value = frame_value(&frame);
+                value["event"] = json!("browserState");
+                host.emit(&value);
+            }
+        });
+    });
+    host.runtime.browser.set_change_sink(Some(sink));
+}
+
 fn frame_json(frame: serika_runtime::Result<Frame>) -> Result<Value, String> {
     let frame = frame.map_err(|err| err.to_string())?;
     Ok(frame_value(&frame))
@@ -1029,6 +1097,7 @@ fn frame_value(frame: &Frame) -> Value {
             "url": tab.url,
             "active": tab.active,
             "favicon": tab.favicon,
+            "loading": tab.loading,
         })).collect::<Vec<_>>(),
     })
 }
@@ -1088,6 +1157,7 @@ fn settings(host: &Host) -> Value {
         "browserEnabled": config.browser_enabled,
         "browserHome": config.browser_home,
         "browserDetected": browser,
+        "browserProfile": host.runtime.browser.profile_path().display().to_string(),
         "configFile": paths.config_file.display().to_string(),
         "dataDir": paths.data_dir.display().to_string(),
         "logsDir": paths.logs_dir.display().to_string(),
@@ -1122,7 +1192,12 @@ fn set_setting(host: &Host, key: &str, value: &str) -> Result<(), String> {
     config.set_field(key, value).map_err(|err| err.to_string())?;
     config
         .save(&host.runtime.paths.config_file)
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    // A browser picked in Settings is used the next time the browser starts, without a restart.
+    if key == "browser_path" {
+        host.runtime.browser.set_binary(config.browser_path.clone());
+    }
+    Ok(())
 }
 
 fn ui_file(data_dir: &Path) -> PathBuf {

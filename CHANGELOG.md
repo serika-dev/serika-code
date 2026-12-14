@@ -5,6 +5,17 @@ All notable changes to Serika Code are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Serika Code for macOS.** A universal (Apple silicon and Intel) app in a `.dmg`, with a
+  native window frame, menu bar and ⌘ shortcuts. It is not notarized yet: the first time,
+  right-click the app and choose Open. `install.sh` offers to install it.
+- **A better browser.** Sharp on high-DPI and Retina screens, and clicks, typing and
+  scrolling answer at once (typing fast no longer scrambles text; switching tabs takes
+  ~35 ms instead of ~1.2 s). A tab strip with icons, a security badge, a loading bar,
+  stop/reload, "Serika is browsing" while the agent drives it, and ⌘/Ctrl L, R, T, W
+  shortcuts. `localhost:3000` opens your dev server instead of searching for it. It finds
+  Chrome, Edge, Chromium, Brave and Vivaldi in more places (Snap, Flatpak, per-user
+  installs, Beta/Canary), and when none is installed it says how to get one; Settings ›
+  Browser lists the browsers found.
 - **Background commands.** Dev servers, watchers and log tails (`npm run dev`, `vite`,
   `uvicorn`, `flask run`, `python -m http.server`, `cargo watch`, `docker compose up`…) start
   in the background on their own, and the agent gets their first output and an id such as
@@ -18,6 +29,15 @@ All notable changes to Serika Code are documented in this file.
   line numbers so the model can correct itself.
 
 ### Fixed
+- The browser kept showing an old picture whenever Serika Code was not the active window,
+  so clicks seemed to do nothing.
+- Linux and macOS: `install.sh` works on macOS again; the app started from Finder finds
+  Homebrew, Node and Cargo; Stop ends the whole process group; the terminal starts a login
+  shell; sign-in works without a system keyring (a private file is used, with a warning);
+  `serika desktop` finds the installed app; self-update replaces an AppImage in place and
+  opens the download page for the macOS app and the .deb; code uses a monospace font that
+  exists on each system.
+- The chat title no longer runs into the model name when a side panel is open.
 - Every enabled Serika model is offered, including ones limited to serika.dev (GPT Astra
   6.3 was missing). Model search matches each word anywhere and ignores punctuation
   ("astra 6.3", "gpt astra"), and "No models match" is no longer cut off.

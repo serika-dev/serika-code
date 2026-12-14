@@ -633,15 +633,22 @@ async fn git_cmd(runtime: &Runtime, project: &PathBuf, action: GitCommand, term:
 }
 
 async fn update_cmd(check: bool, force: bool, term: &Term) -> serika_runtime::Result<i32> {
-    let info = serika_runtime::updater::check_for_update().await?;
+    use serika_runtime::updater::{self, InstallKind};
+    let info = updater::check_for_update().await?;
     println!("  {} {}", term.dim("current version :"), info.current_version);
     println!("  {} {} ({})", term.dim("latest version  :"), term.accent(&info.latest_version), info.tag_name);
     if !info.notes.trim().is_empty() {
         println!("  {} {}", term.dim("notes           :"), info.notes.lines().next().unwrap_or(""));
     }
+    let kind = updater::install_kind();
     if check {
         if info.update_available {
-            println!("update available: run `serika update` to install {}", info.tag_name);
+            match &kind {
+                InstallKind::Standalone | InstallKind::AppImage(_) => {
+                    println!("update available: run `serika update` to install {}", info.tag_name)
+                }
+                _ => println!("update available: {} ({})", info.tag_name, info.release_url),
+            }
         } else {
             println!("up to date");
         }
@@ -651,8 +658,33 @@ async fn update_cmd(check: bool, force: bool, term: &Term) -> serika_runtime::Re
         println!("Serika Code {} is already up to date.", info.current_version);
         return Ok(0);
     }
-    println!("downloading {}...", info.asset_name);
-    let outcome = serika_runtime::updater::install_update(&info, None, force).await?;
+    match &kind {
+        // A signed app bundle cannot rewrite its own files, and a package manager owns its
+        // files: both get the new release from the download page instead.
+        InstallKind::MacAppBundle(bundle) => {
+            let file = updater::dmg_asset(&info).map(|a| a.name.clone()).unwrap_or_else(|| "the .dmg".to_string());
+            println!("This copy of serika is inside {}, which updates as a whole.", bundle.display());
+            println!("Download {file} from {} and drag Serika Code to Applications to replace it.", info.release_url);
+            if std::io::stdout().is_terminal() && updater::open_in_browser(&info.release_url) {
+                println!("Opened the download page.");
+            }
+            return Ok(0);
+        }
+        InstallKind::SystemPackage(path) => {
+            println!("{} was installed by a package manager.", path.display());
+            println!(
+                "Download the new package from {} (for the .deb: sudo apt install ./serika-code_{}_amd64.deb).",
+                info.release_url, info.latest_version
+            );
+            if std::io::stdout().is_terminal() && updater::open_in_browser(&info.release_url) {
+                println!("Opened the download page.");
+            }
+            return Ok(0);
+        }
+        InstallKind::AppImage(image) => println!("downloading the new AppImage for {}...", image.display()),
+        InstallKind::Standalone => println!("downloading {}...", info.asset_name),
+    }
+    let outcome = updater::install_update(&info, None, force).await?;
     println!(
         "updated {} -> {} in {} ({}){}",
         outcome.previous_version,
@@ -692,26 +724,142 @@ fn setup_cmd(
 }
 
 fn launch_desktop(project: &PathBuf, term: &Term) -> serika_runtime::Result<i32> {
-    let bin_name = if cfg!(windows) { "serika-code.exe" } else { "serika-code" };
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+    // Through symlinks on Unix: the .deb's /usr/bin/serika points into /opt/serika-code/bin.
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .map(|p| if cfg!(unix) { std::fs::canonicalize(&p).unwrap_or(p) } else { p })
+        .and_then(|p| p.parent().map(PathBuf::from));
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = find_mac_app(exe_dir.as_deref()) {
+            // LaunchServices starts the app (Dock icon, focus, one menu bar). `open` drops the
+            // working folder, so the project goes along as an argument.
+            let status = std::process::Command::new("open")
+                .arg("-n")
+                .arg("-a")
+                .arg(&bundle)
+                .arg("--args")
+                .arg(std::path::absolute(project).unwrap_or_else(|_| project.clone()))
+                .status()
+                .map_err(|err| Error::msg(format!("could not run `open`: {err}")))?;
+            if !status.success() {
+                return Err(Error::msg(format!("could not open {}", bundle.display())));
+            }
+            println!("{} started Serika Code desktop in {}", term.green("●"), project.display());
+            return Ok(0);
+        }
+    }
+
+    let candidate = find_desktop_binary(exe_dir.as_deref()).ok_or_else(|| {
+        Error::msg(format!(
+            "the Serika Code desktop app is not installed. {}",
+            if cfg!(target_os = "macos") {
+                "Install Serika Code.app from the .dmg on https://github.com/serika-dev/serika-code/releases"
+            } else if cfg!(windows) {
+                "Install it with the setup .exe from https://github.com/serika-dev/serika-code/releases"
+            } else {
+                "Install the AppImage or the .deb from https://github.com/serika-dev/serika-code/releases"
+            }
+        ))
+    })?;
+
+    let mut command = std::process::Command::new(&candidate);
+    command.current_dir(project);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own process group and no terminal streams, so closing this terminal does not
+        // take the window down with it.
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+    }
+    command
+        .spawn()
+        .map_err(|err| Error::msg(format!("could not start the Qt desktop ({}): {err}", candidate.display())))?;
+    println!("{} started Serika Code desktop in {}", term.green("●"), project.display());
+    Ok(0)
+}
+
+/// The installed `Serika Code.app`: the bundle this serika lives in, then /Applications and
+/// ~/Applications, then a build in a source checkout.
+#[cfg(target_os = "macos")]
+fn find_mac_app(exe_dir: Option<&std::path::Path>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = &exe_dir {
-        // Installed: <root>/bin/serika.exe with <root>/app/serika-code.exe.
+    if let Some(dir) = exe_dir {
+        // <bundle>/Contents/MacOS/serika
+        if let Some(bundle) = dir.parent().and_then(|c| c.parent()) {
+            if bundle.extension().is_some_and(|e| e == "app") {
+                candidates.push(bundle.to_path_buf());
+            }
+        }
+    }
+    candidates.push(PathBuf::from("/Applications/Serika Code.app"));
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join("Applications").join("Serika Code.app"));
+    }
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("..").join("..").join("dist").join("Serika Code.app"));
+        candidates.push(dir.join("..").join("..").join("qt").join("serika-code").join("build").join("serika-code.app"));
+    }
+    candidates.push(PathBuf::from("qt/serika-code/build/serika-code.app"));
+    // The Qt app, not the small launcher `serika setup` makes for the older desktop.
+    candidates.into_iter().find(|app| app.join("Contents").join("MacOS").join("serika-code").is_file())
+}
+
+/// The Qt desktop executable on Windows and Linux (and macOS builds without a bundle).
+fn find_desktop_binary(exe_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "serika-code.exe" } else { "serika-code" };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        // Installed: <root>/bin/serika with <root>/app/serika-code (`serika setup`), or both in one
+        // folder (the Windows installer, the .deb's /opt/serika-code/bin, an AppImage).
         candidates.push(dir.join("..").join("app").join(bin_name));
         candidates.push(dir.join(bin_name));
-        // Source checkout: target/<profile>/serika.exe with the packaged or built Qt app.
+        // Source checkout: target/<profile>/serika with the packaged or built Qt app.
         candidates.push(dir.join("..").join("..").join("dist").join("serika-code").join(bin_name));
         candidates.push(dir.join("..").join("..").join("qt").join("serika-code").join("build").join(bin_name));
     }
     candidates.push(PathBuf::from("qt/serika-code/build").join(bin_name));
-    let candidate = candidates.into_iter().find(|path| path.is_file()).unwrap_or_else(|| PathBuf::from(bin_name));
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        candidates.push(PathBuf::from("/opt/serika-code/bin/serika-code"));
+    }
+    if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
+        return Some(found);
+    }
+    // On PATH: the .deb's /usr/bin/serika-code, or an AppImage installed as serika-code.
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let path = dir.join(bin_name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        return newest_appimage();
+    }
+    None
+}
 
-    std::process::Command::new(candidate)
-        .current_dir(project)
-        .spawn()
-        .map_err(|err| Error::msg(format!("could not start the Qt desktop: {err}")))?;
-    println!("{} started Serika Code desktop in {}", term.green("●"), project.display());
-    Ok(0)
+/// The newest `serika-code-*.AppImage` in the places people keep AppImages.
+fn newest_appimage() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for dir in [home.join("Applications"), home.join(".local").join("bin"), home.join("Downloads"), home.join("bin")] {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("serika-code") && name.ends_with(".appimage") {
+                let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                found.push((modified, entry.path()));
+            }
+        }
+    }
+    found.into_iter().max_by_key(|(time, _)| *time).map(|(_, path)| path)
 }
 
 fn exit_error(err: Error) -> ! {

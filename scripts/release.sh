@@ -12,8 +12,10 @@ PUSH="${2:-}"
 
 sed -i.bak -E "s/^version = \"[^\"]+\"/version = \"${VERSION}\"/" Cargo.toml
 rm -f Cargo.toml.bak
+# The crates' versions in Cargo.lock follow; CI builds with --locked and fails on a stale lock.
+cargo update --workspace
 
-git add Cargo.toml
+git add Cargo.toml Cargo.lock
 git commit -m "chore(release): v${VERSION}"
 git tag -a "v${VERSION}" -m "Serika Code v${VERSION}"
 

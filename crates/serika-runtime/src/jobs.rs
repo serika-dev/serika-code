@@ -392,18 +392,32 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn stopping_a_job_ends_its_child_programs() {
-        fn pings() -> usize {
-            let out = std::process::Command::new("tasklist")
-                .args(["/FI", "IMAGENAME eq PING.EXE", "/FO", "CSV", "/NH"])
+        // Count only this test's ping (an unusual -n value), so other tests running at the
+        // same time cannot disturb the count.
+        fn ours() -> usize {
+            let out = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "@(Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object { $_.CommandLine -match '-n 173 ' }).Count",
+                ])
                 .output()
                 .unwrap();
-            String::from_utf8_lossy(&out.stdout).matches("PING.EXE").count()
+            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+        }
+        async fn wait_until(mut done: impl FnMut() -> bool, secs: u64) -> bool {
+            for _ in 0..secs * 2 {
+                if done() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            done()
         }
         let dir = tempfile::tempdir().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let before = pings();
         let (out, exit) = crate::shell::run_command_background(
-            "ping -n 120 127.0.0.1",
+            "ping -n 173 127.0.0.1",
             dir.path(),
             Duration::from_secs(5),
             &CancellationToken::new(),
@@ -414,12 +428,45 @@ mod tests {
         .unwrap();
         assert!(exit.is_none());
         let job = get(out.job.as_deref().unwrap()).unwrap();
-        assert!(pings() > before, "ping should be running");
+        assert!(wait_until(|| ours() > 0, 20).await, "ping never started");
+        job.stop();
+        tokio::time::timeout(Duration::from_secs(20), job.wait_exit()).await.unwrap();
+        forget(&job.id);
+        assert!(wait_until(|| ours() == 0, 20).await, "ping outlived its job");
+    }
+
+    /// The same on Linux and macOS, through the process group, and also for programs that
+    /// ignore SIGTERM.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_job_ends_its_child_programs_unix() {
+        fn sleepers() -> bool {
+            std::process::Command::new("pgrep")
+                .args(["-f", "sleep 31337"])
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out, exit) = crate::shell::run_command_background(
+            "trap '' TERM; sleep 31337 & sleep 31337; wait",
+            dir.path(),
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            &tx,
+            "t",
+        )
+        .await
+        .unwrap();
+        assert!(exit.is_none());
+        let job = get(out.job.as_deref().unwrap()).unwrap();
+        assert!(sleepers(), "sleep should be running");
         job.stop();
         tokio::time::timeout(Duration::from_secs(15), job.wait_exit()).await.unwrap();
         forget(&job.id);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(pings(), before, "ping outlived its job");
+        assert!(!sleepers(), "sleep outlived its job");
     }
 
 }

@@ -12,6 +12,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep in step with desktop.yml.
+  QT_VERSION: 6.8.3
 
 jobs:
   build-and-test:
@@ -63,6 +65,16 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
+
+      # Every warning fails on every system, so code behind #[cfg(unix)] or #[cfg(windows)]
+      # cannot rot unnoticed (an unused import or variable on the system nobody built locally).
+      # Clippy's correctness lints fail too; its style, complexity, perf and suspicious groups
+      # are allowed until the existing code is cleaned up for them.
+      - name: Clippy (warnings are errors)
+        run: >-
+          cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} --
+          -D warnings -A clippy::style -A clippy::complexity -A clippy::perf -A clippy::suspicious
 
       - name: Run workspace unit & integration tests
         if: matrix.target != 'x86_64-apple-darwin'
@@ -102,3 +114,104 @@ jobs:
             "install.ps1" `
             -DestinationPath "dist/serika-code-${{ matrix.target }}.zip" -Force
           Get-ChildItem dist
+
+  # The Qt desktop on Linux and macOS: configure, build, and open it once off screen, so a C++ or
+  # QML change that breaks those systems fails here and not at release time. (desktop.yml
+  # packages it; Windows builds it there and in every release.)
+  qt-desktop:
+    name: Qt desktop (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: blacksmith-4vcpu-ubuntu-2404
+            host: linux
+            arch: linux_gcc_64
+            cmake_args: -G Ninja
+          - name: macOS
+            os: blacksmith-6vcpu-macos-latest
+            host: mac
+            arch: clang_64
+            # Quoted: the ; would end the shell command.
+            cmake_args: '"-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Linux system dependencies
+        if: matrix.host == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libdbus-1-dev ninja-build \
+            libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxcb-xinput0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Qt
+        id: qt
+        # download.qt.io hands out a random mirror, and some serve corrupt archives. Use a known
+        # mirror (cached between runs), then another.
+        continue-on-error: true
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: ${{ matrix.host }}
+          target: desktop
+          arch: ${{ matrix.arch }}
+          cache: true
+          extra: '--base https://qt.mirror.constant.com/'
+
+      - name: Install Qt (retry)
+        if: steps.qt.outcome == 'failure'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: ${{ matrix.host }}
+          target: desktop
+          arch: ${{ matrix.arch }}
+          cache: false
+          extra: '--base https://mirrors.ocf.berkeley.edu/qt/'
+
+      - name: Configure and build the Qt app
+        shell: bash
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          cmake -S qt/serika-code -B build/qt -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+          cmake --build build/qt --parallel
+
+      # The demo needs `serika ipc` behind it.
+      - name: Build the serika command line
+        run: cargo build --locked -p serika-cli
+
+      - name: Open the app off screen (Linux)
+        if: matrix.host == 'linux'
+        run: |
+          export SERIKA_BIN="$PWD/target/debug/serika" SERIKA_HOME="$RUNNER_TEMP/serika-home"
+          QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 60 \
+            build/qt/serika-code --demo --shot "$RUNNER_TEMP/shot.png" 2>&1 | tee "$RUNNER_TEMP/app.log"
+          test -s "$RUNNER_TEMP/shot.png"
+          if grep -E "is not a type|is not installed|Cannot assign|ReferenceError|TypeError" "$RUNNER_TEMP/app.log"; then
+            echo "QML errors while opening the app" >&2
+            exit 1
+          fi
+
+      - name: Open the app off screen (macOS)
+        if: matrix.host == 'mac'
+        # The offscreen platform has no native menu bar; MacMenuBar.qml may warn there.
+        continue-on-error: true
+        run: |
+          export SERIKA_BIN="$PWD/target/debug/serika" SERIKA_HOME="$RUNNER_TEMP/serika-home"
+          QT_QPA_PLATFORM=offscreen perl -e 'alarm 60; exec @ARGV' -- \
+            build/qt/serika-code.app/Contents/MacOS/serika-code --demo --shot "$RUNNER_TEMP/shot.png" 2>&1 | tee "$RUNNER_TEMP/app.log"
+          test -s "$RUNNER_TEMP/shot.png"
+          if grep -E "is not a type|is not installed|Cannot assign|ReferenceError|TypeError" "$RUNNER_TEMP/app.log"; then
+            echo "QML errors while opening the app" >&2
+            exit 1
+          fi

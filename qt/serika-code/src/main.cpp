@@ -3,8 +3,11 @@
 
 #include <QBuffer>
 #include <QCommandLineParser>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QUrl>
 #include <QImageReader>
 #include <QQuickImageProvider>
 #include <QGuiApplication>
@@ -18,6 +21,18 @@
 #include <QQuickWindow>
 #include <QWindow>
 #include <QTimer>
+
+#ifdef Q_OS_MACOS
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+extern char **environ;
+#endif
 
 namespace {
 
@@ -52,6 +67,117 @@ void pickLinuxPlatform(int argc, char *argv[]) {
     Q_UNUSED(argv);
 #endif
 }
+
+#ifdef Q_OS_MACOS
+// What the user's login shell puts on PATH, or empty. Bounded by `timeoutMs`, so a slow or broken
+// profile cannot hold up the start for long.
+QByteArray loginShellPath(int timeoutMs) {
+    QByteArray shell = qgetenv("SHELL");
+    const QByteArray name = shell.mid(shell.lastIndexOf('/') + 1);
+    const bool known = name == "zsh" || name == "bash" || name == "sh" || name == "ksh" || name == "dash" || name == "fish";
+    if (shell.isEmpty() || !known || access(shell.constData(), X_OK) != 0)
+        shell = "/bin/zsh";
+    static const char marker[] = "__SERIKA_PATH__";
+    // fish keeps PATH as a list; "$PATH" would join it with spaces.
+    const QByteArray value = shell.endsWith("/fish") ? QByteArray("(string join : $PATH)") : QByteArray("\"$PATH\"");
+    QByteArray script = QByteArray("printf '%s%s%s' ") + marker + " " + value + " " + marker;
+
+    int fds[2];
+    if (pipe(fds) != 0)
+        return {};
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addclose(&actions, fds[0]);
+    posix_spawn_file_actions_addclose(&actions, fds[1]);
+    posix_spawnattr_t attrs;
+    posix_spawnattr_init(&attrs);
+#ifdef POSIX_SPAWN_SETSID
+    // No controlling terminal, so an interactive shell cannot take over one.
+    posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSID);
+#endif
+    char flagLogin[] = "-l";
+    char flagInteractive[] = "-i";
+    char flagCommand[] = "-c";
+    // -i as well: many people set PATH in .zshrc / .bashrc (nvm, pyenv, Homebrew).
+    char *argv[] = {shell.data(), flagLogin, flagInteractive, flagCommand, script.data(), nullptr};
+    pid_t pid = 0;
+    const int spawned = posix_spawn(&pid, shell.constData(), &actions, &attrs, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attrs);
+    close(fds[1]);
+    if (spawned != 0) {
+        close(fds[0]);
+        return {};
+    }
+
+    QByteArray out;
+    timespec start{};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    bool timedOut = false;
+    for (;;) {
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const long elapsed = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (elapsed >= timeoutMs) {
+            timedOut = true;
+            break;
+        }
+        pollfd pfd{fds[0], POLLIN, 0};
+        const int ready = poll(&pfd, 1, int(timeoutMs - elapsed));
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready <= 0) {
+            timedOut = ready == 0;
+            break;
+        }
+        char buffer[4096];
+        const ssize_t n = read(fds[0], buffer, sizeof buffer);
+        if (n <= 0)
+            break;
+        out.append(buffer, int(n));
+    }
+    close(fds[0]);
+    if (timedOut)
+        kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+
+    const int from = out.indexOf(marker);
+    const int to = from < 0 ? -1 : out.indexOf(marker, from + int(sizeof marker) - 1);
+    if (from < 0 || to < 0)
+        return {};
+    return out.mid(from + int(sizeof marker) - 1, to - from - int(sizeof marker) + 1).trimmed();
+}
+
+// An app opened from Finder or the Dock gets launchd's PATH (/usr/bin:/bin:/usr/sbin:/sbin), so
+// git from Homebrew, node, cargo and the like would be missing for the agent and the terminal.
+// Take the login shell's PATH instead, plus the usual folders. Runs before Qt starts any thread,
+// so changing the environment is safe. Started from a terminal, the PATH is already right.
+void adoptLoginPath() {
+    if (getppid() != 1 || qEnvironmentVariableIntValue("SERIKA_KEEP_PATH") == 1)
+        return;
+    QList<QByteArray> merged;
+    auto add = [&merged](const QByteArray &dir) {
+        if (!dir.isEmpty() && !merged.contains(dir))
+            merged.append(dir);
+    };
+    for (const QByteArray &dir : loginShellPath(3000).split(':'))
+        add(dir);
+    for (const QByteArray &dir : qgetenv("PATH").split(':'))
+        add(dir);
+    const QByteArray home = qgetenv("HOME");
+    const QList<QByteArray> usual = {QByteArray("/opt/homebrew/bin"), QByteArray("/opt/homebrew/sbin"), QByteArray("/usr/local/bin"),
+                                     QByteArray(home + "/.local/bin"), QByteArray(home + "/.cargo/bin")};
+    for (const QByteArray &dir : usual) {
+        if (!home.isEmpty() && QFileInfo(QString::fromLocal8Bit(dir)).isDir())
+            add(dir);
+    }
+    if (!merged.isEmpty())
+        qputenv("PATH", merged.join(':'));
+}
+#endif
 
 // GPU drawing is the default. A VM without 3D, a remote desktop, or a broken driver can still
 // run the app with the software renderer: --software, SERIKA_SOFTWARE_RENDER=1, or on its own
@@ -91,9 +217,24 @@ public:
     }
 };
 
+// The folder to open the app in: a folder given on the command line (`serika desktop`, a file
+// manager's "Open with"), as a path or a file:// URL.
+QString folderArgument(const QStringList &arguments) {
+    for (const QString &argument : arguments) {
+        const QString path = argument.startsWith(QLatin1String("file:")) ? QUrl(argument).toLocalFile() : argument;
+        const QFileInfo info(path);
+        if (!path.isEmpty() && info.isDir())
+            return info.absoluteFilePath();
+    }
+    return {};
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
+#ifdef Q_OS_MACOS
+    adoptLoginPath();
+#endif
     pickLinuxPlatform(argc, argv);
     const bool software = wantsSoftware(argc, argv);
     if (software)
@@ -103,10 +244,18 @@ int main(int argc, char *argv[]) {
     QGuiApplication::setOrganizationName(QStringLiteral("Serika"));
     // Linux desktops match the window to serika-code.desktop (its icon, name and dock pin).
     QGuiApplication::setDesktopFileName(QStringLiteral("serika-code"));
+#ifndef Q_OS_MACOS
+    // macOS takes the Dock icon from the bundle (serika-code.icns), at every size.
     QIcon icon;
     for (int size : {16, 32, 48, 64, 128, 256})
         icon.addFile(QStringLiteral(":/qt/qml/SerikaCode/app/serika-code-%1.png").arg(size), QSize(size, size));
     QGuiApplication::setWindowIcon(icon);
+#endif
+    WindowChrome chrome;
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+    // Some views build links as "file:///" + path, which on Linux gives "file:////home/...".
+    QDesktopServices::setUrlHandler(QStringLiteral("file"), &chrome, "openFileUrl");
+#endif
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
     QPalette palette = QGuiApplication::palette();
@@ -126,7 +275,18 @@ int main(int argc, char *argv[]) {
     parser.addOption({QStringLiteral("panel"), QStringLiteral("Open the side panel on diffs or browser."), QStringLiteral("panel")});
     parser.addOption({QStringLiteral("software"), QStringLiteral("Draw without the GPU (for VMs, remote desktops and broken drivers).")});
     parser.addOption({QStringLiteral("x11"), QStringLiteral("On Linux, use X11 (XWayland) instead of Wayland.")});
+    parser.addPositionalArgument(QStringLiteral("folder"), QStringLiteral("Project folder to open."), QStringLiteral("[folder]"));
     parser.process(app);
+
+    // serika ipc starts in the current folder and opens it when it is a project.
+    const QString folder = folderArgument(parser.positionalArguments());
+    if (!folder.isEmpty())
+        QDir::setCurrent(folder);
+#ifdef Q_OS_MACOS
+    // Finder and the Dock start apps in "/". Use the home folder, as the other systems do.
+    else if (QDir::currentPath() == QLatin1String("/"))
+        QDir::setCurrent(QDir::homePath());
+#endif
 
     const bool demo = parser.isSet(QStringLiteral("demo"));
     IpcClient ipc(demo);
@@ -142,7 +302,6 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty(QStringLiteral("startPanel"), parser.value(QStringLiteral("panel")));
     // Screenshots want the authored window size, not one fitted to this monitor.
     engine.rootContext()->setContextProperty(QStringLiteral("fixedFrame"), parser.isSet(QStringLiteral("shot")));
-    WindowChrome chrome;
     engine.rootContext()->setContextProperty(QStringLiteral("winChrome"), &chrome);
     engine.loadFromModule("SerikaCode", "Main");
     if (engine.rootObjects().isEmpty())

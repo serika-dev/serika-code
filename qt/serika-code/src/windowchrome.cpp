@@ -1,8 +1,13 @@
 #include "windowchrome.h"
+#include "windowchrome_mac.h"
 
+#include <QCoreApplication>
+#include <QDesktopServices>
 #include <QEvent>
 #include <QGuiApplication>
+#include <QKeyEvent>
 #include <QTimer>
+#include <QUrl>
 #include <QWindow>
 
 #ifdef Q_OS_WIN
@@ -78,6 +83,47 @@ bool WindowChrome::active() const {
 #endif
 }
 
+bool WindowChrome::nativeTitleBar() const {
+#ifdef Q_OS_MACOS
+    return true;
+#else
+    return false;
+#endif
+}
+
+void WindowChrome::setTheme(const QColor &background, bool dark) {
+    if (m_background == background && m_dark == dark)
+        return;
+    m_background = background;
+    m_dark = dark;
+#ifdef Q_OS_MACOS
+    scheduleApply();
+#endif
+}
+
+void WindowChrome::openFileUrl(const QUrl &url) {
+    QUrl fixed(url);
+    QString path = fixed.path();
+    while (path.startsWith(QLatin1String("//")))
+        path.remove(0, 1);
+    fixed.setPath(path);
+    // Called from inside the handler, openUrl goes straight to the system.
+    QDesktopServices::openUrl(fixed);
+}
+
+void WindowChrome::sendKey(int key, int modifiers) {
+    QWindow *target = QGuiApplication::focusWindow();
+    if (!target)
+        target = m_window;
+    if (!target)
+        return;
+    const auto mods = Qt::KeyboardModifiers(modifiers);
+    QKeyEvent press(QEvent::KeyPress, key, mods);
+    QCoreApplication::sendEvent(target, &press);
+    QKeyEvent release(QEvent::KeyRelease, key, mods);
+    QCoreApplication::sendEvent(target, &release);
+}
+
 void WindowChrome::attach(QWindow *window) {
     if (m_window) m_window->removeEventFilter(this);
     m_window = window;
@@ -96,7 +142,7 @@ bool WindowChrome::eventFilter(QObject *watched, QEvent *event) {
 }
 
 void WindowChrome::scheduleApply() {
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
     if (m_applyPending) return;
     m_applyPending = true;
     QTimer::singleShot(0, this, [this] {
@@ -144,6 +190,11 @@ void WindowChrome::applyFrame() {
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
     m_applying = false;
+#elif defined(Q_OS_MACOS)
+    // Shown, re-created, or full screen and back: AppKit may have built a new NSWindow.
+    // Only with the Cocoa platform: under "offscreen" (CI, screenshots) the id is no NSView.
+    if (m_window && QGuiApplication::platformName() == QLatin1String("cocoa"))
+        applyMacWindowChrome(m_window, m_background, m_dark);
 #endif
 }
 

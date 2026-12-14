@@ -234,7 +234,9 @@ Item {
             anchors.top: parent.top
             anchors.left: parent.left
             anchors.right: parent.right
-            rightInset: shell.rightOpen ? 12 : 146
+            // Room for the window buttons in the top-right corner, except on macOS where the
+            // system draws them on the left, above the app.
+            rightInset: shell.rightOpen || winChrome.nativeTitleBar ? 12 : 146
             browserShown: shell.panelShown("browser")
             changesShown: shell.panelShown("changes")
             agentsShown: shell.panelShown("agents")

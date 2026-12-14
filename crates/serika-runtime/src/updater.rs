@@ -21,6 +21,114 @@ pub struct UpdateInfo {
     pub asset_url: String,
     pub sha256_url: Option<String>,
     pub update_available: bool,
+    /// Every file on the release, for installs that update from something other than the CLI
+    /// archive (the AppImage).
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+}
+
+/// How this copy of Serika Code was installed. It decides whether `serika update` may replace
+/// the running binaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallKind {
+    /// Loose binaries the user owns (a release archive, install.sh, `serika setup`, the Windows
+    /// installer): replaced in place.
+    Standalone,
+    /// Inside a macOS app bundle (`Serika Code.app/Contents/MacOS/serika`). Rewriting a file in a
+    /// signed bundle breaks its signature, so the update is a new .dmg instead.
+    MacAppBundle(PathBuf),
+    /// Inside a running AppImage. Its own files are read-only; the update replaces the
+    /// AppImage file itself.
+    AppImage(PathBuf),
+    /// Installed by a package manager (the .deb under /opt/serika-code, /usr, Nix, Snap): the
+    /// package manager owns these files and updates them.
+    SystemPackage(PathBuf),
+}
+
+/// How the running executable was installed. See [`InstallKind`].
+pub fn install_kind() -> InstallKind {
+    let exe = std::env::current_exe().ok().map(|p| dunce::canonicalize(&p).unwrap_or(p));
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    detect_install_kind(exe.as_deref(), appimage.as_deref(), appdir.as_deref())
+}
+
+/// The pure part of [`install_kind`], so every case can be tested on any OS.
+pub fn detect_install_kind(exe: Option<&Path>, appimage: Option<&Path>, appdir: Option<&Path>) -> InstallKind {
+    let Some(exe) = exe else { return InstallKind::Standalone };
+    // A program started from an AppImage keeps APPIMAGE in its environment, and so does
+    // everything it starts (a terminal in the app). Only a binary inside the mount counts.
+    if let (Some(image), Some(dir)) = (appimage, appdir) {
+        if !image.as_os_str().is_empty() && !dir.as_os_str().is_empty() && exe.starts_with(dir) {
+            return InstallKind::AppImage(image.to_path_buf());
+        }
+    }
+    let macos = exe.parent();
+    let contents = macos.and_then(Path::parent);
+    let bundle = contents.and_then(Path::parent);
+    if let (Some(macos), Some(contents), Some(bundle)) = (macos, contents, bundle) {
+        let named = |p: &Path, name: &str| p.file_name().and_then(|n| n.to_str()) == Some(name);
+        let is_app = bundle.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        if named(macos, "MacOS") && named(contents, "Contents") && is_app {
+            return InstallKind::MacAppBundle(bundle.to_path_buf());
+        }
+    }
+    let text = exe.to_string_lossy();
+    if text.starts_with('/') {
+        let packaged = text.starts_with("/opt/serika-code/")
+            || (text.starts_with("/usr/") && !text.starts_with("/usr/local/"))
+            || text.starts_with("/nix/store/")
+            || text.starts_with("/snap/")
+            || text.contains("/Cellar/");
+        if packaged {
+            return InstallKind::SystemPackage(exe.to_path_buf());
+        }
+    }
+    InstallKind::Standalone
+}
+
+/// The release file a given install updates from, when it is not the CLI archive.
+pub fn appimage_asset(info: &UpdateInfo) -> Option<&ReleaseAsset> {
+    info.assets
+        .iter()
+        .find(|a| a.name.starts_with("serika-code-") && a.name.ends_with("-x86_64.AppImage"))
+}
+
+/// The macOS desktop download on the release, if there is one.
+pub fn dmg_asset(info: &UpdateInfo) -> Option<&ReleaseAsset> {
+    info.assets.iter().find(|a| a.name.ends_with("-macos-universal.dmg"))
+}
+
+/// Open a web page in the user's browser. Best effort: false when nothing could be started.
+pub fn open_in_browser(url: &str) -> bool {
+    let mut command = if cfg!(windows) {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    } else {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return false;
+        }
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +168,10 @@ pub fn target_triple() -> &'static str {
         "aarch64-apple-darwin"
     } else if cfg!(target_os = "macos") {
         "x86_64-apple-darwin"
+    } else if cfg!(target_arch = "aarch64") {
+        // No release archive is built for it yet, so `serika update` says so instead of
+        // installing the x86_64 binary over this one.
+        "aarch64-unknown-linux-gnu"
     } else {
         "x86_64-unknown-linux-gnu"
     }
@@ -116,6 +228,7 @@ pub async fn check_for_update_at(url: &str) -> Result<UpdateInfo> {
             asset_url: String::new(),
             sha256_url: None,
             update_available: false,
+            assets: Vec::new(),
         });
     }
     if !response.status().is_success() {
@@ -162,6 +275,14 @@ pub async fn check_for_update_at(url: &str) -> Result<UpdateInfo> {
         });
 
     let update_available = semver_gt(&latest_version, VERSION);
+    let assets = release
+        .assets
+        .iter()
+        .map(|a| ReleaseAsset {
+            name: a.name.clone(),
+            url: if github_token().is_some() && !a.url.is_empty() { a.url.clone() } else { a.browser_download_url.clone() },
+        })
+        .collect();
 
     Ok(UpdateInfo {
         current_version: VERSION.to_string(),
@@ -174,6 +295,7 @@ pub async fn check_for_update_at(url: &str) -> Result<UpdateInfo> {
         asset_url,
         sha256_url,
         update_available,
+        assets,
     })
 }
 
@@ -183,6 +305,26 @@ pub async fn install_update(info: &UpdateInfo, target_dir: Option<&Path>, force:
             "Serika Code {} is already up to date",
             info.current_version
         )));
+    }
+    if target_dir.is_none() {
+        match install_kind() {
+            InstallKind::Standalone => {}
+            InstallKind::AppImage(image) => return install_appimage_update(info, &image).await,
+            InstallKind::MacAppBundle(bundle) => {
+                return Err(Error::msg(format!(
+                    "{} is a signed app bundle and cannot replace its own files; install the new .dmg from {}",
+                    bundle.display(),
+                    info.release_url
+                )))
+            }
+            InstallKind::SystemPackage(path) => {
+                return Err(Error::msg(format!(
+                    "{} belongs to a system package; update it with your package manager or the new package from {}",
+                    path.display(),
+                    info.release_url
+                )))
+            }
+        }
     }
     if info.asset_url.is_empty() {
         return Err(Error::msg(format!(
@@ -204,22 +346,7 @@ pub async fn install_update(info: &UpdateInfo, target_dir: Option<&Path>, force:
     let client = build_http_client()?;
     let bytes = download_asset(&client, &info.asset_url).await?;
 
-    let mut sha256_verified = false;
-    if let Some(sums_url) = &info.sha256_url {
-        if let Ok(sums_bytes) = download_asset(&client, sums_url).await {
-            let sums_text = String::from_utf8_lossy(&sums_bytes);
-            if let Some(expected_hash) = parse_sha256sums(&sums_text, &info.asset_name) {
-                let actual_hash = sha256_hex(&bytes);
-                if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
-                    return Err(Error::msg(format!(
-                        "SHA-256 mismatch for {}: expected {expected_hash}, got {actual_hash}",
-                        info.asset_name
-                    )));
-                }
-                sha256_verified = true;
-            }
-        }
-    }
+    let sha256_verified = verify_sha256(&client, info, &info.asset_name, &bytes).await?;
 
     let staging = std::env::temp_dir().join(format!("serika-update-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&staging)?;
@@ -256,6 +383,55 @@ pub async fn install_update(info: &UpdateInfo, target_dir: Option<&Path>, force:
         installed_version: info.latest_version.clone(),
         install_dir,
         updated_binaries,
+        sha256_verified,
+    })
+}
+
+/// Check `bytes` against the release's SHA256SUMS. True when a checksum was found and matched;
+/// an error when it was found and did not match.
+async fn verify_sha256(client: &reqwest::Client, info: &UpdateInfo, name: &str, bytes: &[u8]) -> Result<bool> {
+    let Some(sums_url) = &info.sha256_url else { return Ok(false) };
+    let Ok(sums_bytes) = download_asset(client, sums_url).await else { return Ok(false) };
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let Some(expected_hash) = parse_sha256sums(&sums_text, name) else { return Ok(false) };
+    let actual_hash = sha256_hex(bytes);
+    if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
+        return Err(Error::msg(format!("SHA-256 mismatch for {name}: expected {expected_hash}, got {actual_hash}")));
+    }
+    Ok(true)
+}
+
+/// Replace the AppImage at `image` with the release's new one. The running copy keeps working
+/// (Linux keeps the old file open until it exits); the next start is the new version.
+async fn install_appimage_update(info: &UpdateInfo, image: &Path) -> Result<UpdateOutcome> {
+    let asset = appimage_asset(info).ok_or_else(|| {
+        Error::msg(format!("release {} has no AppImage; download it from {}", info.tag_name, info.release_url))
+    })?;
+    let dir = image
+        .parent()
+        .ok_or_else(|| Error::msg(format!("could not resolve the folder of {}", image.display())))?;
+    let client = build_http_client()?;
+    let bytes = download_asset(&client, &asset.url).await?;
+    let sha256_verified = verify_sha256(&client, info, &asset.name, &bytes).await?;
+    let file_name = image.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let partial = dir.join(format!(".{file_name}.update"));
+    std::fs::write(&partial, &bytes).map_err(|err| {
+        Error::msg(format!("could not write to {} ({err}); download the new AppImage from {}", dir.display(), info.release_url))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755))?;
+    }
+    if let Err(err) = std::fs::rename(&partial, image) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(Error::msg(format!("could not replace {}: {err}", image.display())));
+    }
+    Ok(UpdateOutcome {
+        previous_version: info.current_version.clone(),
+        installed_version: info.latest_version.clone(),
+        install_dir: dir.to_path_buf(),
+        updated_binaries: vec![file_name],
         sha256_verified,
     })
 }
@@ -534,6 +710,39 @@ mod tests {
         assert_eq!(
             hash,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn tells_how_each_install_updates() {
+        let mac = Path::new("/Applications/Serika Code.app/Contents/MacOS/serika");
+        assert_eq!(
+            detect_install_kind(Some(mac), None, None),
+            InstallKind::MacAppBundle(PathBuf::from("/Applications/Serika Code.app"))
+        );
+        let mounted = Path::new("/tmp/.mount_serikaAb12/usr/bin/serika");
+        assert_eq!(
+            detect_install_kind(
+                Some(mounted),
+                Some(Path::new("/home/u/Apps/serika-code-0.2.3-x86_64.AppImage")),
+                Some(Path::new("/tmp/.mount_serikaAb12"))
+            ),
+            InstallKind::AppImage(PathBuf::from("/home/u/Apps/serika-code-0.2.3-x86_64.AppImage"))
+        );
+        // A serika started from a terminal inside the AppImage app is not the AppImage.
+        let loose = Path::new("/home/u/.local/bin/serika");
+        assert_eq!(
+            detect_install_kind(Some(loose), Some(Path::new("/home/u/x.AppImage")), Some(Path::new("/tmp/.mount_x"))),
+            InstallKind::Standalone
+        );
+        assert_eq!(
+            detect_install_kind(Some(Path::new("/opt/serika-code/bin/serika")), None, None),
+            InstallKind::SystemPackage(PathBuf::from("/opt/serika-code/bin/serika"))
+        );
+        assert_eq!(detect_install_kind(Some(Path::new("/usr/local/bin/serika")), None, None), InstallKind::Standalone);
+        assert_eq!(
+            detect_install_kind(Some(Path::new(r"C:\Users\u\AppData\Local\Programs\Serika Code\serika.exe")), None, None),
+            InstallKind::Standalone
         );
     }
 

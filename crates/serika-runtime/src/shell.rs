@@ -165,12 +165,21 @@ fn detect_host() -> HostShell {
         let program = find_on_path(&["powershell.exe"]).unwrap_or_else(|| PathBuf::from("powershell.exe"));
         return HostShell { family: ShellFamily::PowerShell, program, core: false };
     }
+    // Commands and the terminal's done-marker are POSIX shell. A login shell such as fish or
+    // nushell cannot run them, so those users get bash (or sh) instead.
     let program = std::env::var_os("SHELL")
         .map(PathBuf::from)
-        .filter(|path| path.is_file())
+        .filter(|path| path.is_file() && is_posix_shell(path))
         .or_else(|| find_on_path(&["bash", "sh"]))
+        .or_else(|| ["/bin/bash", "/bin/sh"].into_iter().map(PathBuf::from).find(|path| path.is_file()))
         .unwrap_or_else(|| PathBuf::from("/bin/sh"));
     HostShell { family: ShellFamily::Posix, program, core: false }
+}
+
+/// Shells that understand `-c`, `&&`, `$?` and `printf` the POSIX way.
+fn is_posix_shell(path: &Path) -> bool {
+    const POSIX: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ksh93", "mksh", "oksh", "loksh", "pdksh", "ash", "yash"];
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| POSIX.contains(&name))
 }
 
 fn find_on_path(names: &[&str]) -> Option<PathBuf> {
@@ -474,11 +483,9 @@ fn spawn_shell(
         ShellFamily::Posix => {
             let mut cmd = Command::new(&host.program);
             cmd.args(["-c", command]);
-            #[cfg(not(windows))]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
+            // Its own process group, so stopping the command reaches everything it started.
+            #[cfg(unix)]
+            cmd.process_group(0);
             cmd
         }
     };
@@ -737,19 +744,45 @@ pub(crate) async fn kill_child(child: &mut tokio::process::Child) {
                 .status()
                 .await;
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            // Negative PID sends SIGTERM to the entire process group created by process_group(0).
-            let _ = Command::new("kill")
-                .args(["-TERM", "--", &format!("-{pid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+            // The shell leads its own process group (process_group(0) above), which holds
+            // everything it started. SIGTERM the group, give it a moment to shut down, then
+            // SIGKILL whatever ignored that (a server that traps TERM, a stuck child).
+            signal_group(pid, libc::SIGTERM);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                let shell_done = matches!(child.try_wait(), Ok(Some(_)));
+                if shell_done && !group_alive(pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            signal_group(pid, libc::SIGKILL);
         }
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
+}
+
+/// Send `signal` to the process group `pgid` (a shell started with `process_group(0)`).
+#[cfg(unix)]
+pub(crate) fn signal_group(pgid: u32, signal: i32) {
+    let Ok(pgid) = libc::pid_t::try_from(pgid) else { return };
+    if pgid <= 1 {
+        return;
+    }
+    // SAFETY: killpg only sends a signal. A group that is already gone makes it fail with ESRCH.
+    unsafe {
+        libc::killpg(pgid, signal);
+    }
+}
+
+#[cfg(unix)]
+fn group_alive(pgid: u32) -> bool {
+    let Ok(pgid) = libc::pid_t::try_from(pgid) else { return false };
+    // SAFETY: signal 0 only checks that the group exists and may be signalled.
+    pgid > 1 && unsafe { libc::killpg(pgid, 0) } == 0
 }
 
 #[cfg(test)]
@@ -790,6 +823,14 @@ mod tests {
             }
         }
         assert!(saw);
+    }
+
+    #[test]
+    fn only_posix_shells_run_commands() {
+        assert!(is_posix_shell(Path::new("/bin/zsh")));
+        assert!(is_posix_shell(Path::new("/usr/bin/bash")));
+        assert!(!is_posix_shell(Path::new("/usr/bin/fish")));
+        assert!(!is_posix_shell(Path::new("/opt/homebrew/bin/nu")));
     }
 
     #[test]

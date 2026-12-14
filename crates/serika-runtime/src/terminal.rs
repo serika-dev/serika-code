@@ -1,8 +1,8 @@
 //! Terminals for the desktop's Terminal panel.
 //!
 //! Each terminal is a persistent shell (PowerShell 7 when installed, else Windows PowerShell;
-//! the login shell elsewhere) reading commands from a pipe, so `cd`, variables, and history
-//! carry over between commands. After every command the shell prints a marker with the exit
+//! elsewhere the user's shell, started as a login shell) reading commands from a pipe, so `cd`,
+//! variables, and history carry over between commands. After every command the shell prints a marker with the exit
 //! code and the current folder, which ends the command in the panel. Interrupting kills the
 //! whole process tree and starts a fresh shell in the same folder. There is no PTY, so
 //! full-screen programs (vim, top) do not work; everything that prints lines does.
@@ -195,16 +195,29 @@ impl TerminalHost {
 
 async fn kill_tree(term: &Term) {
     *term.stdin.lock().await = None;
-    let pid = term.pid.load(Ordering::SeqCst);
-    if pid != 0 && cfg!(windows) {
-        let mut taskkill = Command::new("taskkill");
-        taskkill.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(windows)]
-        taskkill.creation_flags(0x08000000);
-        let _ = taskkill.status().await;
+    // Forget the pid first: the old shell's output reader then knows it was stopped on purpose
+    // and does not report the terminal as exited while a fresh shell is on its way.
+    let pid = term.pid.swap(0, Ordering::SeqCst);
+    #[cfg(windows)]
+    {
+        if pid != 0 {
+            let mut taskkill = Command::new("taskkill");
+            taskkill.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+            taskkill.creation_flags(0x08000000);
+            let _ = taskkill.status().await;
+        }
+        if let Some(mut child) = term.child.lock().await.take() {
+            let _ = child.kill().await;
+        }
     }
-    if let Some(mut child) = term.child.lock().await.take() {
-        let _ = child.kill().await;
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        // The shell leads its own process group (see spawn_shell). End the whole group, or a
+        // server started in the terminal keeps running after Stop.
+        if let Some(mut child) = term.child.lock().await.take() {
+            crate::shell::kill_child(&mut child).await;
+        }
     }
 }
 
@@ -216,7 +229,12 @@ async fn spawn_shell(term: &Arc<Term>, sink: Sink) -> Result<()> {
             command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"]);
         }
         Shell::Posix => {
-            command.arg("-s");
+            // A login shell reads the profile (.zprofile, .bash_profile, .profile), so the
+            // terminal has the same PATH and variables as one the user opens. Its own process
+            // group lets Stop end everything it started.
+            command.args(["-l", "-s"]).env("PYTHONUNBUFFERED", "1");
+            #[cfg(unix)]
+            command.process_group(0);
         }
     }
     command

@@ -1,5 +1,30 @@
 cmake_minimum_required(VERSION 3.21)
-project(serika-code VERSION 0.2.0 LANGUAGES CXX)
+
+# The app's version is the workspace version in Cargo.toml (the one release.sh bumps). Apple wants
+# plain numbers, so a pre-release suffix (0.3.0-beta.1) is dropped for the bundle and project.
+set(SERIKA_CARGO_TOML "${CMAKE_CURRENT_LIST_DIR}/../../Cargo.toml")
+set(SERIKA_VERSION_FULL "0.0.0")
+if(EXISTS "${SERIKA_CARGO_TOML}")
+    file(STRINGS "${SERIKA_CARGO_TOML}" SERIKA_VERSION_LINE REGEX "^version = \"[^\"]+\"" LIMIT_COUNT 1)
+    if(SERIKA_VERSION_LINE)
+        string(REGEX REPLACE "^version = \"([^\"]+)\".*" "\\1" SERIKA_VERSION_FULL "${SERIKA_VERSION_LINE}")
+    endif()
+endif()
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" SERIKA_VERSION "${SERIKA_VERSION_FULL}")
+if(NOT SERIKA_VERSION)
+    set(SERIKA_VERSION "0.0.0")
+endif()
+
+# Qt 6.8 runs on macOS 12 and newer. Set before project() so the compiler flags carry it.
+if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Oldest macOS the app runs on")
+endif()
+
+project(serika-code VERSION ${SERIKA_VERSION} LANGUAGES CXX)
+if(APPLE)
+    # windowchrome_mac.mm talks to AppKit for the title bar.
+    enable_language(OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +36,12 @@ qt_standard_project_setup(REQUIRES 6.5)
 
 file(GLOB SERIKA_QML RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS qml/*.qml)
 file(GLOB SERIKA_ICONS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS icons/*.svg)
+# The macOS menu bar uses Qt.labs.platform. It lives outside qml/ and only macOS builds include
+# it, so windeployqt and linuxdeploy (which scan qml/) do not ship that module and the Qt Widgets
+# it pulls in. packaging/macos/build.sh scans mac/ as well.
+if(APPLE)
+    list(APPEND SERIKA_QML mac/MacMenuBar.qml)
+endif()
 
 # Keep every QML file next to the module's qmldir so Theme and Format resolve as singletons.
 foreach(file ${SERIKA_QML})
@@ -59,4 +90,52 @@ endif()
 
 if(WIN32)
     set_target_properties(serika-code PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+
+if(APPLE)
+    target_sources(serika-code PRIVATE src/windowchrome_mac.mm)
+    target_link_libraries(serika-code PRIVATE "-framework AppKit")
+
+    # The Dock and Finder icon, built from the same PNGs as the Windows .ico.
+    set(SERIKA_APP_ICONS ${CMAKE_CURRENT_SOURCE_DIR}/app)
+    set(SERIKA_ICONSET ${CMAKE_CURRENT_BINARY_DIR}/serika-code.iconset)
+    set(SERIKA_ICNS ${CMAKE_CURRENT_BINARY_DIR}/serika-code.icns)
+    set(SERIKA_ICONSET_FILES
+        "16 icon_16x16" "32 icon_16x16@2x" "32 icon_32x32" "64 icon_32x32@2x"
+        "128 icon_128x128" "256 icon_128x128@2x" "256 icon_256x256" "512 icon_256x256@2x"
+        "512 icon_512x512" "1024 icon_512x512@2x")
+    set(SERIKA_ICONSET_COMMANDS)
+    set(SERIKA_ICONSET_DEPENDS)
+    foreach(entry ${SERIKA_ICONSET_FILES})
+        separate_arguments(pair UNIX_COMMAND "${entry}")
+        list(GET pair 0 size)
+        list(GET pair 1 name)
+        list(APPEND SERIKA_ICONSET_COMMANDS
+            COMMAND ${CMAKE_COMMAND} -E copy ${SERIKA_APP_ICONS}/serika-code-${size}.png ${SERIKA_ICONSET}/${name}.png)
+        list(APPEND SERIKA_ICONSET_DEPENDS ${SERIKA_APP_ICONS}/serika-code-${size}.png)
+    endforeach()
+    list(REMOVE_DUPLICATES SERIKA_ICONSET_DEPENDS)
+    add_custom_command(
+        OUTPUT ${SERIKA_ICNS}
+        COMMAND ${CMAKE_COMMAND} -E rm -rf ${SERIKA_ICONSET}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${SERIKA_ICONSET}
+        ${SERIKA_ICONSET_COMMANDS}
+        COMMAND iconutil --convert icns --output ${SERIKA_ICNS} ${SERIKA_ICONSET}
+        DEPENDS ${SERIKA_ICONSET_DEPENDS}
+        COMMENT "Building serika-code.icns"
+        VERBATIM)
+    set_source_files_properties(${SERIKA_ICNS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    target_sources(serika-code PRIVATE ${SERIKA_ICNS})
+
+    string(TIMESTAMP SERIKA_YEAR "%Y")
+    set_target_properties(serika-code PROPERTIES
+        MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/app/Info.plist.in
+        MACOSX_BUNDLE_GUI_IDENTIFIER dev.serika.SerikaCode
+        MACOSX_BUNDLE_BUNDLE_NAME "Serika Code"
+        MACOSX_BUNDLE_BUNDLE_VERSION ${SERIKA_VERSION}
+        MACOSX_BUNDLE_SHORT_VERSION_STRING ${SERIKA_VERSION}
+        MACOSX_BUNDLE_ICON_FILE serika-code.icns
+        MACOSX_BUNDLE_COPYRIGHT "Copyright ${SERIKA_YEAR} Serika. Apache-2.0."
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER dev.serika.SerikaCode)
 endif()

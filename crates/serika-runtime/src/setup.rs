@@ -284,8 +284,26 @@ fn ensure_in_user_path(bin_dir: &Path) -> Result<bool> {
     {
         let home = dirs::home_dir().ok_or_else(|| Error::msg("could not resolve HOME"))?;
         let export_line = format!("\n# Serika Code\nexport PATH=\"{bin_str}:$PATH\"\n");
+        // Terminal.app starts login shells, so bash on macOS reads .bash_profile, not .bashrc.
+        let mut files = vec![".bashrc", ".zshrc", ".profile"];
+        if cfg!(target_os = "macos") {
+            files.push(".bash_profile");
+        }
+        // A fresh Mac has none of these: zsh is the default shell and ~/.zshrc does not exist
+        // yet. Start the file for the user's own shell instead of changing nothing.
+        let shell = std::env::var("SHELL").unwrap_or_default();
+        let shell_name = Path::new(&shell).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        if !files.iter().any(|rc| home.join(rc).exists()) {
+            let own = match shell_name.as_str() {
+                "zsh" => ".zshrc",
+                "bash" if cfg!(target_os = "macos") => ".bash_profile",
+                "bash" => ".bashrc",
+                _ => ".profile",
+            };
+            std::fs::write(home.join(own), "")?;
+        }
         let mut updated = false;
-        for rc in [".bashrc", ".zshrc", ".profile"] {
+        for rc in files {
             let rc_path = home.join(rc);
             if rc_path.exists() {
                 let content = std::fs::read_to_string(&rc_path).unwrap_or_default();
@@ -297,8 +315,28 @@ fn ensure_in_user_path(bin_dir: &Path) -> Result<bool> {
                 }
             }
         }
+        // fish reads none of the files above.
+        if shell_name == "fish" {
+            let conf = home.join(".config").join("fish").join("conf.d");
+            let file = conf.join("serika-code.fish");
+            if !file.exists() {
+                std::fs::create_dir_all(&conf)?;
+                std::fs::write(&file, format!("# Serika Code\nfish_add_path --global --move \"{bin_str}\"\n"))?;
+                updated = true;
+            }
+        }
         Ok(updated)
     }
+}
+
+/// The real Qt app bundle on macOS (from the .dmg), wherever it was dragged to.
+#[cfg(target_os = "macos")]
+fn installed_mac_app() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from("/Applications/Serika Code.app")];
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("Applications").join("Serika Code.app"));
+    }
+    candidates.into_iter().find(|app| app.join("Contents").join("MacOS").join("serika-code").is_file())
 }
 
 fn create_platform_shortcuts(install_root: &Path, bin_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -339,50 +377,61 @@ fn create_platform_shortcuts(install_root: &Path, bin_dir: &Path) -> Result<Vec<
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = dirs::home_dir() {
+        // A small launcher bundle for the older desktop, only when the real app from the .dmg
+        // is not installed: writing it over Serika Code.app would break that app's signature.
+        let _ = install_root;
+        if let (None, Some(home)) = (installed_mac_app(), dirs::home_dir()) {
             let app_bundle = home.join("Applications").join("Serika Code.app");
             let contents = app_bundle.join("Contents");
             let macos_dir = contents.join("MacOS");
-            std::fs::create_dir_all(&macos_dir)?;
-            let plist = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-                 <plist version=\"1.0\">\n\
-                 <dict>\n\
-                   <key>CFBundleExecutable</key><string>serika-desktop</string>\n\
-                   <key>CFBundleIdentifier</key><string>dev.serika.code</string>\n\
-                   <key>CFBundleName</key><string>Serika Code</string>\n\
-                   <key>CFBundleShortVersionString</key><string>{VERSION}</string>\n\
-                   <key>CFBundlePackageType</key><string>APPL</string>\n\
-                   <key>NSHighResolutionCapable</key><true/>\n\
-                 </dict>\n\
-                 </plist>\n"
-            );
-            std::fs::write(contents.join("Info.plist"), plist)?;
             let desktop_src = bin_dir.join("serika-desktop");
-            let bundle_bin = macos_dir.join("serika-desktop");
             if desktop_src.exists() {
-                replace_binary(&desktop_src, &bundle_bin)?;
+                std::fs::create_dir_all(&macos_dir)?;
+                let plist = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                     <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                     <plist version=\"1.0\">\n\
+                     <dict>\n\
+                       <key>CFBundleExecutable</key><string>serika-desktop</string>\n\
+                       <key>CFBundleIdentifier</key><string>dev.serika.code</string>\n\
+                       <key>CFBundleName</key><string>Serika Code</string>\n\
+                       <key>CFBundleShortVersionString</key><string>{VERSION}</string>\n\
+                       <key>CFBundlePackageType</key><string>APPL</string>\n\
+                       <key>NSHighResolutionCapable</key><true/>\n\
+                     </dict>\n\
+                     </plist>\n"
+                );
+                std::fs::write(contents.join("Info.plist"), plist)?;
+                replace_binary(&desktop_src, &macos_dir.join("serika-desktop"))?;
                 created.push(app_bundle);
             }
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(data_dir) = dirs::data_local_dir() {
+        // The .deb installs its own menu entry with this file name; one in ~/.local would hide it.
+        let system_entry = ["/usr/share/applications/serika-code.desktop", "/usr/local/share/applications/serika-code.desktop"]
+            .iter()
+            .any(|p| Path::new(p).exists());
+        let qt_app = install_root.join("app").join(qt_app_exe_name());
+        let (exec_path, wm_class) = if qt_app.is_file() {
+            (qt_app, "serika-code")
+        } else {
+            (bin_dir.join("serika-desktop"), "serika-desktop")
+        };
+        if let (false, true, Some(data_dir)) = (system_entry, exec_path.is_file(), dirs::data_local_dir()) {
             let apps = data_dir.join("applications");
             std::fs::create_dir_all(&apps)?;
             let desktop_file = apps.join("serika-code.desktop");
-            let exec_path = bin_dir.join("serika-desktop");
             let entry = format!(
                 "[Desktop Entry]\n\
                  Type=Application\n\
                  Name=Serika Code\n\
                  Comment=Native AI coding agent for the Serika ecosystem\n\
-                 Exec=\"{}\" %F\n\
+                 Exec=\"{}\" %U\n\
                  Terminal=false\n\
                  Categories=Development;IDE;\n\
-                 StartupWMClass=serika-desktop\n",
+                 StartupWMClass={wm_class}\n",
                 exec_path.display()
             );
             std::fs::write(&desktop_file, entry)?;
@@ -466,9 +515,13 @@ fn remove_platform_shortcuts(removed: &mut Vec<String>) {
     }
     #[cfg(target_os = "macos")]
     {
+        // Only the launcher `serika setup` made. The real app (from the .dmg) is the user's to
+        // move to the Trash.
         if let Some(home) = dirs::home_dir() {
             let app_bundle = home.join("Applications").join("Serika Code.app");
-            if app_bundle.exists() && std::fs::remove_dir_all(&app_bundle).is_ok() {
+            let macos = app_bundle.join("Contents").join("MacOS");
+            let launcher = macos.join("serika-desktop").exists() && !macos.join("serika-code").exists();
+            if launcher && std::fs::remove_dir_all(&app_bundle).is_ok() {
                 removed.push(app_bundle.display().to_string());
             }
         }

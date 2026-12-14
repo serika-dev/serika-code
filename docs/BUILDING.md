@@ -20,7 +20,7 @@ Serika Code is a Cargo workspace. Release binaries are `serika` and `serika-desk
     xcode-select --install
     ./scripts/build-unix.sh
     ```
-  - The HTTP client uses the platform's native TLS stack (`native-tls`: SChannel on Windows, OpenSSL on Linux, Security.framework on macOS). Credentials use Windows Credential Manager, Linux Secret Service (`org.freedesktop.secrets`), and macOS Keychain Services.
+  - The HTTP client uses the platform's native TLS stack (`native-tls`: SChannel on Windows, OpenSSL on Linux, Security.framework on macOS). Credentials use Windows Credential Manager, Linux Secret Service (`org.freedesktop.secrets`), and macOS Keychain Services. Without a Secret Service (headless Linux), sign-in falls back to `credentials.json` (mode 0600) in the config folder and logs a warning.
 - Git, for the agent's git tools. The programs themselves build without it.
 - A desktop session with OpenGL, for `serika-desktop`. The CLI does not need a GUI.
 
@@ -63,6 +63,28 @@ without a tag to get the files as artifacts.
 
   Writes `dist/serika-code-<version>-x86_64.AppImage` (with a `.zsync` for delta updates) and
   `dist/serika-code_<version>_amd64.deb`.
+
+- **macOS** (a universal Qt 6.8 for macOS from the Qt installer, Xcode command line tools,
+  cmake, and both Rust targets: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`):
+
+  ```bash
+  bash packaging/macos/build.sh
+  ```
+
+  Writes `dist/serika-code-<version>-macos-universal.dmg`: `Serika Code.app` for Apple Silicon
+  and Intel, with Qt inside (`macdeployqt`) and the `serika` command line in
+  `Contents/MacOS/serika`, where the app looks for it. Its `Info.plist` comes from
+  `qt/serika-code/app/Info.plist.in` (bundle id `dev.serika.SerikaCode`, version from
+  `Cargo.toml`, macOS 12 or newer) and the icon is built from `qt/serika-code/app/*.png`.
+
+  The app is signed ad hoc (`codesign --sign -`): there is no Developer ID or notarization, so
+  macOS asks once before opening a downloaded copy (right-click › Open). For a quick local build
+  without packaging: `cmake -S qt/serika-code -B build/qt -DCMAKE_PREFIX_PATH=<Qt>/macos && cmake --build build/qt`,
+  then `open build/qt/serika-code.app` (it finds `target/debug/serika` from a checkout).
+
+CI also builds the Qt app on Linux and macOS for every push (`qt-desktop` in
+`.github/workflows/ci.yml`) and opens it once off screen, so a change that breaks either system
+fails there.
 
 ## First run
 

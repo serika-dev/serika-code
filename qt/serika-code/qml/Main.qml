@@ -10,7 +10,10 @@ ApplicationWindow {
     // one whose display scaling makes the work area well under 1000px wide.
     minimumWidth: 400
     minimumHeight: 320
-    flags: Qt.Window | Qt.FramelessWindowHint
+    // Frameless with our own title bar on Windows and Linux. macOS keeps its native frame
+    // (traffic lights, resizing, full screen) with a transparent title bar (windowchrome_mac.mm).
+    readonly property bool nativeFrame: winChrome.nativeTitleBar
+    flags: nativeFrame ? Qt.Window : (Qt.Window | Qt.FramelessWindowHint)
     color: Theme.bg
     title: "Serika Code"
 
@@ -27,6 +30,7 @@ ApplicationWindow {
     }
     Component.onCompleted: {
         syncPage()
+        winChrome.setTheme(Theme.bg, !Theme.light)
         if (!fixedFrame) Qt.callLater(fitOnScreen)
     }
 
@@ -44,6 +48,9 @@ ApplicationWindow {
     Binding { target: Theme; property: "chatWidth"; value: win.prefs.chatWidth ? win.prefs.chatWidth : "default" }
     Binding { target: Theme; property: "reduceMotion"; value: win.prefs.reduceMotion === true }
     Binding { target: Theme; property: "systemDark"; value: Qt.styleHints.colorScheme !== Qt.ColorScheme.Light }
+    // The parts the system draws (the macOS title bar and traffic lights) follow the theme too.
+    readonly property string chromeTheme: Theme.bg + (Theme.light ? "/light" : "/dark")
+    onChromeThemeChanged: winChrome.setTheme(Theme.bg, !Theme.light)
 
     // Which page the window wants to show. "pending": signed in, but the app is still loading
     // (its first lists, or the page itself); whatever is on screen stays until it is ready.
@@ -185,9 +192,37 @@ ApplicationWindow {
 
     TitleBar {
         z: 100
+        visible: !win.nativeFrame
         anchors.top: parent.top
         anchors.right: parent.right
         host: win
+    }
+
+    // The macOS menu bar (Serika Code, Edit, Window). Only macOS builds include MacMenuBar.qml.
+    Loader {
+        id: macMenu
+        active: Qt.platform.os === "osx"
+        source: active ? "MacMenuBar.qml" : ""
+    }
+    Connections {
+        target: macMenu.item
+        ignoreUnknownSignals: true
+        function onAboutRequested() { win.openSettingsTab("about") }
+        function onSettingsRequested() { win.openSettingsTab("general") }
+        function onNewChatRequested() { if (shellLoader.item && win.page === "app") shellLoader.item.newChat() }
+        function onQuitRequested() { Qt.quit() }
+        function onMinimizeRequested() { win.showMinimized() }
+        function onZoomRequested() { win.maximized ? win.showNormal() : win.showMaximized() }
+        function onFullScreenRequested() { win.visibility === Window.FullScreen ? win.showNormal() : win.showFullScreen() }
+        function onCloseRequested() { win.close() }
+        function onKeyRequested(key, modifiers) { winChrome.sendKey(key, modifiers) }
+    }
+    function openSettingsTab(tab) {
+        if (shellLoader.item && win.page === "app") {
+            win.raise()
+            win.requestActivate()
+            shellLoader.item.openSettings(tab)
+        }
     }
 
     // Resize handles around the frameless window.
@@ -196,7 +231,7 @@ ApplicationWindow {
         property int shape: Qt.SizeHorCursor
         z: 1000
         hoverEnabled: true
-        visible: !win.maximized
+        visible: !win.maximized && !win.nativeFrame
         cursorShape: shape
         onPressed: win.startSystemResize(edges)
     }
