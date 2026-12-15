@@ -1362,7 +1362,7 @@ Rectangle {
                 IconButton {
                     implicitWidth: 30
                     implicitHeight: 30
-                    icon: "monitor"
+                    icon: "mouse-pointer"
                     iconSize: 16
                     active: ipc.pilotMode
                     tip: (ipc.pilotMode ? Format.tr(side.dict, "PilotOff", "Turn off Serika Pilot") : Format.tr(side.dict, "PilotOn", "Serika Pilot: let Serika control this computer"))

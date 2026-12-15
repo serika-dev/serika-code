@@ -592,7 +592,7 @@ Rectangle {
             // Serika Pilot: let this chat see the screen and use the mouse and keyboard.
             Pill {
                 iconOnly: composer.tight
-                icon: "monitor"
+                icon: "mouse-pointer"
                 label: Format.tr(composer.dict, "ControlComputer", "Control computer")
                 active: ipc.pilotMode
                 onClicked: ipc.pilotMode = !ipc.pilotMode

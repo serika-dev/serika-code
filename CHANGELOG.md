@@ -4,7 +4,11 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-15
+
 ### Changed
+- Serika Pilot has a new mark: Serika purple with a white cursor (pause bars while you have
+  control), and its buttons show a cursor instead of a monitor.
 - Turning on Serika Pilot the first time explains that it uses much more of your allowance
   (a screenshot after almost every step) and gives tips to keep it lower; "Don't show this
   again" remembers your answer.
@@ -73,6 +77,8 @@ All notable changes to Serika Code are documented in this file.
   instead of jumping, and long lists of chats stay quick.
 
 ### Fixed
+- The send and stop button no longer slides half out of the message box at medium widths:
+  the buttons in the box switch to icons whenever their labels would not fit.
 - The side panel starts at the top of the window like the sidebar, instead of under an
   empty band, and its buttons stay clear of the window's own buttons.
 
