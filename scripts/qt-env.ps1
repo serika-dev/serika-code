@@ -33,6 +33,19 @@ function Build-SerikaQt {
             "-DCMAKE_CXX_COMPILER=$(Join-Path $script:QtMingw 'bin\clang++.exe')" | Out-Null
     }
     cmake --build $script:QtBuild
+    if ($LASTEXITCODE -ne 0) { return }
+    # Put Qt next to the dev build once, so the exe also starts from Explorer, a shortcut or a
+    # shell without this script; otherwise Windows says "no Qt platform plugin could be initialized".
+    if (-not (Test-Path (Join-Path $script:QtBuild "platforms\qwindows.dll"))) {
+        $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        & (Join-Path $script:QtKit "bin\windeployqt.exe") --no-translations --no-system-d3d-compiler `
+            --qmldir (Join-Path $script:QtSource "qml") (Join-Path $script:QtBuild "serika-code.exe") 2>&1 | Out-Null
+        $ErrorActionPreference = $prev
+        foreach ($dll in "libc++.dll", "libunwind.dll") {
+            $from = Join-Path $script:QtKit "bin\$dll"
+            if (Test-Path $from) { Copy-Item $from $script:QtBuild -Force }
+        }
+    }
 }
 
 function Shoot-SerikaQt {
