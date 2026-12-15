@@ -713,6 +713,11 @@ Item {
     }
 
     ShortcutsSheet { id: shortcuts }
+    PilotUsageSheet { id: pilotUsage }
+    Connections {
+        target: ipc
+        function onPilotUsageWarningRequested() { pilotUsage.open() }
+    }
     ApprovalSheet { id: approval }
 
     // A project's folder moved: point it at the new place.
@@ -820,6 +825,7 @@ Item {
         else if (startPopup === "settings") shell.openSettings(startTab.length > 0 ? startTab : "general")
         else if (startPopup === "account-settings") shell.openSettings("account")
         else if (startPopup === "shortcuts") shortcuts.open()
+        else if (startPopup === "pilot-usage") pilotUsage.open()
         else if (startPopup === "palette") paletteTimer.start()
         else if (startPopup === "project") projectTimer.start()
         else if (startPopup.indexOf("projects") === 0) pickerTimer.start()

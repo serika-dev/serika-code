@@ -1256,8 +1256,23 @@ void IpcClient::setPlanMode(bool on) {
 void IpcClient::setPilotMode(bool on) {
     if (m_pilotMode == on)
         return;
+    // Pilot sends a screenshot with nearly every step, so it spends usage much faster than a
+    // normal chat. Say so before the first time (until "Don't show this again").
+    if (on && !m_demo && m_ui.value(QStringLiteral("pilotUsageAck")).toBool() == false) {
+        emit pilotUsageWarningRequested();
+        return;
+    }
     m_pilotMode = on;
     emit pilotModeChanged();
+}
+
+void IpcClient::confirmPilotMode(bool dontAskAgain) {
+    if (dontAskAgain)
+        setUi(QStringLiteral("pilotUsageAck"), true);
+    if (!m_pilotMode) {
+        m_pilotMode = true;
+        emit pilotModeChanged();
+    }
 }
 
 void IpcClient::pilotCall(const QString &method, const QVariantMap &params) {

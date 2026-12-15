@@ -294,6 +294,8 @@ public:
     // Serika Pilot's requests (pilot.stop, pilot.speed, approval.resolve, …). The answer comes
     // back as pilotEvent {kind: "reply", method, ok, result}.
     Q_INVOKABLE void pilotCall(const QString &method, const QVariantMap &params = {});
+    // Turn Pilot on after the usage warning was accepted; `dontAskAgain` remembers it.
+    Q_INVOKABLE void confirmPilotMode(bool dontAskAgain);
     Q_INVOKABLE void stopChat(const QString &sessionId);
     // Git panel
     Q_INVOKABLE void gitRefresh();
@@ -428,6 +430,8 @@ signals:
     void approvalChanged();
     void planModeChanged();
     void pilotModeChanged();
+    // Pilot was asked to turn on and the usage warning should show first.
+    void pilotUsageWarningRequested();
     void pilotEvent(const QVariantMap &event);
     void bridgeErrorChanged();
     void startupChanged();

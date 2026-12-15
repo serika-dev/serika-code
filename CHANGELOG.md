@@ -4,6 +4,11 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Turning on Serika Pilot the first time explains that it uses much more of your allowance
+  (a screenshot after almost every step) and gives tips to keep it lower; "Don't show this
+  again" remembers your answer.
+
 ### Added
 - **Serika Pilot: let a chat control your computer.** Turn on "Control computer" in the
   message box (or Ctrl/⌘ Shift P, or the command palette) and the agent sees your screen and
