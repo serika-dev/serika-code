@@ -19,6 +19,9 @@ Rectangle {
     property bool pinned: false
     property int snoozedUntil: 0         // unix seconds
     property bool unread: false          // a reply came in since you last had it open
+    property string snippet: ""          // where a search matched inside the chat
+    property string projectPath: ""      // the folder this chat runs in
+    property bool moving: false          // the menu shows folders to move the chat to
     readonly property bool settled: state === "settled"
     readonly property bool snoozed: state === "snoozed"
     readonly property bool hot: area.containsMouse || menuButton.hovered || menu.opened || stopButton.hovered || settleButton.hovered
@@ -27,7 +30,7 @@ Rectangle {
     readonly property string live: ipc.liveChats[sessionId] || ""
     readonly property bool working: live === "running" || live === "waiting"
 
-    implicitHeight: 36
+    implicitHeight: snippet.length > 0 ? 52 : 36
     radius: 8
     // A settled thread reads as done: quieter, until you hover it.
     opacity: settled && !active && !hot ? 0.62 : 1
@@ -68,6 +71,7 @@ Rectangle {
         anchors.rightMargin: row.hot ? (settleButton.visible || row.working ? 64 : 36)
                            : (row.live.length > 0 || unreadDot.visible ? 34 : (draftTag.visible ? draftTag.width + 14 : (row.time.length > 0 ? timeLabel.implicitWidth + 18 : 10)))
         anchors.verticalCenter: parent.verticalCenter
+        anchors.verticalCenterOffset: row.snippet.length > 0 ? -9 : 0
         text: row.title.length > 0 ? row.title : Format.t(row.dict, "NewChat")
         elide: Text.ElideRight
         color: row.active || area.containsMouse || row.unread ? Theme.text : Theme.textSecondary
@@ -75,6 +79,21 @@ Rectangle {
         font.italic: row.draft && row.title.length === 0
         font.family: Theme.sans
         font.pixelSize: 14
+    }
+    // Where the search matched inside the chat
+    Text {
+        visible: row.snippet.length > 0 && !row.editing && !row.confirming
+        anchors.left: parent.left
+        anchors.leftMargin: 10 + row.indent
+        anchors.right: parent.right
+        anchors.rightMargin: 10
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.verticalCenterOffset: 10
+        text: row.snippet
+        elide: Text.ElideRight
+        color: Theme.textDim
+        font.family: Theme.sans
+        font.pixelSize: 12
     }
     // Draft marker: a tag for a new chat, a pencil for unsent text in an existing chat
     Rectangle {
@@ -222,30 +241,56 @@ Rectangle {
             id: menu
             x: menuButton.width - width
             y: menuButton.height + 4
-            width: 210
+            width: 230
+            onClosed: row.moving = false
             contentItem: ColumnLayout {
                 spacing: 0
+                // "Move to…" turns the menu into a list of your other folders.
                 MenuRow {
-                    visible: !row.draft
+                    visible: row.moving
+                    icon: "chevron-left"
+                    label: Format.tr(row.dict, "MoveTo", "Move to…")
+                    onTriggered: row.moving = false
+                }
+                MenuDivider { visible: row.moving }
+                Repeater {
+                    model: row.moving ? ipc.projects.filter(function (p) {
+                        return p.exists !== false && !Format.samePath(p.path, row.projectPath)
+                    }) : []
+                    delegate: MenuRow {
+                        required property var modelData
+                        icon: modelData.pinned ? "pin" : "folder"
+                        label: modelData.name
+                        onTriggered: { menu.close(); ipc.moveSession(row.sessionId, modelData.path) }
+                    }
+                }
+                MenuRow {
+                    visible: !row.moving && !row.draft && ipc.projects.length > 1
+                    icon: "folder"
+                    label: Format.tr(row.dict, "MoveTo", "Move to…")
+                    onTriggered: row.moving = true
+                }
+                MenuRow {
+                    visible: !row.draft && !row.moving
                     icon: row.settled ? "rotate-ccw" : "check-circle"
                     label: row.settled ? Format.tr(row.dict, "Reopen", "Reopen") : Format.tr(row.dict, "SettleThread", "Settle (done)")
                     onTriggered: { menu.close(); row.settled ? ipc.settleSession(row.sessionId, false) : ipc.settleAndAdvance(row.sessionId) }
                 }
                 MenuRow {
-                    visible: !row.draft
+                    visible: !row.draft && !row.moving
                     icon: "pin"
                     label: row.pinned ? Format.tr(row.dict, "Unpin", "Unpin") : Format.tr(row.dict, "Pin", "Pin to top")
                     onTriggered: { menu.close(); ipc.pinSession(row.sessionId, !row.pinned) }
                 }
                 MenuRow {
-                    visible: row.snoozed
+                    visible: row.snoozed && !row.moving
                     icon: "sun"
                     label: Format.tr(row.dict, "WakeNow", "Wake up now")
                     onTriggered: { menu.close(); ipc.snoozeSession(row.sessionId, 0) }
                 }
                 // Snooze: hide until then; it comes back early if it needs you.
                 Repeater {
-                    model: row.draft || row.working ? [] : Format.snoozePresets()
+                    model: row.draft || row.working || row.moving ? [] : Format.snoozePresets()
                     delegate: MenuRow {
                         required property var modelData
                         icon: "clock"
@@ -253,9 +298,10 @@ Rectangle {
                         onTriggered: { menu.close(); ipc.snoozeSession(row.sessionId, modelData.until) }
                     }
                 }
-                MenuDivider { visible: !row.draft }
-                MenuRow { visible: !row.draft; icon: "edit-2"; label: Format.t(row.dict, "Rename"); onTriggered: { menu.close(); row.beginEdit() } }
-                MenuRow { icon: "trash-2"; label: Format.t(row.dict, "Delete"); danger: true; onTriggered: { menu.close(); row.confirming = true } }
+                MenuDivider { visible: !row.draft && !row.moving }
+                MenuRow { visible: !row.draft && !row.moving; icon: "edit-2"; label: Format.t(row.dict, "Rename"); onTriggered: { menu.close(); row.beginEdit() } }
+                // Deletes at once; the toast that follows can bring it back for a few seconds.
+                MenuRow { visible: !row.moving; icon: "trash-2"; label: Format.t(row.dict, "Delete"); danger: true; onTriggered: { menu.close(); ipc.deleteSession(row.sessionId) } }
             }
         }
     }

@@ -25,6 +25,37 @@ pub struct SessionSummary {
     pub seen_at: Option<i64>,
 }
 
+/// About `width` characters of `text` around the first case-insensitive match of `needle`,
+/// on one line, with … where it was cut. None when it does not occur.
+fn snippet_around(text: &str, needle: &str, width: usize) -> Option<String> {
+    let lower: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    let chars: Vec<char> = text.chars().collect();
+    if lower.len() != chars.len() {
+        // A character whose lowercase form is longer; fall back to a plain search.
+        let at = text.to_lowercase().find(&needle.to_lowercase())?;
+        let start = text[..at.min(text.len())].chars().count();
+        return Some(cut(&chars, start, needle.chars().count(), width));
+    }
+    let wanted: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    let start = (0..lower.len().saturating_sub(wanted.len() - 1)).find(|&i| lower[i..i + wanted.len()] == wanted[..])?;
+    Some(cut(&chars, start, wanted.len(), width))
+}
+
+fn cut(chars: &[char], start: usize, len: usize, width: usize) -> String {
+    let lead = width.saturating_sub(len) / 3;
+    let from = start.saturating_sub(lead);
+    let to = (from + width).min(chars.len());
+    let mut out: String = chars[from..to].iter().collect();
+    out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if from > 0 {
+        out.insert(0, '…');
+    }
+    if to < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
 const SUMMARY_COLUMNS: &str = "id, project_path, title, model_id, permission, updated_at, created_at, settled_at, pinned_at, snoozed_until, seen_at";
 
 fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
@@ -171,6 +202,9 @@ impl SessionStore {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN snoozed_until INTEGER", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN seen_at INTEGER", []);
+        // Folders: pinned to the top of the sidebar, and an optional display name.
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN pinned_at INTEGER", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN alias TEXT", []);
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         Ok(Self {
             conn: Mutex::new(conn),
@@ -482,6 +516,79 @@ impl SessionStore {
 
     /// Remove a project from the project list. Its chats stay in the history.
     /// Hide a project from the list. Its chats stay saved; it returns when the folder is opened again.
+    /// Pin a folder to the top of the sidebar, or unpin it.
+    pub fn set_project_pinned(&self, project: &Path, pinned: bool) -> Result<()> {
+        let conn = self.lock();
+        let path = project.to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO projects (path, last_opened, hidden) VALUES (?1, ?2, 0) ON CONFLICT(path) DO NOTHING",
+            params![path, now_secs()],
+        )?;
+        conn.execute("UPDATE projects SET pinned_at = ?1 WHERE path = ?2", params![pinned.then(now_secs), path])?;
+        Ok(())
+    }
+
+    /// A name to show for a folder instead of its folder name; empty clears it.
+    pub fn set_project_alias(&self, project: &Path, alias: &str) -> Result<()> {
+        let conn = self.lock();
+        let path = project.to_string_lossy().to_string();
+        let alias = alias.trim();
+        conn.execute(
+            "INSERT INTO projects (path, last_opened, hidden) VALUES (?1, ?2, 0) ON CONFLICT(path) DO NOTHING",
+            params![path, now_secs()],
+        )?;
+        conn.execute(
+            "UPDATE projects SET alias = ?1 WHERE path = ?2",
+            params![(!alias.is_empty()).then_some(alias), path],
+        )?;
+        Ok(())
+    }
+
+    /// Pinned time and display name of every folder that has either: (path, pinned_at, alias).
+    pub fn project_meta(&self) -> Result<Vec<(String, Option<i64>, Option<String>)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path, pinned_at, alias FROM projects WHERE pinned_at IS NOT NULL OR alias IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Error::from)
+    }
+
+    /// Chats whose messages contain `query` (case-insensitive), newest first, each with a short
+    /// snippet around the first match. Tool results and the agent's own nudges are skipped.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        let query = query.trim();
+        if query.chars().count() < 2 {
+            return Ok(Vec::new());
+        }
+        let escaped = query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.session_id, m.content FROM messages m JOIN sessions s ON s.id = m.session_id
+             WHERE s.parent_id IS NULL AND m.content LIKE ?1 ESCAPE '\\'
+               AND m.content NOT LIKE 'Tool results:%' AND m.content NOT LIKE 'Continue:%'
+             ORDER BY m.id DESC LIMIT 2000",
+        )?;
+        let rows = stmt.query_map(params![pattern], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut out: Vec<(String, String)> = Vec::new();
+        for row in rows {
+            let (id, content) = row?;
+            if out.iter().any(|(seen, _)| *seen == id) {
+                continue;
+            }
+            // Search what the user sees: tool-call markup and think blocks left out.
+            let (visible, _) = crate::protocol::extract_tool_calls(&content);
+            if let Some(snippet) = snippet_around(&visible, query, 90) {
+                out.push((id, snippet));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn forget_project(&self, project: &Path) -> Result<()> {
         let conn = self.lock();
         conn.execute(
@@ -1087,6 +1194,40 @@ mod tests {
         assert!(after.settled_at.is_none());
         assert!(after.seen_at.is_some());
         assert!(store.list(None).unwrap().iter().any(|s| s.id == id && s.pinned_at.is_some()));
+    }
+
+
+    #[test]
+    fn finds_chats_by_what_was_said_with_a_snippet() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(&dir.path().join("s.db")).unwrap();
+        store.create("a", dir.path(), "Fix login", "m", PermissionMode::Standard).unwrap();
+        store.create("b", dir.path(), "Other", "m", PermissionMode::Standard).unwrap();
+        store.append_user_message("a", "the OAuth callback returns 500 when the state cookie is missing", None).unwrap();
+        store.append_message("a", "user", "Tool results:\n[read_file] ok\noauth here too").unwrap();
+        store.append_message("b", "assistant", "Nothing about that.").unwrap();
+        let hits = store.search("oauth CALLBACK", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "a");
+        assert!(hits[0].1.contains("OAuth callback"), "{}", hits[0].1);
+        assert!(store.search("x", 10).unwrap().is_empty(), "one letter is too short to search");
+        assert!(store.search("100%", 10).unwrap().is_empty(), "% is matched literally");
+    }
+
+    #[test]
+    fn folders_can_be_pinned_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(&dir.path().join("s.db")).unwrap();
+        let folder = dir.path().join("proj");
+        store.set_project_pinned(&folder, true).unwrap();
+        store.set_project_alias(&folder, "  Main app ").unwrap();
+        let meta = store.project_meta().unwrap();
+        assert_eq!(meta.len(), 1);
+        assert!(meta[0].1.is_some());
+        assert_eq!(meta[0].2.as_deref(), Some("Main app"));
+        store.set_project_pinned(&folder, false).unwrap();
+        store.set_project_alias(&folder, "").unwrap();
+        assert!(store.project_meta().unwrap().is_empty());
     }
 
 }

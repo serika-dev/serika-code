@@ -11,6 +11,13 @@ All notable changes to Serika Code are documented in this file.
   top, snooze one until later (1 or 3 hours, this evening, tomorrow 9:00, next week), and see
   a dot on threads with a reply you have not read yet, also after a restart. A running or
   waiting thread always shows, snoozed or not.
+- **Search inside chats.** The sidebar search finds chats by what was said in them, not only
+  by title, and shows a line of where it matched.
+- **Move a chat to another folder** from its menu ("Move to…"); its next messages run there.
+- **Undo.** Deleting or settling a chat shows a toast with Undo (or Ctrl/⌘ Z) for a few
+  seconds. Delete no longer asks first.
+- **Folders:** pin a folder to the top of the sidebar, and give it a name of your own there
+  (the folder on disk keeps its name).
 
 ### Fixed
 - The side panel starts at the top of the window like the sidebar, instead of under an

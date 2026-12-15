@@ -371,6 +371,17 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             out["relocated"] = json!({"from": from, "to": to.display().to_string(), "chats": moved});
             Ok(out)
         }
+        "projects.pin" => {
+            let pinned = params.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+            let path = PathBuf::from(resolve_folder(&text(&params, "path")));
+            runtime.sessions.set_project_pinned(&path, pinned).map_err(|err| err.to_string())?;
+            Ok(projects(&host))
+        }
+        "projects.rename" => {
+            let path = PathBuf::from(resolve_folder(&text(&params, "path")));
+            runtime.sessions.set_project_alias(&path, &text(&params, "name")).map_err(|err| err.to_string())?;
+            Ok(projects(&host))
+        }
         "projects.remove" | "projects.delete" => {
             let wanted = text(&params, "path");
             let delete_chats = method == "projects.delete";
@@ -465,6 +476,28 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             let until = params.get("until").and_then(Value::as_i64).filter(|until| *until > 0);
             runtime.sessions.set_snoozed(&text(&params, "id"), until).map_err(|err| err.to_string())?;
             Ok(json!({"snoozedUntil": until}))
+        }
+        // Chats whose messages mention the query, with a snippet of where.
+        "sessions.search" => {
+            let hits = runtime.sessions.search(&text(&params, "query"), 60).map_err(|err| err.to_string())?;
+            let list: Vec<Value> = hits.into_iter().map(|(id, snippet)| json!({"id": id, "snippet": snippet})).collect();
+            Ok(json!({"query": text(&params, "query"), "results": list}))
+        }
+        // Move a chat to another folder: its next messages run there.
+        "sessions.move" => {
+            let id = text(&params, "id");
+            let to = PathBuf::from(resolve_folder(&text(&params, "project")));
+            if !to.is_dir() {
+                return Err(format!("{} is not a folder", to.display()));
+            }
+            runtime.sessions.relocate_project(&id, &to).map_err(|err| err.to_string())?;
+            // The chat on screen follows its new folder, so the next message runs there.
+            if params.get("active").and_then(Value::as_bool).unwrap_or(false) {
+                host.set_project(to.clone());
+            }
+            let mut out = projects(&host);
+            out["moved"] = json!({"id": id, "project": to.display().to_string()});
+            Ok(out)
         }
         "sessions.seen" => {
             runtime.sessions.mark_seen(&text(&params, "id")).map_err(|err| err.to_string())?;
@@ -1632,8 +1665,20 @@ fn projects(host: &Host) -> Value {
             row.count += 1;
         }
     }
+    // Pins and display names, matched to whichever spelling of the folder they were saved under.
+    let mut meta: std::collections::HashMap<String, (Option<i64>, Option<String>)> = std::collections::HashMap::new();
+    for (path, pinned, alias) in runtime.sessions.project_meta().unwrap_or_default() {
+        let entry = meta.entry(canon_key(&path)).or_insert((None, None));
+        entry.0 = entry.0.or(pinned);
+        entry.1 = entry.1.clone().or(alias);
+    }
     let mut list: Vec<(&String, &Row)> = order.iter().filter_map(|k| rows.get(k).map(|r| (k, r))).collect();
-    list.sort_by(|a, b| b.1.last.cmp(&a.1.last));
+    list.sort_by(|a, b| {
+        let pa = meta.get(a.0).and_then(|m| m.0);
+        let pb = meta.get(b.0).and_then(|m| m.0);
+        // Pinned folders first (in the order they were pinned), then by last use.
+        pb.is_some().cmp(&pa.is_some()).then(pa.cmp(&pb)).then(b.1.last.cmp(&a.1.last))
+    });
     let present = folders_present(list.iter().map(|(_, row)| row.path.clone()).collect());
     let out: Vec<Value> = list
         .into_iter()
@@ -1642,7 +1687,10 @@ fn projects(host: &Host) -> Value {
             json!({
                 "key": key,
                 "path": row.path,
-                "name": project_name(runtime, &buf),
+                "name": meta.get(key).and_then(|m| m.1.clone()).unwrap_or_else(|| project_name(runtime, &buf)),
+                "folderName": project_name(runtime, &buf),
+                "alias": meta.get(key).and_then(|m| m.1.clone()),
+                "pinned": meta.get(key).and_then(|m| m.0).is_some(),
                 "exists": present.contains(&row.path),
                 "lastUsed": row.last,
                 "sessionCount": row.count,
@@ -2039,3 +2087,4 @@ fn unix_now() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+

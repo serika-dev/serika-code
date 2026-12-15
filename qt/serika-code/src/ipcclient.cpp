@@ -68,6 +68,14 @@ IpcClient::IpcClient(bool demo, QObject *parent) : QObject(parent), m_demo(demo)
     });
     m_queueTimer.setSingleShot(true);
     connect(&m_queueTimer, &QTimer::timeout, this, &IpcClient::resumeQueue);
+    m_undoTimer.setSingleShot(true);
+    m_undoTimer.setInterval(7000);
+    connect(&m_undoTimer, &QTimer::timeout, this, &IpcClient::commitUndo);
+    // A delete still waiting for its Undo window happens before the app closes.
+    connect(qGuiApp, &QGuiApplication::aboutToQuit, this, [this] {
+        commitUndo();
+        m_process.waitForBytesWritten(1000);
+    });
     // Browser: one decode thread for live frames, and ~60 Hz slots for moves and wheel turns.
     m_decodePool.setMaxThreadCount(1);
     m_moveTimer.setSingleShot(true);
@@ -351,6 +359,17 @@ void IpcClient::handleResponse(const QString &tag, const QJsonObject &result) {
             refresh();
     } else if (tag == QLatin1String("auth.magic")) {
         emit authFinished(true, result.value(QStringLiteral("message")).toString(), false);
+    } else if (tag == QLatin1String("search")) {
+        // Answers to an older query are dropped; the newest one wins.
+        if (result.value(QStringLiteral("query")).toString().trimmed() != m_searchQuery)
+            return;
+        QVariantMap hits;
+        for (const QJsonValue &hit : result.value(QStringLiteral("results")).toArray()) {
+            const QJsonObject o = hit.toObject();
+            hits.insert(o.value(QStringLiteral("id")).toString(), o.value(QStringLiteral("snippet")).toString());
+        }
+        m_searchHits = hits;
+        emit searchChanged();
     } else if (tag == QLatin1String("models")) {
         if (!m_demo)
             applyModels(result);
@@ -2027,8 +2046,15 @@ void IpcClient::settleAndAdvance(const QString &id) {
         if (map.value(QStringLiteral("id")).toString() == leaving)
             project = map.value(QStringLiteral("project")).toString();
     }
-    if (!id.isEmpty())
+    if (!id.isEmpty()) {
         settleSession(id, true);
+        const bool wasOpen = leaving == m_activeSession;
+        offerUndo(QStringLiteral("Settled"), [this, id, wasOpen] {
+            settleSession(id, false);
+            if (wasOpen)
+                openSession(id);
+        });
+    }
     if (leaving != m_activeSession)
         return;
     // Next thread in the same project that still needs you: newest first, not settled or snoozed.
@@ -2051,7 +2077,115 @@ void IpcClient::settleAndAdvance(const QString &id) {
         newChat();
 }
 
+void IpcClient::offerUndo(const QString &text, std::function<void()> undo, std::function<void()> commit) {
+    commitUndo();   // an older offer is settled for good
+    m_undoText = text;
+    m_undoAction = std::move(undo);
+    m_undoCommit = std::move(commit);
+    m_undoTimer.start();
+    emit undoChanged();
+}
+
+void IpcClient::commitUndo() {
+    m_undoTimer.stop();
+    auto commit = std::move(m_undoCommit);
+    m_undoCommit = nullptr;
+    m_undoAction = nullptr;
+    if (!m_undoText.isEmpty()) {
+        m_undoText.clear();
+        emit undoChanged();
+    }
+    if (commit)
+        commit();
+}
+
+void IpcClient::undo() {
+    m_undoTimer.stop();
+    auto action = std::move(m_undoAction);
+    m_undoAction = nullptr;
+    m_undoCommit = nullptr;
+    m_undoText.clear();
+    emit undoChanged();
+    if (action)
+        action();
+}
+
+void IpcClient::searchChats(const QString &query) {
+    m_searchQuery = query.trimmed();
+    if (m_searchQuery.size() < 2 || m_demo) {
+        if (!m_searchHits.isEmpty()) {
+            m_searchHits.clear();
+            emit searchChanged();
+        }
+        return;
+    }
+    request(QStringLiteral("sessions.search"), {{QStringLiteral("query"), m_searchQuery}}, QStringLiteral("search"));
+}
+
+void IpcClient::moveSession(const QString &id, const QString &project) {
+    if (id.isEmpty() || project.isEmpty() || id.startsWith(QLatin1String("draft:")))
+        return;
+    patchSession(id, QStringLiteral("project"), project);
+    if (id == m_activeSession) {
+        m_projectPath = project;
+        emit settingsChanged();
+    }
+    if (m_demo)
+        return;
+    request(QStringLiteral("sessions.move"), {{QStringLiteral("id"), id}, {QStringLiteral("project"), project}, {QStringLiteral("active"), id == m_activeSession}},
+            QStringLiteral("projects"));
+    request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
+}
+
+void IpcClient::pinProject(const QString &path, bool pinned) {
+    if (m_demo)
+        return;
+    request(QStringLiteral("projects.pin"), {{QStringLiteral("path"), path}, {QStringLiteral("pinned"), pinned}}, QStringLiteral("projects"));
+}
+
+void IpcClient::renameProject(const QString &path, const QString &name) {
+    if (m_demo)
+        return;
+    request(QStringLiteral("projects.rename"), {{QStringLiteral("path"), path}, {QStringLiteral("name"), name}}, QStringLiteral("projects"));
+}
+
+// Deleting a chat hides it at once and waits a few seconds, so Undo can bring it back.
 void IpcClient::deleteSession(const QString &id) {
+    if (!id.startsWith(QLatin1String("draft:"))) {
+        QVariant saved;
+        int index = -1;
+        for (int i = 0; i < m_sessions.size(); ++i) {
+            if (m_sessions[i].toMap().value(QStringLiteral("id")).toString() == id) {
+                saved = m_sessions[i];
+                index = i;
+                break;
+            }
+        }
+        if (index >= 0) {
+            for (const LiveRun &run : std::as_const(m_runs))
+                if (run.sessionId == id)
+                    stopChat(id);
+            const bool wasOpen = id == m_activeSession;
+            m_sessions.removeAt(index);
+            emit sessionsChanged();
+            if (wasOpen)
+                newChat();
+            const QString title = saved.toMap().value(QStringLiteral("title")).toString();
+            offerUndo(QStringLiteral("Deleted \u201C%1\u201D").arg(title.left(40)),
+                      [this, saved, index, id, wasOpen] {
+                          m_sessions.insert(qMin(index, int(m_sessions.size())), saved);
+                          emit sessionsChanged();
+                          if (wasOpen)
+                              openSession(id);
+                      },
+                      [this, id] { deleteSessionNow(id); });
+            return;
+        }
+    }
+    deleteSessionNow(id);
+}
+
+void IpcClient::deleteSessionNow(const QString &id) {
     if (id.startsWith(QLatin1String("draft:"))) {
         const bool current = id == m_draftKey;
         m_drafts.remove(id);
@@ -2068,6 +2202,8 @@ void IpcClient::deleteSession(const QString &id) {
             stopChat(id);
     if (id == m_activeSession)
         newChat();
+    if (m_demo)
+        return;
     request(QStringLiteral("sessions.delete"), {{QStringLiteral("id"), id}}, QStringLiteral("mutated"));
 }
 

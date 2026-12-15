@@ -60,8 +60,8 @@ Rectangle {
     readonly property var rows: {
         side.minute
         return groupBy === "projects"
-            ? Format.projectRows(ipc.projects, allChats, filter.text, collapsed, expanded, chatLimit, ipc.liveChats, sortBy, runningFirst)
-            : Format.chatRows(allChats, filter.text, collapsed, ipc.liveChats, groupBy, sortBy, runningFirst)
+            ? Format.projectRows(ipc.projects, allChats, filter.text, collapsed, expanded, chatLimit, ipc.liveChats, sortBy, runningFirst, ipc.searchHits)
+            : Format.chatRows(allChats, filter.text, collapsed, ipc.liveChats, groupBy, sortBy, runningFirst, ipc.searchHits)
     }
     function t(key, values) { return Format.t(dict, key, values) }
 
@@ -262,6 +262,9 @@ Rectangle {
                 background: null
                 verticalAlignment: TextInput.AlignVCenter
                 Keys.onEscapePressed: text = ""
+                // Search what was said, too: ask the agent once typing pauses.
+                onTextChanged: searchPause.restart()
+                Timer { id: searchPause; interval: 220; onTriggered: ipc.searchChats(filter.text) }
             }
         }
 
@@ -398,6 +401,34 @@ Rectangle {
                     Rectangle {
                         id: head
                         readonly property var r: cell.modelData
+                        // Renaming the folder's name in the sidebar (the folder on disk keeps its name).
+                        property bool renaming: false
+                        onRenamingChanged: if (renaming) { headEditor.text = r.alias || r.name; headEditor.forceActiveFocus(); headEditor.selectAll() }
+                        function commitRename() {
+                            if (!renaming) return
+                            renaming = false
+                            const name = headEditor.text.trim()
+                            ipc.renameProject(r.path, name === r.folderName ? "" : name)
+                        }
+                        TextField {
+                            id: headEditor
+                            visible: head.renaming
+                            z: 5
+                            anchors.fill: parent
+                            anchors.leftMargin: 46
+                            anchors.margins: 3
+                            color: Theme.text
+                            selectionColor: Theme.accent
+                            font.family: Theme.sans
+                            font.pixelSize: 14
+                            maximumLength: 60
+                            leftPadding: 8
+                            placeholderText: head.r.folderName
+                            background: Rectangle { radius: 6; color: Theme.input; border.width: 1; border.color: Theme.border }
+                            onAccepted: head.commitRename()
+                            onActiveFocusChanged: if (!activeFocus) head.commitRename()
+                            Keys.onEscapePressed: head.renaming = false
+                        }
                         implicitHeight: 34
                         radius: 8
                         // The project you are in stands out; the others light up on hover.
@@ -453,8 +484,8 @@ Rectangle {
                                 }
                             }
                             Icon {
-                                name: head.r.exists ? "folder" : "alert-triangle"
-                                size: 16
+                                name: !head.r.exists ? "alert-triangle" : (head.r.pinned ? "pin" : "folder")
+                                size: head.r.pinned && head.r.exists ? 14 : 16
                                 color: !head.r.exists ? Theme.warning : (head.r.current ? Theme.accentSecondary : Theme.textSecondary)
                             }
                             Text {
@@ -594,6 +625,16 @@ Rectangle {
                                             onTriggered: { headMenu.close(); Qt.openUrlExternally("file:///" + head.r.path.replace(/\\/g, "/")) }
                                         }
                                         MenuRow {
+                                            icon: "pin"
+                                            label: head.r.pinned ? Format.tr(side.dict, "UnpinProject", "Unpin from top") : Format.tr(side.dict, "PinProject", "Pin to top")
+                                            onTriggered: { headMenu.close(); ipc.pinProject(head.r.path, !head.r.pinned) }
+                                        }
+                                        MenuRow {
+                                            icon: "type"
+                                            label: Format.tr(side.dict, "RenameProject", "Rename in sidebar…")
+                                            onTriggered: { headMenu.close(); head.renaming = true }
+                                        }
+                                        MenuRow {
                                             visible: head.r.exists
                                             icon: "sliders"
                                             label: Format.tr(side.dict, "ProjectSettings", "Project settings")
@@ -682,6 +723,8 @@ Rectangle {
                         pinned: cell.modelData.pinned === true
                         snoozedUntil: cell.modelData.snoozedUntil || 0
                         unread: cell.modelData.unread === true
+                        snippet: cell.modelData.snippet || ""
+                        projectPath: cell.modelData.project || ""
                     }
                 }
 

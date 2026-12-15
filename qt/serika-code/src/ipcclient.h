@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <QHash>
 #include <QImage>
 #include <QMutex>
@@ -108,6 +110,10 @@ class IpcClient : public QObject {
     Q_PROPERTY(qint64 queueResumeAt READ queueResumeAt NOTIFY queueChanged)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
+    // Something just happened that can be taken back ("Chat deleted"); empty when nothing can.
+    Q_PROPERTY(QString undoText READ undoText NOTIFY undoChanged)
+    // Chats whose messages match the sidebar search: id -> snippet of where it matched.
+    Q_PROPERTY(QVariantMap searchHits READ searchHits NOTIFY searchChanged)
     Q_PROPERTY(QVariantMap approval READ approval NOTIFY approvalChanged)
     Q_PROPERTY(bool planMode READ planMode WRITE setPlanMode NOTIFY planModeChanged)
     Q_PROPERTY(QString bridgeError READ bridgeError NOTIFY bridgeErrorChanged)
@@ -253,6 +259,15 @@ public:
     // Settle and, if it is the chat on screen, open the next thread in that project that still
     // needs you (or a new chat when none is left).
     Q_INVOKABLE void settleAndAdvance(const QString &id);
+    Q_INVOKABLE void undo();
+    // Search inside chats (titles are matched in QML); results arrive in searchHits.
+    Q_INVOKABLE void searchChats(const QString &query);
+    // Move a chat to another folder; the chat on screen switches folder with it.
+    Q_INVOKABLE void moveSession(const QString &id, const QString &project);
+    Q_INVOKABLE void pinProject(const QString &path, bool pinned = true);
+    Q_INVOKABLE void renameProject(const QString &path, const QString &name);
+    QString undoText() const { return m_undoText; }
+    QVariantMap searchHits() const { return m_searchHits; }
     Q_INVOKABLE void chooseModel(const QString &id);
     Q_INVOKABLE void setLocale(const QString &code);
     Q_INVOKABLE void setTheme(const QString &name);
@@ -393,6 +408,8 @@ signals:
     void updateInfoChanged();
     void projectsChanged();
     void sessionsChanged();
+    void undoChanged();
+    void searchChanged();
     void activeSessionChanged();
     void diffsChanged();
     void attachmentsChanged();
@@ -524,6 +541,17 @@ private:
     QVariantList m_projects;
     QVariantList m_sessions;
     void patchSession(const QString &id, const QString &key, const QVariant &value);
+    // Offer to take an action back for a few seconds. `commit` runs when the time is up (or
+    // another action replaces it, or the app quits); `undo` runs if you take it back.
+    void offerUndo(const QString &text, std::function<void()> undo, std::function<void()> commit = {});
+    void commitUndo();
+    void deleteSessionNow(const QString &id);
+    QString m_undoText;
+    std::function<void()> m_undoAction;
+    std::function<void()> m_undoCommit;
+    QTimer m_undoTimer;
+    QVariantMap m_searchHits;
+    QString m_searchQuery;
     void markSeen(const QString &id);
     QString m_activeSession;
     TurnModel *m_view = new TurnModel(this);

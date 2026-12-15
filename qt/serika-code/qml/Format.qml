@@ -238,7 +238,13 @@ QtObject {
                    .concat(list.filter(function (s) { return !s.pinnedAt }))
     }
 
-    function projectRows(projects, sessions, query, collapsed, expanded, limit, live, sort, runningFirst) {
+    // A chat matches a search by its title or, through `hits` (id -> snippet from the agent), by
+    // what was said in it.
+    function matches(s, q, hits) {
+        return !q || (s.title || "").toLowerCase().indexOf(q) >= 0 || (hits && hits[s.id] !== undefined)
+    }
+
+    function projectRows(projects, sessions, query, collapsed, expanded, limit, live, sort, runningFirst, hits) {
         live = live || {}
         var q = (query || "").trim().toLowerCase()
         var byProject = {}
@@ -246,7 +252,7 @@ QtObject {
         list.sort(chatOrder(sort, live, runningFirst))
         for (var i = 0; i < list.length; ++i) {
             var s = list[i]
-            if (q && (s.title || "").toLowerCase().indexOf(q) < 0) continue
+            if (!matches(s, q, hits)) continue
             var key = s.key || (s.project || "").replace(/\\/g, "/").toLowerCase()
             if (!byProject[key]) byProject[key] = []
             byProject[key].push(s)
@@ -272,6 +278,8 @@ QtObject {
             h.latest = h.chats.reduce(function (m, s) { return Math.max(m, s.updatedAt || 0) }, h.latest)
         })
         heads.sort(function (a, b) {
+            // Pinned folders stay on top, then the one you are in.
+            if (!!a.p.pinned !== !!b.p.pinned) return a.p.pinned ? -1 : 1
             if (a.p.current !== b.p.current) return a.p.current ? -1 : 1
             if (sort === "title") return (a.p.name || "").localeCompare(b.p.name || "", undefined, { sensitivity: "base" })
             if (sort === "created") return b.created - a.created
@@ -294,6 +302,7 @@ QtObject {
             })
             open = pinnedFirst(open)
             rows.push({ kind: "project", path: path, name: h.p.name, exists: h.p.exists !== false, current: h.p.current === true, scratch: h.p.scratch === true,
+                        pinned: h.p.pinned === true, alias: h.p.alias || "", folderName: h.p.folderName || h.p.name,
                         count: open.length, collapsed: isCollapsed, running: running.length,
                         waiting: running.some(function (s) { return live[s.id] === "waiting" }) })
             if (isCollapsed) return
@@ -302,7 +311,9 @@ QtObject {
             // A running chat stays in view even when it is older than the ones shown.
             if (!showAll)
                 running.forEach(function (s) { if (shown.indexOf(s) < 0) shown.push(s) })
-            shown.forEach(function (s) { rows.push(threadRow(s, path, threadState(s, live, now), {})) })
+            shown.forEach(function (s) {
+                rows.push(threadRow(s, path, threadState(s, live, now), q && hits && hits[s.id] && (s.title || "").toLowerCase().indexOf(q) < 0 ? { snippet: hits[s.id] } : {}))
+            })
             if (!showAll && open.length > limit)
                 rows.push({ kind: "more", path: path, hidden: open.length - limit })
             if (snoozed.length > 0) {
@@ -351,10 +362,10 @@ QtObject {
     // Sidebar rows when chats are not grouped by project: by day ("date") or one list ("none").
     // Chats that are running can sit in their own group on top. Each chat carries its folder
     // name so you can tell projects apart.
-    function chatRows(sessions, query, collapsed, live, group, sort, runningFirst) {
+    function chatRows(sessions, query, collapsed, live, group, sort, runningFirst, hits) {
         live = live || {}
         var q = (query || "").trim().toLowerCase()
-        var list = (sessions || []).filter(function (s) { return !q || (s.title || "").toLowerCase().indexOf(q) >= 0 })
+        var list = (sessions || []).filter(function (s) { return matches(s, q, hits) })
         list.sort(chatOrder(sort, live, false))
         var rows = []
         function folder(s) { return (s.project || "").replace(/\\/g, "/").replace(/\/$/, "").split("/").pop() }
@@ -366,7 +377,9 @@ QtObject {
                         waiting: running.some(function (s) { return live[s.id] === "waiting" }) })
             if (isCollapsed) return
             chats.forEach(function (s) {
-                rows.push(threadRow(s, s.project, threadState(s, live, nowSeconds()), { folder: folder(s), flat: true }))
+                var extra = { folder: folder(s), flat: true }
+                if (q && hits && hits[s.id] && (s.title || "").toLowerCase().indexOf(q) < 0) extra.snippet = hits[s.id]
+                rows.push(threadRow(s, s.project, threadState(s, live, nowSeconds()), extra))
             })
         }
         // Settled and snoozed threads go to their own groups at the end, closed until opened.

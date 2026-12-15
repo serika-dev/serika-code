@@ -190,6 +190,70 @@ ApplicationWindow {
         }
     }
 
+    // "Deleted â€˜â€¦â€™ Â· Undo" / "Settled Â· Undo": a few seconds to take an action back.
+    Rectangle {
+        id: undoToast
+        z: 201
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: toast.visible ? toast.height + 40 : 28
+        width: undoRow.implicitWidth + 28
+        height: 40
+        radius: 12
+        color: Theme.raised
+        border.width: 1
+        border.color: Theme.border
+        opacity: ipc.undoText.length > 0 ? 1 : 0
+        visible: opacity > 0
+        scale: ipc.undoText.length > 0 ? 1 : 0.96
+        Behavior on opacity { NumberAnimation { duration: Theme.motionFast } }
+        Behavior on scale { NumberAnimation { duration: Theme.motionBase; easing.type: Theme.easeEmphasis } }
+        Behavior on anchors.bottomMargin { NumberAnimation { duration: Theme.motionBase; easing.type: Theme.easeOut } }
+        Row {
+            id: undoRow
+            anchors.centerIn: parent
+            spacing: 12
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: ipc.undoText
+                color: Theme.text
+                font.family: Theme.sans
+                font.pixelSize: 13
+                elide: Text.ElideRight
+                width: Math.min(implicitWidth, win.width - 200)
+            }
+            Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: undoLabel.implicitWidth + 18
+                height: 26
+                radius: 7
+                color: undoArea.containsMouse ? Theme.accentSoft : "transparent"
+                Text {
+                    id: undoLabel
+                    anchors.centerIn: parent
+                    text: Format.tr(ipc.strings, "Undo", "Undo") + (Qt.platform.os === "osx" ? "  âŒ˜Z" : "  Ctrl+Z")
+                    color: Theme.accentSecondary
+                    font.family: Theme.sans
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                }
+                MouseArea {
+                    id: undoArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: ipc.undo()
+                }
+            }
+        }
+    }
+    // Ctrl/âŒ˜Z takes back the last delete or settle while its toast shows (text fields keep their own undo).
+    Shortcut {
+        sequences: [StandardKey.Undo]
+        enabled: ipc.undoText.length > 0 && !(win.activeFocusItem && win.activeFocusItem.hasOwnProperty("cursorPosition"))
+        onActivated: ipc.undo()
+    }
+
     TitleBar {
         z: 100
         visible: !win.nativeFrame
