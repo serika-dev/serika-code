@@ -11,7 +11,23 @@ Rectangle {
     signal browserRequested()
     readonly property var dict: ipc.strings
     readonly property bool ctrlToSend: ipc.ui.sendKey === "ctrlenter"
-    readonly property bool tight: width < 560
+    // Chips show only their icons when their labels would not fit on one row with the buttons
+    // around them. Measured from the real labels (and language), not a fixed width, so a new
+    // chip or a longer translation never pushes the send button out of the box.
+    FontMetrics { id: pillMetrics; font.family: Theme.sans; font.pixelSize: 13 }
+    readonly property real labeledWidth: {
+        const labels = [composer.currentMode.label, composer.t("PlanMode"),
+                        Format.tr(dict, "Browser", "Browser"), Format.tr(dict, "ControlComputer", "Control computer")]
+        if (composer.efforts.length > 0)
+            labels.push(composer.effort ? composer.effortLabel(composer.effort) : Format.tr(dict, "Effort", "Effort"))
+        let w = 0
+        for (let i = 0; i < labels.length; ++i)
+            w += pillMetrics.advanceWidth(labels[i]) + 42 + 6   // a chip: icon, gap, label, padding; then row spacing
+        return w + 3 * 40   // attach, folder and microphone buttons
+                 + 34 + 24  // send button and room before it
+                 + 40       // the composer's own side padding
+    }
+    readonly property bool tight: width < labeledWidth
     readonly property var modes: [
         { id: "restricted", label: Format.tr(dict, "ModeSupervised", "Supervised"), icon: "shield", help: Format.tr(dict, "ModeSupervisedHelp", "Asks before every edit and command") },
         { id: "standard", label: Format.tr(dict, "ModeAutoEdits", "Auto-accept edits"), icon: "edit-2", help: Format.tr(dict, "ModeAutoEditsHelp", "Edits and dev commands run, risky ones ask") },
