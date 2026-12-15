@@ -714,6 +714,7 @@ Item {
 
     ShortcutsSheet { id: shortcuts }
     PilotUsageSheet { id: pilotUsage }
+    VoiceDownloadSheet {}
     Connections {
         target: ipc
         function onPilotUsageWarningRequested() { pilotUsage.open() }

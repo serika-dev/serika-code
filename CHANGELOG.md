@@ -8,8 +8,29 @@ All notable changes to Serika Code are documented in this file.
 - Turning on Serika Pilot the first time explains that it uses much more of your allowance
   (a screenshot after almost every step) and gives tips to keep it lower; "Don't show this
   again" remembers your answer.
+- **Serika Pilot is much quicker.** A step's own work (moving, clicking, waiting for the screen,
+  capturing it) takes about half as long as before; several actions in one reply (click a field,
+  type, press Enter) run back to back with one screenshot after the last; a Pilot action starts
+  the moment the model has written it, while the rest of the reply still streams; it waits for
+  the screen to stop changing instead of a fixed pause; and on a Serika server that supports it
+  the screenshot goes with the message instead of being uploaded first. The model is told what
+  changed on the screen since its last look, and the Pilot bar shows how long each step took.
 
 ### Added
+- **Voice control, on this computer.** Click the mic in the message box or the Pilot bar, or
+  hold Ctrl+Space (⌥ Space on macOS; F8/F9 in Settings). A quick tap keeps listening hands-free.
+  Speech becomes text with a local model (sherpa-onnx, downloaded once after you agree: about
+  81 MB for English, 169 MB for 99 languages, checked against fixed checksums and deletable in
+  Settings › Voice). Audio stays in memory and is never recorded or sent anywhere. A level meter
+  and the words appear while you talk. With Pilot on, it starts working after your first pause
+  while you keep talking, later phrases redirect it, and "stop" stops it. In a chat the text
+  goes into the message box, or is sent when you stop talking if you turn that on ("send it"
+  sends it). **Instant commands** react without the model: "right", "left", "up", "down",
+  "jump", "hold left" … "stop", "click", "right click", "double click", "scroll up/down",
+  "enter", "escape", "tab", "press control s", "type …", with repeats like "right right right".
+  Edit the words, the keys, tap or hold, and per-app profiles in Settings › Voice; **game mode**
+  treats every word as a command and fires it the moment it is heard. `serika voice` does the
+  same from the terminal (install, devices, mic-test, transcribe, listen).
 - **Serika Pilot: let a chat control your computer.** Turn on "Control computer" in the
   message box (or Ctrl/⌘ Shift P, or the command palette) and the agent sees your screen and
   uses the mouse and keyboard to do the task: it clicks, types, scrolls and drags while a soft

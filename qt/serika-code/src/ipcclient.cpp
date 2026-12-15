@@ -275,6 +275,13 @@ void IpcClient::handleLine(const QByteArray &line) {
     } else if (tag == QLatin1String("suggest") || tag == QLatin1String("createFolder") || tag.startsWith(QLatin1String("clone#"))) {
         handlePickerAnswer(tag, obj);
         return;
+    } else if (tag.startsWith(QLatin1String("voice:"))) {
+        emit voiceEvent({{QStringLiteral("kind"), QStringLiteral("reply")},
+                         {QStringLiteral("method"), tag.mid(6)},
+                         {QStringLiteral("ok"), obj.value(QStringLiteral("ok")).toBool()},
+                         {QStringLiteral("error"), obj.value(QStringLiteral("error")).toString()},
+                         {QStringLiteral("result"), obj.value(QStringLiteral("result")).toVariant()}});
+        return;
     } else if (tag.startsWith(QLatin1String("pilot:"))) {
         emit pilotEvent({{QStringLiteral("kind"), QStringLiteral("reply")},
                          {QStringLiteral("method"), tag.mid(6)},
@@ -793,6 +800,10 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
         emit pilotEvent(obj.toVariantMap());
         return;
     }
+    if (event == QLatin1String("voice")) {
+        emit voiceEvent(obj.toVariantMap());
+        return;
+    }
     // Fresh lists that arrive after a quick answer from the saved ones.
     if (event == QLatin1String("models")) {
         if (!m_demo)
@@ -1277,6 +1288,10 @@ void IpcClient::confirmPilotMode(bool dontAskAgain) {
 
 void IpcClient::pilotCall(const QString &method, const QVariantMap &params) {
     request(method, QJsonObject::fromVariantMap(params), QStringLiteral("pilot:") + method);
+}
+
+void IpcClient::voiceCall(const QString &method, const QVariantMap &params) {
+    request(method, QJsonObject::fromVariantMap(params), QStringLiteral("voice:") + method);
 }
 
 void IpcClient::login(const QString &email, const QString &password, const QString &twoFactor) {

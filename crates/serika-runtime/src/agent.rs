@@ -69,6 +69,11 @@ impl Runtime {
                 .run_cli_agent(agent, &request, &project, permission, &model)
                 .await;
         }
+        // Serika's own loop runs a reply's Pilot calls as a batch and looks at the screen once
+        // after the last one.
+        if request.computer {
+            self.computer.set_deferred_frames(true);
+        }
         let session_id = self.open_session(&project, &request, &model, permission)?;
         emit(
             &request.events,
@@ -151,6 +156,28 @@ impl Runtime {
         // Serika Pilot: the latest screenshot (uploaded image URL) rides on the next request
         // only. Older screenshots are not sent again, and none are stored in the session.
         let mut screen_images: Vec<String> = Vec::new();
+        // The last frame sent and how it went (a URL or inline data), so an unchanged screen
+        // is not uploaded again.
+        let mut last_frame: Option<(Vec<u8>, String)> = None;
+        let ctx = ToolContext {
+            root: &project,
+            exclusions: &exclusions,
+            max_read_bytes: self.config.max_read_bytes,
+            timeout: std::time::Duration::from_secs(self.config.command_timeout_secs),
+            mode: permission,
+            yes: request.yes,
+            events: &request.events,
+            cancel: &request.cancel,
+            approvals: &self.approvals,
+            browser: &self.browser,
+            browser_enabled: self.config.browser_enabled,
+            skills: &skills,
+            mcp: &self.mcp,
+            computer: request.computer.then_some(&self.computer),
+        };
+        // Pilot calls start the moment their closing tag streams in (SERIKA_PILOT_EARLY=0 waits
+        // for the whole reply, as before).
+        let run_early = request.computer && std::env::var("SERIKA_PILOT_EARLY").map(|v| v != "0").unwrap_or(true);
 
         for round in 1..=max_rounds {
             if request.cancel.is_cancelled() {
@@ -173,22 +200,58 @@ impl Runtime {
                 if is_child { String::new() } else { format!("\n\n{}", crate::subagents::instructions()) },
                 if extras.is_empty() { String::new() } else { format!("\n\n{extras}") }
             );
-            let (history, message, mut message_images) =
+            let (mut history, message, mut message_images) =
                 pack_history(&stored, &instructions, self.config.max_context_chars);
+            if request.computer {
+                trim_pilot_history(&mut history);
+            }
             message_images.extend(screen_images.iter().cloned());
-            let (reply, streamed_reasoning, truncated, native_calls) = match self
-                .complete(
-                    &project,
-                    &model,
-                    &message,
-                    &history,
-                    &message_images,
-                    &client_tools,
-                    &request.cancel,
-                    &request.events,
-                )
-                .await
-            {
+            let (early_tx, mut early_rx) = tokio::sync::mpsc::unbounded_channel::<protocol::ToolCall>();
+            let tap = StreamTap::new(run_early.then_some(early_tx));
+            let model_call = async {
+                let completed = self
+                    .complete(
+                        &project,
+                        &model,
+                        &message,
+                        &history,
+                        &message_images,
+                        &client_tools,
+                        &request.cancel,
+                        &request.events,
+                        &tap,
+                    )
+                    .await;
+                tap.close();
+                completed
+            };
+            // Pilot calls that are complete while the reply still streams run meanwhile, in order.
+            let early_calls = async {
+                let mut ran: Vec<(protocol::ToolCall, ToolOutcome)> = Vec::new();
+                while let Some(call) = early_rx.recv().await {
+                    if request.cancel.is_cancelled() {
+                        break;
+                    }
+                    let outcome = tools::execute(&call, &ctx).await;
+                    let stop = outcome.output == "cancelled";
+                    ran.push((call, outcome));
+                    if stop {
+                        break;
+                    }
+                }
+                ran
+            };
+            let (completed, ran_early) = tokio::join!(model_call, early_calls);
+            // A stream that died after some calls already ran keeps what streamed: those calls
+            // happened, and running the round again would do them twice.
+            let completed = match completed {
+                Err(err) if !ran_early.is_empty() && !matches!(err, Error::Cancelled) => {
+                    let (text, native) = tap.streamed();
+                    Ok((text, String::new(), true, native))
+                }
+                other => other,
+            };
+            let (reply, streamed_reasoning, truncated, native_calls) = match completed {
                 Ok(pair) => pair,
                 Err(err) if !retried_model_error && retryable_model_error(&err) => {
                     retried_model_error = true;
@@ -212,7 +275,13 @@ impl Runtime {
                 .collect();
             calls.extend(native_calls);
             let reply = format!("{reply}{native_text}");
-            let named_call = calls.iter().any(|call| !call.name.is_empty());
+            // The calls that already ran are the reply's first calls; the rest run below.
+            let already = calls
+                .iter()
+                .zip(ran_early.iter())
+                .take_while(|(call, (ran, _))| *call == ran)
+                .count();
+            let named_call = calls.iter().any(|call| !call.name.is_empty()) || !ran_early.is_empty();
             // A cut reply is not a finished answer. Keep what arrived and ask
             // the model to go on, instead of ending the turn on a half sentence.
             // The "Continue:" prefix keeps this nudge out of the chat transcript.
@@ -268,7 +337,7 @@ impl Runtime {
                 accumulated_reasoning.push_str(&round_reasoning);
             }
 
-            if calls.is_empty() {
+            if calls.is_empty() && ran_early.is_empty() {
                 let stored_text = if visible.is_empty() { &reply } else { &visible };
                 // "Let me retry" with no tool call used to finish the turn. The work was
                 // still ahead, so send the model back in to do it.
@@ -348,24 +417,24 @@ impl Runtime {
                     },
                 );
             }
-            let ctx = ToolContext {
-                root: &project,
-                exclusions: &exclusions,
-                max_read_bytes: self.config.max_read_bytes,
-                timeout: std::time::Duration::from_secs(self.config.command_timeout_secs),
-                mode: permission,
-                yes: request.yes,
-                events: &request.events,
-                cancel: &request.cancel,
-                approvals: &self.approvals,
-                browser: &self.browser,
-                browser_enabled: self.config.browser_enabled,
-                skills: &skills,
-                mcp: &self.mcp,
-                computer: request.computer.then_some(&self.computer),
-            };
             screen_images.clear();
             let mut packed = String::from("Tool results:\n");
+            // Results of the calls that ran while the reply streamed come first, in order.
+            for (call, outcome) in &ran_early {
+                if outcome.output == "cancelled" {
+                    emit(&request.events, AgentEvent::Cancelled);
+                    return Err(Error::Cancelled);
+                }
+                self.sessions.record_tool(
+                    &Uuid::new_v4().simple().to_string(),
+                    &session_id,
+                    &call.name,
+                    &call.arguments.to_string(),
+                    &clip_chars(&outcome.output, 20_000),
+                    outcome.ok,
+                )?;
+                packed.push_str(&format_result(&call.name, outcome));
+            }
             // Sub-agents of this reply start together, then their reports join the results in order.
             let delegated: Vec<protocol::ToolCall> = calls.iter().filter(|c| c.name == "delegate_task").cloned().collect();
             let mut reports = if delegated.is_empty() || is_child {
@@ -377,7 +446,7 @@ impl Runtime {
             reports.reverse();
             // Read-only calls next to each other run at the same time; anything that changes
             // files or runs a program runs alone, in the order the model wrote it.
-            let mut index = 0;
+            let mut index = already;
             while index < calls.len() {
                 if request.cancel.is_cancelled() {
                     emit(&request.events, AgentEvent::Cancelled);
@@ -451,15 +520,42 @@ impl Runtime {
                 }
             }
             // The screen as the last Pilot action left it goes to the model as an image.
+            let mut upload_ms = 0.0;
+            let mut inline = false;
             if request.computer {
-                if let Some(shot) = self.computer.take_frame() {
-                    emit(&request.events, AgentEvent::Status("Sending the screen to the model".into()));
-                    match self.upload_frame(&shot).await {
-                        Ok(url) => screen_images.push(url),
+                let frame = match self.computer.fresh_frame(&request.cancel).await {
+                    Ok(frame) => frame,
+                    Err(_) if request.cancel.is_cancelled() => {
+                        emit(&request.events, AgentEvent::Cancelled);
+                        return Err(Error::Cancelled);
+                    }
+                    Err(err) => {
+                        packed.push_str(&format!("(Pilot could not look at the screen after your actions: {err}.)\n"));
+                        None
+                    }
+                };
+                if let Some((shot, info)) = frame {
+                    if !info.is_empty() {
+                        packed.push_str(&format!(
+                            "[screen after your actions] {info}\n(The {}x{} screenshot is attached to this message.)\n",
+                            shot.width, shot.height
+                        ));
+                    }
+                    let sending = std::time::Instant::now();
+                    match self.send_frame(&shot, &mut last_frame, &request.events).await {
+                        Ok((image, was_inline)) => {
+                            screen_images.push(image);
+                            inline = was_inline;
+                        }
                         Err(err) => packed.push_str(&format!(
                             "(The screenshot could not be sent to you: {err}. Describe what you need or stop.)\n"
                         )),
                     }
+                    upload_ms = crate::computer::ms_since(sending);
+                }
+                if calls.iter().chain(ran_early.iter().map(|(c, _)| c)).any(|call| crate::computer::is_tool(&call.name)) {
+                    let local = self.computer.take_timing();
+                    self.report_step(round, &tap, &local, upload_ms, inline);
                 }
             }
             self.sessions.append_message(&session_id, "user", &packed)?;
@@ -564,6 +660,7 @@ impl Runtime {
         client_tools: &[serde_json::Value],
         cancel: &CancellationToken,
         events: &EventSender,
+        tap: &StreamTap,
     ) -> Result<(String, String, bool, Vec<protocol::ToolCall>)> {
         use crate::providers::{
             complete_anthropic, complete_gemini, complete_local, complete_openai, ProviderKind,
@@ -742,7 +839,7 @@ impl Runtime {
             reasoning_buf.clear();
             let result = self
                 .client
-                .chat_with_tools(
+                .chat_with_hooks(
                     &session.token,
                     model,
                     message,
@@ -760,6 +857,7 @@ impl Runtime {
                         )
                     },
                     |chunk| {
+                        tap.token();
                         reasoning_buf.push_str(chunk);
                         emit(
                             events,
@@ -768,6 +866,8 @@ impl Runtime {
                             },
                         );
                     },
+                    |raw| tap.raw(raw),
+                    |calls| tap.native(calls),
                 )
                 .await;
             match result {
@@ -830,6 +930,32 @@ impl Runtime {
         Ok(())
     }
 
+    /// A Pilot frame as the next request carries it: inline (a data URL) when the server takes
+    /// that, else uploaded. The same frame as last time reuses what was sent. Returns the image
+    /// and whether it went inline.
+    async fn send_frame(
+        &self,
+        shot: &crate::computer::Shot,
+        last: &mut Option<(Vec<u8>, String)>,
+        events: &EventSender,
+    ) -> Result<(String, bool)> {
+        if let Some((jpeg, image)) = last.as_ref() {
+            if *jpeg == shot.jpeg {
+                return Ok((image.clone(), image.starts_with("data:")));
+            }
+        }
+        let inline = inline_frames_enabled()
+            && self.client.supports(crate::client::FEATURE_INLINE_IMAGES) == Some(true);
+        let image = if inline {
+            format!("data:image/jpeg;base64,{}", shot.base64())
+        } else {
+            emit(events, AgentEvent::Status("Sending the screen to the model".into()));
+            self.upload_frame(shot).await?
+        };
+        *last = Some((shot.jpeg.clone(), image.clone()));
+        Ok((image, inline))
+    }
+
     /// Upload a Serika Pilot screenshot from memory so a Serika model can see it.
     async fn upload_frame(&self, shot: &crate::computer::Shot) -> Result<String> {
         let Some(mut session) = self.secrets.load()? else {
@@ -845,6 +971,34 @@ impl Runtime {
         }
     }
 
+    /// One Pilot step's timing: to the desktop (the pill shows it) and, with
+    /// `SERIKA_PILOT_TIMING=1`, to stderr and the log.
+    fn report_step(&self, round: u32, tap: &StreamTap, local: &crate::computer::StepTiming, upload_ms: f64, inline: bool) {
+        let ms = |at: Option<std::time::Instant>| at.map(|t| (t - tap.started).as_secs_f64() * 1000.0);
+        let done = ms(*lock(&tap.done)).unwrap_or(0.0);
+        let value = serde_json::json!({
+            "round": round,
+            "stepMs": crate::computer::ms_since(tap.started).round(),
+            "modelFirstMs": ms(*lock(&tap.first_token)).map(f64::round),
+            "modelCallMs": ms(*lock(&tap.first_call)).unwrap_or(done).round(),
+            "modelDoneMs": done.round(),
+            "actionMs": local.action_ms.round(),
+            "settleMs": local.settle_ms.round(),
+            "captureMs": local.capture_ms.round(),
+            "encodeMs": local.encode_ms.round(),
+            "frames": local.frames,
+            "frameBytes": local.frame_bytes,
+            "uploadMs": upload_ms.round(),
+            "inline": inline,
+            "early": *lock(&tap.early_ran),
+        });
+        if crate::computer::timing_logged() {
+            eprintln!("[pilot timing] {value}");
+            tracing::info!(target: "pilot_timing", "{value}");
+        }
+        self.computer.emit_timing(value);
+    }
+
     async fn refresh_usage(&self, events: &EventSender) {
         let Ok(Some(session)) = self.secrets.load() else {
             return;
@@ -852,6 +1006,136 @@ impl Runtime {
         if let Ok(usage) = self.client.usage(&session.token).await {
             emit(events, AgentEvent::UsageUpdated(usage));
         }
+    }
+}
+
+/// `SERIKA_PILOT_INLINE=0` always uploads Pilot frames, even to a server that takes them inline.
+fn inline_frames_enabled() -> bool {
+    std::env::var("SERIKA_PILOT_INLINE").map(|v| v != "0").unwrap_or(true)
+}
+
+/// Older Pilot results in the history no longer have their screenshot (only the newest frame
+/// is ever sent), so their "screenshot is attached" lines would mislead, and the long
+/// coordinate preamble repeats in every one. A result is rewritten once, when it moves into
+/// the history, and stays the same after that, so a cached prompt prefix stays valid.
+pub(crate) fn trim_pilot_history(history: &mut [ChatTurn]) {
+    for turn in history.iter_mut() {
+        if turn.role != "user" || !turn.content.starts_with("Tool results:") || !turn.content.contains("Screenshot ") {
+            continue;
+        }
+        turn.content = trim_pilot_result(&turn.content);
+    }
+}
+
+fn trim_pilot_result(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("(The ") && trimmed.ends_with("screenshot is attached to this message.)") {
+            continue;
+        }
+        let mut line = line.to_string();
+        if let Some(at) = line.find("Screenshot ") {
+            if let Some(rel) = line[at..].find(": x and y in every computer tool are pixels in this image.") {
+                let size = line[at + "Screenshot ".len()..at + rel].to_string();
+                let end = at + rel + ": x and y in every computer tool are pixels in this image.".len();
+                line.replace_range(at..end, &format!("(Screenshot {size}, no longer attached.)"));
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Watches a reply while it streams: when the first token came, when the first tool call was
+/// complete, and (when `early` is set) Serika Pilot calls that are complete before the reply
+/// ends, which start at once instead of waiting for the rest of the reply.
+pub(crate) struct StreamTap {
+    started: std::time::Instant,
+    first_token: std::sync::Mutex<Option<std::time::Instant>>,
+    first_call: std::sync::Mutex<Option<std::time::Instant>>,
+    done: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Everything that streamed, so calls that already ran survive a stream that dies.
+    text: std::sync::Mutex<String>,
+    native: std::sync::Mutex<Vec<protocol::ToolCall>>,
+    detector: std::sync::Mutex<protocol::SettledCalls>,
+    early: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<protocol::ToolCall>>>,
+    /// A call that is not Pilot's came first: the rest of the reply waits for its end, in order.
+    blocked: std::sync::atomic::AtomicBool,
+    /// Calls handed over to run early.
+    early_ran: std::sync::Mutex<usize>,
+}
+
+impl StreamTap {
+    pub(crate) fn new(early: Option<tokio::sync::mpsc::UnboundedSender<protocol::ToolCall>>) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            first_token: Default::default(),
+            first_call: Default::default(),
+            done: Default::default(),
+            text: Default::default(),
+            native: Default::default(),
+            detector: Default::default(),
+            early: std::sync::Mutex::new(early),
+            blocked: Default::default(),
+            early_ran: Default::default(),
+        }
+    }
+
+    fn token(&self) {
+        lock(&self.first_token).get_or_insert_with(std::time::Instant::now);
+    }
+
+    pub(crate) fn raw(&self, text: &str) {
+        self.token();
+        lock(&self.text).push_str(text);
+        let settled = lock(&self.detector).feed(text);
+        for call in settled {
+            self.offer(call);
+        }
+    }
+
+    pub(crate) fn native(&self, calls: &[protocol::ToolCall]) {
+        self.token();
+        lock(&self.native).extend(calls.iter().cloned());
+        for call in calls {
+            self.offer(call.clone());
+        }
+    }
+
+    fn offer(&self, call: protocol::ToolCall) {
+        use std::sync::atomic::Ordering;
+        lock(&self.first_call).get_or_insert_with(std::time::Instant::now);
+        if self.blocked.load(Ordering::Relaxed) {
+            return;
+        }
+        if call.name.is_empty() || !crate::computer::is_tool(&call.name) {
+            self.blocked.store(true, Ordering::Relaxed);
+            return;
+        }
+        if let Some(tx) = lock(&self.early).as_ref() {
+            if tx.send(call).is_ok() {
+                *lock(&self.early_ran) += 1;
+            }
+        }
+    }
+
+    /// The reply ended: nothing more runs early.
+    pub(crate) fn close(&self) {
+        lock(&self.done).get_or_insert_with(std::time::Instant::now);
+        lock(&self.early).take();
+    }
+
+    fn streamed(&self) -> (String, Vec<protocol::ToolCall>) {
+        (lock(&self.text).clone(), lock(&self.native).clone())
     }
 }
 
@@ -1335,6 +1619,345 @@ mod tests {
         assert!(stored.iter().all(|m| m.attachments.is_none()));
         // The run ended, so Pilot let go of the computer.
         assert!(!runtime.computer.is_armed());
+    }
+
+    /// Runs a scripted Pilot task against a loopback model server and returns every step's
+    /// timing event. Input is dry (every wait happens, nothing is sent), the screen is
+    /// captured in memory, and the "uploads" go to 127.0.0.1 only.
+    async fn pilot_bench(advertise_inline: bool, script: Vec<&'static str>) -> Vec<serde_json::Value> {
+        let script = Arc::new(script);
+        let chats = Arc::new(AtomicUsize::new(0));
+        let seen = chats.clone();
+        let headers: &'static str = if advertise_inline { "X-Serika-Features: inline-images\r\n" } else { "" };
+        let (base, _task) = crate::testsupport::spawn_with_headers(headers, move |request| {
+            if request.path.ends_with("/api/chat/usage") {
+                return crate::testsupport::Response { status: 200, content_type: "application/json", body: "{}".into() };
+            }
+            if request.path.ends_with("/api/chat/attachments") {
+                return crate::testsupport::Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: r#"{"url":"https://cdn.example/screen.jpg"}"#.into(),
+                };
+            }
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let content = script.get(n).copied().unwrap_or("Done.");
+            crate::testsupport::Response {
+                status: 200,
+                content_type: "text/event-stream",
+                body: format!("data: {{\"content\":{}}}\n\ndata: [DONE]\n\n", serde_json::to_string(content).unwrap()),
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(dir.path().join("home")).unwrap();
+        let mut config = crate::config::Config::default();
+        config.api_base_url = base.clone();
+        config.accounts_base_url = base;
+        config.model = Some("google/gemini-3-flash".into());
+        let secrets = Arc::new(MemoryStore::new());
+        secrets
+            .save(&StoredSession {
+                token: "t".into(),
+                refresh_token: "r".into(),
+                user_id: "u".into(),
+                username: "noa".into(),
+                email: "noa@example.com".into(),
+                is_premium: false,
+            })
+            .unwrap();
+        let runtime = Arc::new(Runtime::open_with(RuntimeOptions { paths, config, secrets }).unwrap());
+        runtime.computer.set_dry_input(true);
+        runtime.computer.set_excluded(true);
+        let timings = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (answer, sink) = (runtime.clone(), timings.clone());
+        runtime.computer.set_listener(Arc::new(move |event: serde_json::Value| {
+            if event["kind"] == "approval" {
+                let id = event["id"].as_str().unwrap_or("").to_string();
+                let hub = answer.clone();
+                std::thread::spawn(move || hub.approvals.resolve(&id, true));
+            }
+            if event["kind"] == "timing" {
+                sink.lock().unwrap().push(event);
+            }
+        }));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = runtime
+            .run_task(TaskRequest {
+                project: dir.path().to_path_buf(),
+                prompt: "Pilot benchmark".into(),
+                session_id: None,
+                model: None,
+                permission: Some(PermissionMode::Standard),
+                yes: true,
+                events: tx,
+                cancel: CancellationToken::new(),
+                attachments: Vec::new(),
+                computer: true,
+            })
+            .await
+            .unwrap();
+        assert!(outcome.finished, "{}", outcome.summary);
+        let out = timings.lock().unwrap().clone();
+        out
+    }
+
+    fn bench_summary(label: &str, steps: &[serde_json::Value]) {
+        let keys = ["stepMs", "modelDoneMs", "actionMs", "settleMs", "captureMs", "encodeMs", "uploadMs", "frames", "frameBytes"];
+        println!("\n== {label}: {} steps (round 1, with the one-time consent wait, left out of the mean) ==", steps.len());
+        for step in steps {
+            println!("{step}");
+        }
+        let rest: Vec<&serde_json::Value> = steps.iter().skip(1).collect();
+        if rest.is_empty() {
+            return;
+        }
+        let mean = |key: &str| rest.iter().map(|s| s[key].as_f64().unwrap_or(0.0)).sum::<f64>() / rest.len() as f64;
+        let line: Vec<String> = keys.iter().map(|k| format!("{k}={:.0}", mean(k))).collect();
+        println!("mean of steps 2..: {}", line.join(" "));
+    }
+
+    /// The scripted task: look, then click, type, press Enter, scroll and hover, one per reply.
+    const BENCH_ONE_PER_REPLY: &[&str] = &[
+        "<tool name=\"computer_screenshot\">\n</tool>",
+        "<tool name=\"computer_click\">\n<x>300</x>\n<y>300</y>\n<label>Search box</label>\n</tool>",
+        "<tool name=\"computer_type\">\n<text>hello world</text>\n<label>Search box</label>\n</tool>",
+        "<tool name=\"computer_key\">\n<keys>enter</keys>\n</tool>",
+        "<tool name=\"computer_scroll\">\n<x>600</x>\n<y>400</y>\n<dy>3</dy>\n</tool>",
+        "<tool name=\"computer_move\">\n<x>900</x>\n<y>500</y>\n<label>Menu</label>\n</tool>",
+        "Done.",
+    ];
+
+    /// Timing benchmark for one Pilot step, model latency excluded (loopback server).
+    /// `cargo test -p serika-runtime --lib pilot_step_timing_bench -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn pilot_step_timing_bench() {
+        let steps = pilot_bench(false, BENCH_ONE_PER_REPLY.to_vec()).await;
+        bench_summary("one action per reply, upload path", &steps);
+        let steps = pilot_bench(true, BENCH_ONE_PER_REPLY.to_vec()).await;
+        bench_summary("one action per reply, inline images advertised", &steps);
+        let batched = vec![
+            BENCH_ONE_PER_REPLY[0],
+            "<tool name=\"computer_click\">\n<x>300</x>\n<y>300</y>\n<label>Search box</label>\n</tool>\n<tool name=\"computer_type\">\n<text>hello world</text>\n</tool>\n<tool name=\"computer_key\">\n<keys>enter</keys>\n</tool>",
+            "Done.",
+        ];
+        let steps = pilot_bench(true, batched).await;
+        bench_summary("click + type + Enter in one reply, inline", &steps);
+    }
+
+    /// Live: the real model latency Pilot waits on, with the signed-in session. Two uploads of
+    /// a synthetic 1440x900 frame (never the screen), then two tiny chats with a fast model:
+    /// one with the frame, one without. With `SERIKA_PROBE_MODEL` to pick the model.
+    /// `cargo test --release -p serika-runtime --lib live_api_latency_probe -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_api_latency_probe() {
+        use crate::credentials::KeyringStore;
+        let paths = AppPaths::resolve().unwrap();
+        let mut config = crate::config::Config::load_or_create(&paths).unwrap();
+        config.apply_env_overrides();
+        let store = KeyringStore;
+        let Some(mut session) = store.load().unwrap() else {
+            println!("not signed in; skipped");
+            return;
+        };
+        let client = crate::client::SerikaClient::new(&config.api_base_url, &config.accounts_base_url).unwrap();
+        let wanted = std::env::var("SERIKA_PROBE_MODEL").unwrap_or_else(|_| "google/gemini-2.5-flash-lite".into());
+        let catalog = client.models().await.unwrap();
+        let model = if catalog.find(&wanted).is_some() {
+            wanted
+        } else {
+            let flash: Vec<String> = catalog.all().map(|m| m.id.clone()).filter(|id| id.contains("flash")).collect();
+            println!("{wanted} is not in the catalog; flash models: {flash:?}");
+            flash.first().cloned().expect("a flash model")
+        };
+        // A synthetic "screen": light background, a title bar, gray rows of "text", a big blue box.
+        let (w, h) = (1440u32, 900u32);
+        let mut rgb = vec![245u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 3) as usize;
+                let px: [u8; 3] = if y < 40 {
+                    [40, 44, 52]
+                } else if (500..900).contains(&x) && (200..600).contains(&y) {
+                    [30, 90, 220]
+                } else if y % 28 < 10 && x % 180 < 150 && x > 60 && (x * 7 + y * 13) % 11 < 8 {
+                    [120, 120, 128]
+                } else {
+                    [245, 245, 247]
+                };
+                rgb[i..i + 3].copy_from_slice(&px);
+            }
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 72)
+            .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        println!("model {model}; synthetic frame {} KB", jpeg.len() / 1024);
+        let mut url = String::new();
+        for i in 0..2 {
+            let t = std::time::Instant::now();
+            let result = match client.upload_image_bytes(&session.token, "screen.jpg", jpeg.clone()).await {
+                Err(Error::Auth(_)) => {
+                    session = refresh_session(&client, session.clone()).await.unwrap();
+                    store.save(&session).unwrap();
+                    client.upload_image_bytes(&session.token, "screen.jpg", jpeg.clone()).await
+                }
+                other => other,
+            };
+            url = result.unwrap();
+            println!("upload {i}: {:.0} ms", crate::computer::ms_since(t));
+        }
+        println!("server features after upload: inline-images = {:?}", client.supports(crate::client::FEATURE_INLINE_IMAGES));
+        for (label, images) in [("with the frame", vec![url.clone()]), ("text only", Vec::new())] {
+            let t = std::time::Instant::now();
+            let first = std::sync::Mutex::new(None::<f64>);
+            let reply = client
+                .chat_with_hooks(
+                    &session.token,
+                    &model,
+                    "Answer in one word: what colour is the big box in the image? If there is no image, answer OK.",
+                    &[],
+                    &images,
+                    &[],
+                    true,
+                    &CancellationToken::new(),
+                    |_| {},
+                    |_| {},
+                    |_| {
+                        first.lock().unwrap().get_or_insert(crate::computer::ms_since(t));
+                    },
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            println!(
+                "chat {label}: first token {:.0} ms, done {:.0} ms, reply {:?}",
+                first.lock().unwrap().unwrap_or(-1.0),
+                crate::computer::ms_since(t),
+                reply.text.trim()
+            );
+        }
+    }
+
+    #[test]
+    fn old_pilot_results_lose_their_stale_screenshot_lines() {
+        let result = "Tool results:\n[computer_click] ok\nClicked at (10, 20). Screenshot 1280x720: x and y in every computer tool are pixels in this image. Mouse pointer at (10, 20).\n(The 1280x720 screenshot is attached to this message.)\n\n";
+        let mut history = vec![
+            ChatTurn { role: "user".into(), content: result.into(), attachments: Vec::new() },
+            ChatTurn { role: "assistant".into(), content: "Screenshot 1280x720: x and y in every computer tool are pixels in this image.".into(), attachments: Vec::new() },
+        ];
+        trim_pilot_history(&mut history);
+        let trimmed = &history[0].content;
+        assert!(!trimmed.contains("is attached"), "{trimmed}");
+        assert!(trimmed.contains("Clicked at (10, 20). (Screenshot 1280x720, no longer attached.) Mouse pointer"), "{trimmed}");
+        assert!(trimmed.ends_with("\n\n"));
+        // Only tool results are touched, and a second pass changes nothing (stable prefix).
+        assert!(history[1].content.contains("x and y in every"));
+        let once = history[0].content.clone();
+        trim_pilot_history(&mut history);
+        assert_eq!(history[0].content, once);
+    }
+
+    #[test]
+    fn the_tap_hands_over_pilot_calls_in_order_until_another_tool_comes() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tap = StreamTap::new(Some(tx));
+        tap.raw("<tool name=\"computer_click\">\n<x>1</x>\n<y>2</y>\n</tool>\n<tool name=\"computer_type\">\n<text>a</text>\n");
+        assert_eq!(rx.try_recv().unwrap().name, "computer_click");
+        assert!(rx.try_recv().is_err(), "the type call is not complete yet");
+        tap.raw("</tool>\n<tool name=\"read_file\">\n<path>a</path>\n</tool>\n<tool name=\"computer_key\">\n<keys>enter</keys>\n</tool>");
+        assert_eq!(rx.try_recv().unwrap().name, "computer_type");
+        // read_file is not Pilot's: it and everything after it wait for the end of the reply.
+        assert!(rx.try_recv().is_err());
+        tap.close();
+        assert!(lock(&tap.first_call).is_some() && lock(&tap.first_token).is_some());
+        assert_eq!(*lock(&tap.early_ran), 2);
+    }
+
+    /// A Pilot call runs while the rest of the reply is still streaming: the overlay_clear
+    /// event comes before the server finishes the reply.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pilot_call_runs_before_the_reply_ends() {
+        let started = std::time::Instant::now();
+        let ends = Arc::new(std::sync::Mutex::new(None::<std::time::Duration>));
+        let chats = Arc::new(AtomicUsize::new(0));
+        let (seen, ended) = (chats.clone(), ends.clone());
+        let (base, _task) = crate::testsupport::spawn_streaming("", move |request| {
+            use crate::testsupport::Chunk;
+            if request.path.ends_with("/api/chat/usage") {
+                return (200, "application/json", vec![Chunk { delay_ms: 0, body: "{}".into() }]);
+            }
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                let call = serde_json::to_string("<tool name=\"overlay_clear\">\n</tool>\nAnd some more words after it.").unwrap();
+                return (200, "text/event-stream", vec![
+                    Chunk { delay_ms: 0, body: format!("data: {{\"content\":{call}}}\n\n") },
+                    Chunk { delay_ms: 1800, body: "data: [DONE]\n\n".into() },
+                ]);
+            }
+            *ended.lock().unwrap() = Some(started.elapsed());
+            (200, "text/event-stream", vec![Chunk { delay_ms: 0, body: "data: {\"content\":\"Done.\"}\n\ndata: [DONE]\n\n".into() }])
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(dir.path().join("home")).unwrap();
+        let mut config = crate::config::Config::default();
+        config.api_base_url = base.clone();
+        config.accounts_base_url = base;
+        config.model = Some("google/gemini-3-flash".into());
+        let secrets = Arc::new(MemoryStore::new());
+        secrets
+            .save(&StoredSession {
+                token: "t".into(),
+                refresh_token: "r".into(),
+                user_id: "u".into(),
+                username: "noa".into(),
+                email: "noa@example.com".into(),
+                is_premium: false,
+            })
+            .unwrap();
+        let runtime = Arc::new(Runtime::open_with(RuntimeOptions { paths, config, secrets }).unwrap());
+        runtime.computer.set_dry_input(true);
+        let cleared = Arc::new(std::sync::Mutex::new(None::<std::time::Duration>));
+        let (answer, first_clear) = (runtime.clone(), cleared.clone());
+        runtime.computer.set_listener(Arc::new(move |event: serde_json::Value| {
+            if event["kind"] == "approval" {
+                let id = event["id"].as_str().unwrap_or("").to_string();
+                let hub = answer.clone();
+                std::thread::spawn(move || hub.approvals.resolve(&id, true));
+            }
+            if event["kind"] == "overlayClear" {
+                first_clear.lock().unwrap().get_or_insert(started.elapsed());
+            }
+        }));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = runtime
+            .run_task(TaskRequest {
+                project: dir.path().to_path_buf(),
+                prompt: "clear the drawing".into(),
+                session_id: None,
+                model: None,
+                permission: Some(PermissionMode::Standard),
+                yes: true,
+                events: tx,
+                cancel: CancellationToken::new(),
+                attachments: Vec::new(),
+                computer: true,
+            })
+            .await
+            .unwrap();
+        assert!(outcome.finished, "{}", outcome.summary);
+        assert_eq!(chats.load(Ordering::SeqCst), 2, "the call ran once, and its result went back once");
+        let cleared = cleared.lock().unwrap().expect("overlay_clear ran");
+        let reply_end = ends.lock().unwrap().expect("second request");
+        assert!(cleared + std::time::Duration::from_millis(500) < reply_end, "ran at {cleared:?}, reply ended at {reply_end:?}");
+        // The result is stored once.
+        let stored = runtime.sessions.messages(&outcome.session_id).unwrap();
+        let results: Vec<_> = stored.iter().filter(|m| m.content.starts_with("Tool results:")).collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].content.matches("[overlay_clear]").count(), 1, "{}", results[0].content);
     }
 
     #[test]

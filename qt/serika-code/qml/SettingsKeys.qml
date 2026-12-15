@@ -12,7 +12,8 @@ ColumnLayout {
             { label: t("KeySend", "Send message"), keys: [ipc.ui.sendKey === "ctrlenter" ? "Ctrl" : "Enter", ipc.ui.sendKey === "ctrlenter" ? "Enter" : ""] },
             { label: t("KeyNewline", "New line"), keys: [ipc.ui.sendKey === "ctrlenter" ? "Enter" : "Shift", ipc.ui.sendKey === "ctrlenter" ? "" : "Enter"] },
             { label: t("KeyNewChat", "New chat"), keys: ["Ctrl", "K"] },
-            { label: t("KeyNewChat2", "New chat (alternative)"), keys: ["Ctrl", "N"] }
+            { label: t("KeyNewChat2", "New chat (alternative)"), keys: ["Ctrl", "N"] },
+            { label: t("KeyVoice", "Talk: hold to speak, tap to keep listening"), keys: voice.pttLabel.length > 0 ? voice.pttLabel.split(/[+ ]/) : [t("Off", "Off")] }
         ] },
         { title: t("KeysPanels", "Panels"), rows: [
             { label: t("KeySidebar", "Show or hide the sidebar"), keys: ["Ctrl", "Shift", "S"] },

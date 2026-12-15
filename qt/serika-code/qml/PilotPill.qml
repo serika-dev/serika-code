@@ -27,7 +27,9 @@ Window {
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint
     transientParent: null
     title: "Serika Pilot"
-    visible: pilot.showing
+    // Also up for voice alone: game mode, or an instant command that just fired.
+    readonly property bool voiceOnly: !pilot.showing && voice.hud
+    visible: pilot.showing || voice.hud
     onVisibleChanged: {
         if (visible) pilot.prepareWindow(pill, false)
         else { typing = false; showSpeed = false }
@@ -44,7 +46,20 @@ Window {
             if (px > pill.x - margin && px < pill.x + pill.width + margin && py > pill.y - margin && py < pill.y + pill.height + margin)
                 pill.atBottom = !pill.atBottom
         }
-        function onStateChanged() { if (!pilot.armed) pill.atBottom = false }
+        function onStateChanged() { if (!pilot.armed) { pill.atBottom = false; pill.stepTime = "" } }
+    }
+
+    // How long the last step took (Pilot's timing events), shown small and dim under the status.
+    property string stepTime: ""
+    Connections {
+        target: ipc
+        function onPilotEvent(event) {
+            if (event.kind !== "timing") return
+            pill.stepTime = pill.tr("PilotStepTime", "step {s} s · model {m} s", {
+                s: ((event.stepMs || 0) / 1000).toFixed(1),
+                m: ((event.modelDoneMs || 0) / 1000).toFixed(1)
+            })
+        }
     }
 
     // Seconds until Allow can be pressed, so a review is read rather than clicked through.
@@ -140,7 +155,8 @@ Window {
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: pilot.paused ? pill.tr("PilotYouHaveControl", "You have control")
+                        text: pill.voiceOnly ? (voice.gameMode ? pill.tr("VoiceGameMode", "Game mode") : pill.tr("VoiceCommands", "Voice commands"))
+                              : pilot.paused ? pill.tr("PilotYouHaveControl", "You have control")
                               : pill.asking ? pill.tr("PilotWaitingForYou", "Waiting for you")
                               : (pilot.status.length > 0 ? pilot.status : pill.tr("PilotWorking", "Working…"))
                         elide: Text.ElideRight
@@ -149,8 +165,26 @@ Window {
                         font.pixelSize: 15
                         font.weight: Font.Medium
                     }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: pill.stepTime.length > 0 && pilot.armed
+                        text: pill.stepTime
+                        elide: Text.ElideRight
+                        color: pill.inkDim
+                        font.family: Theme.sans
+                        font.pixelSize: 11
+                    }
+                }
+                // Voice: talk to Pilot (redirect it, or say "stop").
+                PillIcon {
+                    icon: "mic"
+                    tip: voice.listening ? pill.tr("VoiceStop", "Stop listening") : pill.tr("VoiceTalk", "Talk")
+                    on: voice.listening
+                    visible: pilot.armed || voice.listening || voice.hud
+                    onClicked: voice.toggle()
                 }
                 PillIcon {
+                    visible: !pill.voiceOnly
                     icon: "sliders"
                     tip: pill.tr("PilotMouseSpeed", "Mouse speed")
                     on: pill.showSpeed
@@ -192,6 +226,61 @@ Window {
                 color: pilot.paused ? "#fbbf24" : Qt.lighter(Theme.accent, 1.35)
                 font.family: Theme.sans
                 font.pixelSize: 13
+            }
+
+            // ---- Voice: level, what is being said, and the last instant command ---------------
+            RowLayout {
+                id: voiceRow
+                Layout.fillWidth: true
+                visible: voice.listening || voice.hud
+                spacing: 10
+                VoiceMeter {
+                    level: voice.level
+                    active: voice.speaking && voice.listening
+                    color: Qt.lighter(Theme.accent, 1.3)
+                    barHeight: 18
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: voice.loading ? pill.tr("VoiceLoading", "Loading the voice model…")
+                          : voice.partial.length > 0 ? voice.partial
+                          : voice.listening ? (voice.gameMode ? pill.tr("VoiceSayCommand", "Say a command: “right”, “jump”, “stop”…")
+                                                              : pill.tr("VoicePilotHint", "Listening: talk to redirect Pilot, “stop” stops it"))
+                          : ""
+                    elide: Text.ElideLeft
+                    color: voice.partial.length > 0 ? pill.ink : pill.inkDim
+                    font.family: Theme.sans
+                    font.pixelSize: 13
+                    font.italic: voice.speaking
+                }
+                // The last instant command, e.g. "→ Right", flashes when it fires.
+                Rectangle {
+                    id: instantChip
+                    visible: voice.instantLabel.length > 0 && voice.hud
+                    implicitWidth: instantText.implicitWidth + 18
+                    implicitHeight: 26
+                    radius: 13
+                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.30)
+                    border.width: 1
+                    border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7)
+                    Text {
+                        id: instantText
+                        anchors.centerIn: parent
+                        text: voice.instantLabel
+                        color: "white"
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                    }
+                    SequentialAnimation {
+                        id: instantFlash
+                        NumberAnimation { target: instantChip; property: "scale"; from: 1.18; to: 1; duration: 220; easing.type: Easing.OutBack }
+                    }
+                    Connections {
+                        target: voice
+                        function onInstantChanged() { if (voice.hud) instantFlash.restart() }
+                    }
+                }
             }
 
             // ---- Mouse speed -----------------------------------------------------------------

@@ -18,6 +18,58 @@ pub struct Response {
 pub async fn spawn(
     handler: impl Fn(Request) -> Response + Send + Sync + 'static,
 ) -> (String, tokio::task::JoinHandle<()>) {
+    spawn_with_headers("", handler).await
+}
+
+/// One piece of a streamed reply: wait `delay_ms`, then write `body`.
+pub struct Chunk {
+    pub delay_ms: u64,
+    pub body: String,
+}
+
+/// A server whose answers are written in timed pieces (an SSE reply that streams), with
+/// `extra_headers` (`"name: value\r\n"` lines) on every answer.
+pub async fn spawn_streaming(
+    extra_headers: &'static str,
+    handler: impl Fn(Request) -> (u16, &'static str, Vec<Chunk>) + Send + Sync + 'static,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handler = Arc::new(handler);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                if let Ok(request) = read_request(&mut socket).await {
+                    let (status, content_type, chunks) = handler(request);
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\n{extra_headers}Connection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    for chunk in chunks {
+                        if chunk.delay_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(chunk.delay_ms)).await;
+                        }
+                        if socket.write_all(chunk.body.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = socket.flush().await;
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), task)
+}
+
+/// `spawn`, with `extra_headers` (`"name: value\r\n"` lines) on every answer.
+pub async fn spawn_with_headers(
+    extra_headers: &'static str,
+    handler: impl Fn(Request) -> Response + Send + Sync + 'static,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let handler = Arc::new(handler);
@@ -37,7 +89,7 @@ pub async fn spawn(
                         _ => "Error",
                     };
                     let header = format!(
-                        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
                         response.status,
                         response.content_type,
                         response.body.len()
@@ -63,7 +115,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> std::io::Result<Req
         if let Some(index) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
             break Some(index + 4);
         }
-        if buf.len() > 2_000_000 {
+        if buf.len() > 8_000_000 {
             break None;
         }
     };

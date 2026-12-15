@@ -67,6 +67,8 @@ qt_add_executable(serika-code
     src/ipcclient.h
     src/pilot.cpp
     src/pilot.h
+    src/voice.cpp
+    src/voice.h
     src/turnmodel.cpp
     src/turnmodel.h
     src/windowchrome.cpp

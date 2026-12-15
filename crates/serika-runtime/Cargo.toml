@@ -31,6 +31,14 @@ base64 = "0.22"
 # Serika Pilot (computer control): mouse and keyboard input, and JPEG frames for the model.
 enigo = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Voice control (voice.rs): microphone capture, and the local speech engine (sherpa-onnx), which
+# is downloaded on first use and loaded at run time, so nothing here compiles C++. bzip2 uses
+# its pure-Rust backend by default.
+cpal = "0.18"
+libloading = "0.8"
+bzip2 = "0.6"
+tar = "0.4"
+sha2 = "0.11"
 
 # Screen capture for Serika Pilot. Linux captures through x11rb (below) instead: xcap needs
 # PipeWire development files there.

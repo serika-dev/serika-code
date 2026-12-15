@@ -18,7 +18,7 @@
 //! - The desktop app draws the glow, click rings, annotations and the control pill from the
 //!   events this host sends ([`ComputerHost::set_listener`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,15 +29,16 @@ use tokio_util::sync::CancellationToken;
 use crate::events::ApprovalHub;
 use crate::permissions::{gate, ActionKind, Gate, PermissionMode};
 
-/// Longest side of the screenshot the model sees.
-pub const MAX_SIDE: u32 = 1440;
+/// Longest side of the screenshot the model sees. 1280 keeps text legible on common screens
+/// (computer_zoom reads small print) and is ~20% fewer bytes and model tokens than 1440.
+pub const MAX_SIDE: u32 = 1280;
 /// Esc, then Esc again within this window, stops Pilot.
 pub const ESC_WINDOW: Duration = Duration::from_millis(800);
 /// How long `computer_confirm` keeps its Allow button disabled, so it is read, not reflexed.
 pub const CONFIRM_DELAY_MS: u64 = 3000;
 /// The longest an action waits for the user to hand control back.
 const RESUME_WAIT: Duration = Duration::from_secs(90);
-const JPEG_QUALITY: u8 = 72;
+const JPEG_QUALITY: u8 = 65;
 
 /// Tools of this family, in the order they are documented.
 pub const TOOL_NAMES: &[&str] = &[
@@ -189,45 +190,176 @@ pub fn downscale_rgb(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8>
         let b = ((i + 1) * src / dst).max(a + 1).min(src);
         (a, b)
     };
-    // Horizontal pass into u32 sums per row, then vertical.
-    let mut rows = vec![0u32; sh * dw * 3];
-    let mut counts_x = vec![0u32; dw];
-    for (ox, count) in counts_x.iter_mut().enumerate() {
-        let (a, b) = span(ox, sw, dw);
-        *count = (b - a) as u32;
-    }
-    for y in 0..sh {
-        let src = &rgba[y * sw * 4..(y + 1) * sw * 4];
-        let dst = &mut rows[y * dw * 3..(y + 1) * dw * 3];
-        for ox in 0..dw {
-            let (a, b) = span(ox, sw, dw);
-            let (mut r, mut g, mut bl) = (0u32, 0u32, 0u32);
-            for px in src[a * 4..b * 4].chunks_exact(4) {
-                r += px[0] as u32;
-                g += px[1] as u32;
-                bl += px[2] as u32;
-            }
-            dst[ox * 3] = r;
-            dst[ox * 3 + 1] = g;
-            dst[ox * 3 + 2] = bl;
-        }
-    }
+    let spans_x: Vec<(usize, usize)> = (0..dw).map(|ox| span(ox, sw, dw)).collect();
+    // Each output row: sum its source rows into `acc` one after another (memory in order),
+    // then divide. Same result as summing columns, several times faster.
     let mut out = vec![0u8; dw * dh * 3];
+    let mut acc = vec![0u32; dw * 3];
     for oy in 0..dh {
         let (a, b) = span(oy, sh, dh);
-        let n_y = (b - a) as u32;
-        for ox in 0..dw {
-            let n = n_y * counts_x[ox];
-            for c in 0..3 {
-                let mut sum = 0u32;
-                for y in a..b {
-                    sum += rows[y * dw * 3 + ox * 3 + c];
+        acc.fill(0);
+        for y in a..b {
+            let src = &rgba[y * sw * 4..(y + 1) * sw * 4];
+            for (ox, &(xa, xb)) in spans_x.iter().enumerate() {
+                let (mut r, mut g, mut bl) = (0u32, 0u32, 0u32);
+                for px in src[xa * 4..xb * 4].chunks_exact(4) {
+                    r += px[0] as u32;
+                    g += px[1] as u32;
+                    bl += px[2] as u32;
                 }
-                out[(oy * dw + ox) * 3 + c] = ((sum + n / 2) / n.max(1)) as u8;
+                acc[ox * 3] += r;
+                acc[ox * 3 + 1] += g;
+                acc[ox * 3 + 2] += bl;
+            }
+        }
+        let n_y = (b - a) as u32;
+        let row = &mut out[oy * dw * 3..(oy + 1) * dw * 3];
+        for (ox, &(xa, xb)) in spans_x.iter().enumerate() {
+            let n = (n_y * (xb - xa) as u32).max(1);
+            for c in 0..3 {
+                row[ox * 3 + c] = ((acc[ox * 3 + c] + n / 2) / n) as u8;
             }
         }
     }
     out
+}
+
+/// Two raw RGBA frames show the same screen, give or take a blinking caret or a spinner:
+/// sampled every 4th pixel each way, at most 0.02% of the samples (and at least 4) differ by
+/// more than a little in any channel.
+pub fn frames_match(a: &[u8], b: &[u8], w: u32, h: u32) -> bool {
+    sample_diff(a, b, w, h).is_some_and(|d| d.differ <= d.allowed())
+}
+
+/// How two raw RGBA frames differ, sampled every 4th pixel each way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampleDiff {
+    pub samples: usize,
+    pub differ: usize,
+    /// The box the differing samples lie in, in pixels: (x0, y0, x1, y1).
+    pub bounds: Option<(u32, u32, u32, u32)>,
+}
+
+impl SampleDiff {
+    /// Differences small enough to call the frames the same (a caret, a tiny spinner).
+    pub fn allowed(&self) -> usize {
+        (self.samples / 5000).max(4)
+    }
+}
+
+/// None when the frames cannot be compared (another size).
+pub fn sample_diff(a: &[u8], b: &[u8], w: u32, h: u32) -> Option<SampleDiff> {
+    if a.len() != b.len() || a.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let (mut samples, mut differ) = (0usize, 0usize);
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    for y in (0..h).step_by(4) {
+        let row = (y * w * 4) as usize;
+        for x in (0..w).step_by(4) {
+            let i = row + (x * 4) as usize;
+            samples += 1;
+            if (0..3).any(|c| a[i + c].abs_diff(b[i + c]) > 24) {
+                differ += 1;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    Some(SampleDiff { samples, differ, bounds: (differ > 0).then_some((x0, y0, x1, y1)) })
+}
+
+/// The screen has settled: nothing (much) changed between the last two looks, or only the
+/// same area keeps changing look after look (a video, a terminal printing, a clock), which no
+/// amount of waiting would settle.
+pub fn settled(previous: Option<&SampleDiff>, now: &SampleDiff) -> bool {
+    if now.differ <= now.allowed() {
+        return true;
+    }
+    let (Some(before), Some(now_box)) = (previous.and_then(|p| p.bounds), now.bounds) else {
+        return false;
+    };
+    let grow = 24;
+    let inside = |inner: (u32, u32, u32, u32), outer: (u32, u32, u32, u32)| {
+        inner.0 + grow >= outer.0 && inner.1 + grow >= outer.1 && inner.2 <= outer.2 + grow && inner.3 <= outer.3 + grow
+    };
+    inside(now_box, before) && inside(before, now_box)
+}
+
+/// Where two model-size RGB frames differ: the bounding box (x0, y0, x1, y1) and how many
+/// pixels changed. None when nothing did.
+pub fn changed_region(a: &[u8], b: &[u8], w: u32, h: u32) -> Option<((u32, u32, u32, u32), usize)> {
+    if a.len() != b.len() || a.len() < (w as usize) * (h as usize) * 3 {
+        return Some(((0, 0, w.saturating_sub(1), h.saturating_sub(1)), (w * h) as usize));
+    }
+    let (mut x0, mut y0, mut x1, mut y1, mut count) = (u32::MAX, u32::MAX, 0u32, 0u32, 0usize);
+    for y in 0..h {
+        let row = (y * w * 3) as usize;
+        for x in 0..w {
+            let i = row + (x * 3) as usize;
+            if (0..3).any(|c| a[i + c].abs_diff(b[i + c]) > 24) {
+                count += 1;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    (count > 0).then_some(((x0, y0, x1, y1), count))
+}
+
+/// What the model is told about how the screen changed since the frame it saw last.
+pub fn change_note(region: Option<((u32, u32, u32, u32), usize)>, w: u32, h: u32) -> String {
+    match region {
+        None => " Nothing on the screen changed since your previous screenshot.".into(),
+        Some(((x0, y0, x1, y1), _)) => {
+            let area = (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64;
+            if area * 10 >= (w as u64 * h as u64) * 6 {
+                " Most of the screen changed since your previous screenshot.".into()
+            } else {
+                format!(" Changed since your previous screenshot: the area from ({x0}, {y0}) to ({x1}, {y1}).")
+            }
+        }
+    }
+}
+
+/// How long the screen gets to react to an action: at least `min`, at most `max` while
+/// it keeps changing; `fixed` when every look must hide the overlay (no adaptive polling).
+#[derive(Debug, Clone, Copy)]
+struct Settle {
+    since: Instant,
+    min: Duration,
+    max: Duration,
+    fixed: Duration,
+}
+
+impl Settle {
+    fn after(name: &str) -> Self {
+        let (min, max, fixed) = match name {
+            "computer_click" | "computer_key" | "computer_type" => (120, 700, 450),
+            "computer_scroll" | "computer_drag" => (100, 500, 350),
+            _ => (60, 300, 150),
+        };
+        Settle {
+            since: Instant::now(),
+            min: Duration::from_millis(min),
+            max: Duration::from_millis(max),
+            fixed: Duration::from_millis(fixed),
+        }
+    }
+}
+
+/// A raw capture of the display Pilot works on.
+struct RawFrame {
+    display: Display,
+    index: usize,
+    count: usize,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
 }
 
 fn crop_rgba(rgba: &[u8], w: u32, x: u32, y: u32, cw: u32, ch: u32) -> Vec<u8> {
@@ -240,8 +372,12 @@ fn crop_rgba(rgba: &[u8], w: u32, x: u32, y: u32, cw: u32, ch: u32) -> Vec<u8> {
 }
 
 fn encode_jpeg(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    encode_jpeg_q(rgb, w, h, JPEG_QUALITY)
+}
+
+fn encode_jpeg_q(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(rgb.len() / 8);
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
     encoder
         .encode(rgb, w, h, image::ExtendedColorType::Rgb8)
         .map_err(|err| format!("could not encode the screenshot: {err}"))?;
@@ -262,6 +398,47 @@ impl Shot {
     }
 }
 
+/// Where one Pilot step's local time went, in milliseconds. Model time is measured by the
+/// agent loop; this is the part the computer host owns.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StepTiming {
+    /// Grabbing the raw frame (includes hiding the overlay when it cannot be excluded).
+    pub capture_ms: f64,
+    /// Downscaling and JPEG-encoding it.
+    pub encode_ms: f64,
+    /// Performing the input, cursor animation included.
+    pub action_ms: f64,
+    /// Waiting for the screen to react before looking at it.
+    pub settle_ms: f64,
+    /// Bytes of the last frame.
+    pub frame_bytes: usize,
+    /// Frames captured.
+    pub frames: u32,
+}
+
+impl StepTiming {
+    pub fn add(&mut self, other: &StepTiming) {
+        self.capture_ms += other.capture_ms;
+        self.encode_ms += other.encode_ms;
+        self.action_ms += other.action_ms;
+        self.settle_ms += other.settle_ms;
+        self.frames += other.frames;
+        if other.frame_bytes > 0 {
+            self.frame_bytes = other.frame_bytes;
+        }
+    }
+}
+
+/// Milliseconds since `start`, as a float.
+pub fn ms_since(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// `SERIKA_PILOT_TIMING=1` logs every step's timing to stderr and the log file.
+pub fn timing_logged() -> bool {
+    std::env::var("SERIKA_PILOT_TIMING").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+}
+
 impl std::fmt::Debug for Shot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Shot({}x{}, {} bytes)", self.width, self.height, self.jpeg.len())
@@ -277,8 +454,8 @@ pub fn move_path(from: (i32, i32), to: (i32, i32), speed: f64) -> (Vec<(i32, i32
     if distance < 1.0 {
         return (vec![to], Duration::ZERO);
     }
-    let pixels_per_second = 1800.0 * speed.clamp(0.2, 4.0);
-    let seconds = (distance / pixels_per_second).clamp(0.06, 1.2);
+    let pixels_per_second = 3200.0 * speed.clamp(0.2, 4.0);
+    let seconds = (distance / pixels_per_second).clamp(0.04, 0.45);
     let steps = ((seconds * 1000.0 / 8.0).round() as usize).max(2);
     let mut points = Vec::with_capacity(steps);
     for i in 1..=steps {
@@ -719,6 +896,9 @@ struct Arm {
     acted: bool,
     /// Approvals on screen: the user's mouse is expected then, so it is not a takeover.
     asking: u32,
+    /// Batch mode (the Serika agent loop): actions return no screenshot; the loop takes one
+    /// fresh frame after the last call of a reply ([`ComputerHost::fresh_frame`]).
+    defer: bool,
     status: String,
     stopped: Option<String>,
 }
@@ -734,18 +914,39 @@ struct State {
     /// The latest screenshot, for the Serika agent loop to attach.
     frame: Option<Shot>,
     notes: Vec<String>,
+    /// Local time spent since the agent loop last took it.
+    timing: StepTiming,
+    /// The displays, listed at most every few seconds (listing them costs ~20 ms).
+    displays: Option<(Instant, Vec<Display>)>,
+    /// The last action's screen may still be changing: the next look waits for it to settle.
+    pending: Option<Settle>,
+    /// The last frame the model was given (model-size RGB), to tell it what changed since.
+    last_seen: Option<(u32, u32, Vec<u8>)>,
 }
 
 struct Inner {
     state: Mutex<State>,
     listener: Mutex<Option<Listener>>,
     resume: tokio::sync::Notify,
-    /// Pilot is sending input right now (polling watchers ignore the cursor meanwhile).
-    injecting: AtomicBool,
+    /// Pilot is sending input right now (polling watchers ignore the cursor meanwhile). A count,
+    /// so an instant voice command and a Pilot action can overlap.
+    injecting: AtomicU32,
+    /// Polling watchers also ignore the cursor until this time ([`now_ms`]), so the last
+    /// instant input lands before they look again, without the caller waiting for it.
+    quiet_until_ms: AtomicU64,
+    /// The input instant voice commands go through, made on first use and kept.
+    instant_input: Mutex<Option<InstantDevice>>,
+    /// Keys instant() pressed and has not released yet, with an id each (for timed holds).
+    held: Mutex<Vec<(u64, KeyCombo)>>,
+    next_hold: AtomicU64,
+    /// Microseconds from the last instant() call to its first input reaching the system.
+    instant_latency_us: AtomicU64,
     /// Where Pilot last put the cursor.
     expected: Mutex<Option<(i32, i32)>>,
     watch: Mutex<Option<sys::WatchHandle>>,
     next_arm: AtomicU64,
+    /// Tests and benchmarks: perform every step's waits but send no input at all.
+    dry_input: AtomicBool,
 }
 
 /// Shared by the runtime, the agent loop, the MCP server and the desktop bridge.
@@ -809,13 +1010,23 @@ impl ComputerHost {
                     display: None,
                     frame: None,
                     notes: Vec::new(),
+                    timing: StepTiming::default(),
+                    displays: None,
+                    pending: None,
+                    last_seen: None,
                 }),
                 listener: Mutex::new(None),
                 resume: tokio::sync::Notify::new(),
-                injecting: AtomicBool::new(false),
+                injecting: AtomicU32::new(0),
+                quiet_until_ms: AtomicU64::new(0),
+                instant_input: Mutex::new(None),
+                held: Mutex::new(Vec::new()),
+                next_hold: AtomicU64::new(1),
+                instant_latency_us: AtomicU64::new(0),
                 expected: Mutex::new(None),
                 watch: Mutex::new(None),
                 next_arm: AtomicU64::new(1),
+                dry_input: AtomicBool::new(false),
             }),
         }
     }
@@ -861,6 +1072,51 @@ impl ComputerHost {
         self.state().frame.take()
     }
 
+    /// Batch mode for the arm in force: actions return no screenshot, and the agent loop takes
+    /// one with [`Self::fresh_frame`] after the last call of each reply.
+    pub fn set_deferred_frames(&self, on: bool) {
+        if let Some(arm) = self.state().arm.as_mut() {
+            arm.defer = on;
+        }
+    }
+
+    /// The screen for the model after a reply's calls ran (batch mode). Waits for the last
+    /// action's screen to settle and captures it; a screenshot or zoom taken meanwhile comes
+    /// back as it is (its text already went with that tool's result). None when nothing ran
+    /// that needs a new look. The text says where the screenshot's pixels are.
+    pub async fn fresh_frame(&self, cancel: &CancellationToken) -> Result<Option<(Shot, String)>, String> {
+        let pending = self.state().pending.take();
+        if let Some(settle) = pending {
+            if !self.is_armed() {
+                return Ok(None);
+            }
+            let raw = match self.settled_raw(settle, cancel).await {
+                Ok(raw) => raw,
+                Err(Stop::Cancelled) => return Err("cancelled".into()),
+                Err(Stop::Message(text)) => return Err(text),
+            };
+            let (shot, info) = self.finish(raw).await.map_err(|err| match err {
+                Stop::Cancelled => "cancelled".to_string(),
+                Stop::Message(text) => text,
+            })?;
+            self.state().frame = None;
+            return Ok(Some((shot, info)));
+        }
+        Ok(self.state().frame.take().map(|shot| (shot, String::new())))
+    }
+
+    /// The local time spent since the last call, then zero.
+    pub fn take_timing(&self) -> StepTiming {
+        std::mem::take(&mut self.state().timing)
+    }
+
+    /// Send a timing event to the desktop (the Pilot pill shows the step time).
+    pub fn emit_timing(&self, value: Value) {
+        let mut value = value;
+        value["kind"] = json!("timing");
+        self.emit(value);
+    }
+
     /// Let a chat's run control the computer until the guard is dropped.
     pub fn arm(&self, mode: PermissionMode, cancel: CancellationToken, label: &str) -> Result<ArmGuard, String> {
         let id = self.inner.next_arm.fetch_add(1, Ordering::Relaxed);
@@ -880,6 +1136,7 @@ impl ComputerHost {
                 paused: None,
                 acted: false,
                 asking: 0,
+                defer: false,
                 status: String::new(),
                 stopped: None,
             });
@@ -887,6 +1144,9 @@ impl ComputerHost {
             state.display = None;
             state.frame = None;
             state.notes.clear();
+            state.pending = None;
+            state.last_seen = None;
+            state.displays = None;
         }
         self.emit_state();
         Ok(ArmGuard { host: self.clone(), id })
@@ -902,6 +1162,8 @@ impl ComputerHost {
             state.geom = None;
             state.frame = None;
             state.notes.clear();
+            state.pending = None;
+            state.last_seen = None;
         }
         self.stop_watch();
         self.inner.resume.notify_waiters();
@@ -919,6 +1181,7 @@ impl ComputerHost {
             arm.cancel.clone()
         };
         cancel.cancel();
+        self.release_held();
         self.inner.resume.notify_waiters();
         self.stop_watch();
         self.emit(json!({"kind": "stopped", "reason": reason}));
@@ -958,6 +1221,7 @@ impl ComputerHost {
     }
 
     pub fn shutdown(&self) {
+        self.release_held();
         let id = self.state().arm.as_ref().map(|a| a.id);
         if let Some(id) = id {
             self.stop("Serika is closing");
@@ -1230,6 +1494,7 @@ impl ComputerHost {
                     _ = cancel.cancelled() => return Err(Stop::Cancelled),
                     _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
                 }
+                self.state().pending = None;
                 let shot = self.capture(cancel).await?;
                 Ok(self.with_shot(&format!("Waited {ms} ms."), shot))
             }
@@ -1265,8 +1530,20 @@ impl ComputerHost {
         }
     }
 
+    /// The displays, from a list at most 3 s old.
+    fn displays(&self) -> Result<Vec<Display>, String> {
+        if let Some((at, list)) = self.state().displays.as_ref() {
+            if at.elapsed() < Duration::from_secs(3) {
+                return Ok(list.clone());
+            }
+        }
+        let list = sys::displays()?;
+        self.state().displays = Some((Instant::now(), list.clone()));
+        Ok(list)
+    }
+
     fn pick_display(&self, number: usize) -> Result<(), Stop> {
-        let displays = sys::displays()?;
+        let displays = self.displays()?;
         let display = displays
             .get(number.saturating_sub(1))
             .ok_or_else(|| format!("there is no display {number}; this computer has {}", displays.len()))?;
@@ -1279,7 +1556,7 @@ impl ComputerHost {
     /// The display Pilot works on: the one the model picked, else the one under the cursor
     /// when Pilot started, else the primary one.
     fn current_display(&self) -> Result<(Display, usize, usize), Stop> {
-        let displays = sys::displays()?;
+        let displays = self.displays()?;
         if displays.is_empty() {
             return Err(Stop::Message("no display found to capture".into()));
         }
@@ -1293,7 +1570,7 @@ impl ComputerHost {
         Ok((displays[index].clone(), index, displays.len()))
     }
 
-    async fn capture_raw(&self, cancel: &CancellationToken) -> Result<(Display, usize, usize, u32, u32, Vec<u8>), Stop> {
+    async fn capture_raw(&self, cancel: &CancellationToken) -> Result<RawFrame, Stop> {
         let (display, index, count) = self.current_display()?;
         let excluded = self.state().excluded;
         if !excluded {
@@ -1309,22 +1586,110 @@ impl ComputerHost {
         if cancel.is_cancelled() {
             return Err(Stop::Cancelled);
         }
-        let (w, h, rgba) = raw.map_err(|err| err.to_string())??;
+        let (w, h, rgba) = match raw.map_err(|err| err.to_string())? {
+            Ok(frame) => frame,
+            Err(err) => {
+                // The display may have gone: list them again next time.
+                self.state().displays = None;
+                return Err(Stop::Message(err));
+            }
+        };
         if rgba.len() < (w as usize) * (h as usize) * 4 {
             return Err(Stop::Message("the screen capture came back incomplete".into()));
         }
-        Ok((display, index, count, w, h, rgba))
+        Ok(RawFrame { display, index, count, w, h, rgba })
+    }
+
+    /// Wait for the screen to react to an action, then return the last raw frame: at least
+    /// `min`, then until two looks in a row match, at most `max`. When the overlay cannot be
+    /// kept out of captures, every look would flash it, so that waits a fixed time instead.
+    async fn settled_raw(&self, settle: Settle, cancel: &CancellationToken) -> Result<RawFrame, Stop> {
+        let started = Instant::now();
+        let excluded = self.state().excluded;
+        let first_look = settle.since + if excluded { settle.min } else { settle.fixed };
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(Stop::Cancelled),
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(first_look)) => {}
+        }
+        let mut looked = Instant::now();
+        let mut frame = self.capture_raw(cancel).await?;
+        let mut last_capture = looked.elapsed();
+        if excluded {
+            let mut last_diff: Option<SampleDiff> = None;
+            while settle.since.elapsed() < settle.max {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(Stop::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+                looked = Instant::now();
+                let next = self.capture_raw(cancel).await?;
+                last_capture = looked.elapsed();
+                let diff = if next.w == frame.w && next.h == frame.h {
+                    sample_diff(&frame.rgba, &next.rgba, next.w, next.h)
+                } else {
+                    None
+                };
+                frame = next;
+                match diff {
+                    Some(diff) if settled(last_diff.as_ref(), &diff) => break,
+                    Some(diff) => last_diff = Some(diff),
+                    None => last_diff = None,
+                }
+            }
+        }
+        let mut state = self.state();
+        state.timing.settle_ms += (started.elapsed() - last_capture).as_secs_f64() * 1000.0;
+        state.timing.capture_ms += last_capture.as_secs_f64() * 1000.0;
+        Ok(frame)
+    }
+
+    /// Before an action or a look: let the previous action's screen settle (batch mode).
+    async fn settle_pending(&self, cancel: &CancellationToken) -> Result<Option<RawFrame>, Stop> {
+        let pending = self.state().pending.take();
+        match pending {
+            Some(settle) => Ok(Some(self.settled_raw(settle, cancel).await?)),
+            None => Ok(None),
+        }
     }
 
     async fn capture(&self, cancel: &CancellationToken) -> Result<(Shot, String), Stop> {
-        let (display, index, count, w, h, rgba) = self.capture_raw(cancel).await?;
+        // A screen still reacting to the last action is waited for first.
+        let raw = match self.settle_pending(cancel).await? {
+            Some(raw) => raw,
+            None => {
+                let started = Instant::now();
+                let raw = self.capture_raw(cancel).await?;
+                self.state().timing.capture_ms += ms_since(started);
+                raw
+            }
+        };
+        self.finish(raw).await
+    }
+
+    /// Downscale and encode a raw frame for the model, and say how it maps onto the display
+    /// and what changed since the frame the model saw before.
+    async fn finish(&self, raw: RawFrame) -> Result<(Shot, String), Stop> {
+        let RawFrame { display, index, count, w, h, rgba } = raw;
+        let encoding = Instant::now();
         let (mw, mh) = model_size(w, h, MAX_SIDE);
-        let shot = tokio::task::spawn_blocking(move || -> Result<Shot, String> {
+        let previous = self.state().last_seen.take();
+        let (shot, rgb, change) = tokio::task::spawn_blocking(move || -> Result<(Shot, Vec<u8>, String), String> {
             let rgb = downscale_rgb(&rgba, w, h, mw, mh);
-            Ok(Shot { jpeg: encode_jpeg(&rgb, mw, mh)?, width: mw, height: mh })
+            let change = match &previous {
+                Some((pw, ph, prev)) if *pw == mw && *ph == mh => change_note(changed_region(prev, &rgb, mw, mh), mw, mh),
+                _ => String::new(),
+            };
+            Ok((Shot { jpeg: encode_jpeg(&rgb, mw, mh)?, width: mw, height: mh }, rgb, change))
         })
         .await
         .map_err(|err| err.to_string())??;
+        {
+            let mut state = self.state();
+            state.timing.encode_ms += ms_since(encoding);
+            state.timing.frame_bytes = shot.jpeg.len();
+            state.timing.frames += 1;
+            state.last_seen = Some((mw, mh, rgb));
+        }
         let geom = Geom { display: display.clone(), model_w: mw, model_h: mh };
         let cursor = sys::cursor()
             .filter(|(x, y)| display.contains(*x, *y))
@@ -1340,7 +1705,7 @@ impl ComputerHost {
             String::new()
         };
         let info = format!(
-            "Screenshot {mw}x{mh}: x and y in every computer tool are pixels in this image.{multi}{cursor}{window}"
+            "Screenshot {mw}x{mh}: x and y in every computer tool are pixels in this image.{multi}{cursor}{window}{change}"
         );
         self.state().geom = Some(geom);
         self.emit(json!({"kind": "display", "display": display.json(index, count)}));
@@ -1363,7 +1728,10 @@ impl ComputerHost {
             return Ok(Outcome::fail("the zoom region must be at least 4x4"));
         }
         self.set_status("Taking a closer look");
-        let (_display, _i, _n, sw, sh, rgba) = self.capture_raw(cancel).await?;
+        let RawFrame { w: sw, h: sh, rgba, .. } = match self.settle_pending(cancel).await? {
+            Some(raw) => raw,
+            None => self.capture_raw(cancel).await?,
+        };
         let sx = |v: f64| ((v / geom.model_w as f64) * sw as f64).clamp(0.0, sw as f64);
         let sy = |v: f64| ((v / geom.model_h as f64) * sh as f64).clamp(0.0, sh as f64);
         let (x0, y0, x1, y1) = (sx(x) as u32, sy(y) as u32, sx(x + w).ceil() as u32, sy(y + h).ceil() as u32);
@@ -1427,6 +1795,19 @@ impl ComputerHost {
     }
 
     async fn act(&self, name: &str, args: &Value, label: &str, cancel: &CancellationToken) -> Result<Outcome, Stop> {
+        // An earlier action of this reply may still be changing the screen (a menu opening):
+        // let it settle before the next input lands. A shorter wait than before a look: the
+        // model already chose where to click, and typing after a click needs no wait at all.
+        let pending = self.state().pending.take();
+        if let Some(settle) = pending {
+            let light = Settle {
+                min: settle.min.min(Duration::from_millis(80)),
+                max: settle.max.min(Duration::from_millis(350)),
+                fixed: settle.fixed.min(Duration::from_millis(250)),
+                ..settle
+            };
+            self.settled_raw(light, cancel).await?;
+        }
         let geom = self.geometry(cancel).await?;
         let speed = self.state().speed;
         let point = |kx: &str, ky: &str| -> Result<Option<(f64, f64)>, String> {
@@ -1532,21 +1913,27 @@ impl ComputerHost {
             }
             other => return Ok(Outcome::fail(format!("unknown tool \"{other}\""))),
         };
-        if let Some(arm) = self.state().arm.as_mut() {
-            arm.acted = true;
+        // A dry run sends nothing, so the user's own mouse is never a "takeover" of it.
+        if !self.inner.dry_input.load(Ordering::Relaxed) {
+            if let Some(arm) = self.state().arm.as_mut() {
+                arm.acted = true;
+            }
         }
         let summary = plan.summary(&geom);
         let inner = self.inner.clone();
         let token = cancel.clone();
+        let acting = Instant::now();
         let result = tokio::task::spawn_blocking(move || perform(&inner, plan, speed, &token))
             .await
             .map_err(|err| err.to_string())?;
+        self.state().timing.action_ms += ms_since(acting);
         if cancel.is_cancelled() {
             return Err(Stop::Cancelled);
         }
         match result {
             Ok(()) => {}
             Err(ActError::Interrupted) => {
+                self.state().pending = None;
                 let reason = self.state().arm.as_ref().and_then(|a| a.paused.clone()).unwrap_or_else(|| "You took over".into());
                 // The screen as the user left it, so the model knows where things stand.
                 let shot = self.capture(cancel).await.ok();
@@ -1560,23 +1947,34 @@ impl ComputerHost {
             }
             Err(ActError::Failed(message)) => return Ok(Outcome::fail(message)),
         }
-        // Let the screen react before looking at it.
-        let settle = match name {
-            "computer_click" | "computer_key" | "computer_type" => 450,
-            "computer_scroll" | "computer_drag" => 350,
-            _ => 150,
+        // Let the screen react before looking at it. In batch mode the look waits for the
+        // next action, or for the agent loop's frame after the last call.
+        let settle = Settle::after(name);
+        let deferred = {
+            let mut state = self.state();
+            let deferred = state.arm.as_ref().map(|a| a.defer).unwrap_or(false);
+            if deferred {
+                state.pending = Some(settle);
+                state.frame = None;
+            }
+            deferred
         };
-        tokio::select! {
-            _ = cancel.cancelled() => return Err(Stop::Cancelled),
-            _ = tokio::time::sleep(Duration::from_millis(settle)) => {}
+        if deferred {
+            return Ok(Outcome { text: format!("{summary}."), ok: true, shot: None });
         }
-        let shot = self.capture(cancel).await?;
+        let raw = self.settled_raw(settle, cancel).await?;
+        let shot = self.finish(raw).await?;
         Ok(self.with_shot(&format!("{summary}."), shot))
     }
 }
 
 #[cfg(test)]
 impl ComputerHost {
+    /// Benchmarks: every wait of every action happens, but no input is sent.
+    pub(crate) fn set_dry_input(&self, dry: bool) {
+        self.inner.dry_input.store(dry, Ordering::Relaxed);
+    }
+
     /// Tests skip the consent prompt and start the watcher as a granted consent does.
     pub(crate) fn grant_for_test(&self, display: Option<String>) {
         {
@@ -1752,7 +2150,7 @@ struct Injecting<'a>(&'a Inner);
 
 impl<'a> Injecting<'a> {
     fn new(inner: &'a Inner) -> Self {
-        inner.injecting.store(true, Ordering::SeqCst);
+        inner.injecting.fetch_add(1, Ordering::SeqCst);
         Self(inner)
     }
 }
@@ -1761,8 +2159,21 @@ impl Drop for Injecting<'_> {
     fn drop(&mut self) {
         // Polling watchers read the cursor again only after Pilot's events have landed.
         std::thread::sleep(Duration::from_millis(30));
-        self.0.injecting.store(false, Ordering::SeqCst);
+        self.0.injecting.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Milliseconds on a clock that only goes forward, for [`Inner::quiet_until_ms`].
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// True while Pilot's (or an instant command's) input may still be arriving. The macOS and
+/// X11 pollers use it; Windows tells injected input apart by its flag instead.
+#[cfg_attr(windows, allow(dead_code))]
+fn input_in_flight(inner: &Inner) -> bool {
+    inner.injecting.load(Ordering::SeqCst) > 0 || now_ms() < inner.quiet_until_ms.load(Ordering::SeqCst)
 }
 
 fn glide(inner: &Inner, input: &mut sys::Input, to: (i32, i32), speed: f64, cancel: &CancellationToken) -> Result<(), ActError> {
@@ -1784,8 +2195,8 @@ fn glide(inner: &Inner, input: &mut sys::Input, to: (i32, i32), speed: f64, canc
 
 fn perform(inner: &Arc<Inner>, action: Action, speed: f64, cancel: &CancellationToken) -> Result<(), ActError> {
     let _injecting = Injecting::new(inner);
-    let mut input = sys::Input::new()?;
-    let dwell = Duration::from_millis((140.0 / speed.clamp(0.25, 3.0)) as u64);
+    let mut input = if inner.dry_input.load(Ordering::Relaxed) { sys::Input::dry() } else { sys::Input::new()? };
+    let dwell = Duration::from_millis((70.0 / speed.clamp(0.25, 3.0)) as u64);
     match action {
         Action::Click { to, button, count } => {
             glide(inner, &mut input, to, speed, cancel)?;
@@ -1797,7 +2208,7 @@ fn perform(inner: &Arc<Inner>, action: Action, speed: f64, cancel: &Cancellation
             for i in 0..count {
                 input.click(button)?;
                 if i + 1 < count {
-                    std::thread::sleep(Duration::from_millis(70));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
         }
@@ -1816,12 +2227,12 @@ fn perform(inner: &Arc<Inner>, action: Action, speed: f64, cancel: &Cancellation
                 glide(inner, &mut input, at, speed, cancel)?;
                 std::thread::sleep(dwell);
                 input.click(Button::Left)?;
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(90));
             }
             // In short pieces, so a takeover stops it within a few characters.
             let chars: Vec<char> = text.chars().collect();
-            let per_chunk = Duration::from_millis((35.0 / speed.clamp(0.25, 3.0)) as u64);
-            for chunk in chars.chunks(6) {
+            let per_chunk = Duration::from_millis((20.0 / speed.clamp(0.25, 3.0)) as u64);
+            for chunk in chars.chunks(10) {
                 if interrupted(inner, cancel) {
                     return Err(ActError::Interrupted);
                 }
@@ -1836,7 +2247,7 @@ fn perform(inner: &Arc<Inner>, action: Action, speed: f64, cancel: &Cancellation
                     return Err(ActError::Interrupted);
                 }
                 input.combo(&combo)?;
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(35));
             }
         }
         Action::Scroll { at, dx, dy } => {
@@ -1852,7 +2263,7 @@ fn perform(inner: &Arc<Inner>, action: Action, speed: f64, cancel: &Cancellation
                 let sy = if (i as i32) < dy.abs() { dy.signum() } else { 0 };
                 let sx = if (i as i32) < dx.abs() { dx.signum() } else { 0 };
                 input.scroll(sx, sy)?;
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(15));
             }
         }
     }
@@ -1863,6 +2274,224 @@ fn perform(inner: &Arc<Inner>, action: Action, speed: f64, cancel: &Cancellation
 }
 
 // ---------------------------------------------------------------------------------------------
+// Instant input (voice commands): no model, no animation, no screenshot
+// ---------------------------------------------------------------------------------------------
+
+/// One input for [`ComputerHost::instant`].
+#[derive(Debug, Clone, Copy)]
+pub enum InstantInput<'a> {
+    /// Press the modifiers and the key, and leave them down (until KeyUp or release_held).
+    KeyDown(&'a KeyCombo),
+    /// Release the key and then the modifiers.
+    KeyUp(&'a KeyCombo),
+    /// Press and release, holding the key for [`TAP_HOLD`] so games that poll see it.
+    Tap(&'a KeyCombo),
+    /// Click at the current cursor, without moving it. `button` is "left", "right" or "middle".
+    Click { button: &'a str, count: u8 },
+    /// Scroll at the current cursor, in lines; positive dy is down, positive dx is right.
+    Scroll { dx: i32, dy: i32 },
+    /// Type text into the focused window.
+    Text(&'a str),
+}
+
+/// How long a Tap holds its key. Games that poll the keyboard once a frame (16-33 ms) miss a
+/// press that is released in the same instant.
+pub const TAP_HOLD: Duration = Duration::from_millis(30);
+
+impl KeyCombo {
+    /// "ctrl+s", "w", "shift", "alt+f4", "space": see [`parse_combo`].
+    pub fn parse(text: &str) -> Result<Self, String> {
+        parse_combo(text)
+    }
+
+    pub fn new(modifiers: Vec<Modifier>, key: KeyName) -> Self {
+        Self { modifiers, key }
+    }
+}
+
+/// The input device instant() keeps, made on first use. Windows sends keys as hardware scan
+/// codes itself (games reading DirectInput or raw input ignore virtual-key-only events) and
+/// uses enigo only for text.
+struct InstantDevice(sys::Input);
+
+// SAFETY: the device is only ever used behind `Inner::instant_input`'s mutex, one call at a
+// time. enigo's handles (an X11 connection, a CGEventSource, nothing on Windows) may be used
+// from any thread when access is serialized.
+unsafe impl Send for InstantDevice {}
+
+impl ComputerHost {
+    /// Fire input now, for voice commands: synchronous, no animation, no consent prompt, no
+    /// screenshot. Works whether or not Pilot is armed, but never while a chat in the
+    /// read-only permission mode holds Pilot. The takeover watcher sees it as Pilot's own
+    /// input (injected events on Windows; a quiet window for the macOS and X11 pollers), so it
+    /// never reads as "you took over", and an injected Esc never counts toward Esc Esc.
+    pub fn instant(&self, input: InstantInput) -> Result<(), String> {
+        if let Some(arm) = self.state().arm.as_ref() {
+            if arm.mode == PermissionMode::ReadOnly {
+                return Err("Pilot is in the read-only permission mode for this chat: it may look and point, but not press keys or click.".into());
+            }
+        }
+        let inner = &self.inner;
+        let dry = inner.dry_input.load(Ordering::Relaxed);
+        if !dry {
+            if let Some(problem) = sys::platform_problem(true) {
+                return Err(problem);
+            }
+        }
+        let started = Instant::now();
+        inner.injecting.fetch_add(1, Ordering::SeqCst);
+        let result = (|| -> Result<(), String> {
+            let mut first = true;
+            let mut mark = |inner: &Inner| {
+                if std::mem::take(&mut first) {
+                    inner.instant_latency_us.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            };
+            match input {
+                InstantInput::KeyDown(combo) => {
+                    self.key_event(combo, true, dry)?;
+                    mark(inner);
+                    let id = inner.next_hold.fetch_add(1, Ordering::Relaxed);
+                    inner.held.lock().unwrap_or_else(|e| e.into_inner()).push((id, combo.clone()));
+                }
+                InstantInput::KeyUp(combo) => {
+                    self.key_event(combo, false, dry)?;
+                    mark(inner);
+                    inner.held.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, held)| held != combo);
+                }
+                InstantInput::Tap(combo) => {
+                    self.key_event(combo, true, dry)?;
+                    mark(inner);
+                    std::thread::sleep(TAP_HOLD);
+                    self.key_event(combo, false, dry)?;
+                }
+                InstantInput::Click { button, count } => {
+                    let button = match button.to_ascii_lowercase().as_str() {
+                        "left" | "" => Button::Left,
+                        "right" => Button::Right,
+                        "middle" => Button::Middle,
+                        other => return Err(format!("unknown mouse button \"{other}\"; use left, right or middle")),
+                    };
+                    let count = count.clamp(1, 3) as u32;
+                    if !dry {
+                        #[cfg(windows)]
+                        sys::scan::click(button, count)?;
+                        #[cfg(not(windows))]
+                        self.with_device(|input| {
+                            for _ in 0..count {
+                                input.click(button)?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    mark(inner);
+                }
+                InstantInput::Scroll { dx, dy } => {
+                    let (dx, dy) = (dx.clamp(-50, 50), dy.clamp(-50, 50));
+                    if !dry && (dx != 0 || dy != 0) {
+                        #[cfg(windows)]
+                        sys::scan::scroll(dx, dy)?;
+                        #[cfg(not(windows))]
+                        self.with_device(|input| input.scroll(dx, dy))?;
+                    }
+                    mark(inner);
+                }
+                InstantInput::Text(text) => {
+                    if text.chars().count() > 5000 {
+                        return Err("type at most 5000 characters at a time".into());
+                    }
+                    if !dry && !text.is_empty() {
+                        self.with_device(|input| input.text(text))?;
+                    }
+                    mark(inner);
+                }
+            }
+            Ok(())
+        })();
+        // The pollers keep ignoring the cursor a little longer, so these events land first.
+        inner.quiet_until_ms.store(now_ms() + 40, Ordering::SeqCst);
+        inner.injecting.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    /// Hold a key for `hold`, then release it on its own (unless a KeyUp or release_held came
+    /// first). Returns as soon as the key is down.
+    pub fn instant_hold(&self, combo: &KeyCombo, hold: Duration) -> Result<(), String> {
+        self.instant(InstantInput::KeyDown(combo))?;
+        let id = self
+            .inner
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|(_, held)| held == combo)
+            .map(|(id, _)| *id);
+        let (Some(id), host, combo) = (id, self.clone(), combo.clone()) else { return Ok(()) };
+        std::thread::spawn(move || {
+            std::thread::sleep(hold.min(Duration::from_secs(30)));
+            let still = host.inner.held.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(held, _)| *held == id);
+            if still {
+                let _ = host.instant(InstantInput::KeyUp(&combo));
+            }
+        });
+        Ok(())
+    }
+
+    /// Release every key instant() left down (on "stop", voice off, Pilot stopping, and app exit).
+    pub fn release_held(&self) {
+        let held = std::mem::take(&mut *self.inner.held.lock().unwrap_or_else(|e| e.into_inner()));
+        let dry = self.inner.dry_input.load(Ordering::Relaxed);
+        for (_, combo) in held.iter().rev() {
+            let _ = self.key_event(combo, false, dry);
+        }
+    }
+
+    /// Keys instant() is holding down now.
+    pub fn held_keys(&self) -> Vec<KeyCombo> {
+        self.inner.held.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, c)| c.clone()).collect()
+    }
+
+    /// From the last instant() call to its first input reaching the system.
+    pub fn instant_latency(&self) -> Duration {
+        Duration::from_micros(self.inner.instant_latency_us.load(Ordering::Relaxed))
+    }
+
+    fn key_event(&self, combo: &KeyCombo, down: bool, dry: bool) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let inputs = sys::scan::combo_inputs(combo, down)?;
+            if dry {
+                return Ok(());
+            }
+            sys::scan::send(&inputs)
+        }
+        #[cfg(not(windows))]
+        {
+            if dry {
+                return Ok(());
+            }
+            self.with_device(|input| if down { input.key_down(combo) } else { input.key_up(combo) })
+        }
+    }
+
+    fn with_device<T>(&self, f: impl FnOnce(&mut sys::Input) -> Result<T, String>) -> Result<T, String> {
+        let mut slot = self.inner.instant_input.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(InstantDevice(sys::Input::new()?));
+        }
+        let device = slot.as_mut().expect("made above");
+        f(&mut device.0)
+    }
+}
+
+/// The executable name (file stem) of the window in front: "chrome", "Code", "eldenring".
+/// None when it cannot be told.
+pub fn foreground_process() -> Option<String> {
+    sys::foreground_process()
+}
+
+// ---------------------------------------------------------------------------------------------
 // Instructions and schemas
 // ---------------------------------------------------------------------------------------------
 
@@ -1870,7 +2499,8 @@ fn perform(inner: &Arc<Inner>, action: Action, speed: f64, cancel: &Cancellation
 pub fn instructions() -> &'static str {
     r#"## Serika Pilot: control the computer
 Computer control is ON for this chat: you can see the user's screen and use the mouse and keyboard, like a person at the desk. The user watches live (a glowing edge shows while you act) and can take over at any time.
-- Start with computer_screenshot. Every action returns a fresh screenshot of the screen as it is now. x and y are always pixels in the latest screenshot.
+- Start with computer_screenshot. After the actions of a reply run, you get one fresh screenshot of the screen as it is after the last one (with a note on what changed). x and y are always pixels in the latest screenshot you saw.
+- When you are sure of the next few steps, send them together in one reply (for example: click the search field, type the text, press Enter). They run in order, and each waits for the screen to settle. Look again before acting on anything you cannot see yet.
 - computer_click: <x>640</x> <y>412</y> <label>Save button</label>  (optional <button>right</button>, <count>2</count> for a double click)
 - computer_type: <text>hello</text>  (types into the focused field; add <x>/<y> to click the field first)
 - computer_key: <keys>ctrl+s</keys>  (enter, tab, esc, ctrl+a, alt+tab, cmd+space on macOS, win on Windows; <repeat>3</repeat>)
@@ -1883,7 +2513,7 @@ Rules:
 - Always give click/type a short <label> naming the target; the user sees it as "Clicking Save…".
 - Before you send or post a message (email, chat, comment), submit a form, buy or pay for anything, change account or security settings, or permanently delete files or data, call computer_confirm with one line saying exactly what will happen, and only continue if it is approved.
 - Never type passwords, card numbers or other secrets; ask the user to type them.
-- Work in small steps and check each screenshot before the next action. If something unexpected appears (a dialog, a login page), stop and describe it.
+- Check each screenshot before acting on it. If something unexpected appears (a dialog, a login page), stop and describe it.
 - If a result says the user took over or stopped Pilot, stop controlling the computer and end your turn with a short summary of where things stand.
 - When the task is done, answer in the chat as usual."#
 }
@@ -2008,7 +2638,8 @@ mod sys {
     /// Input through enigo; on Windows the cursor moves with SetCursorPos, which is exact on
     /// every display (enigo's absolute moves only cover the primary one).
     pub struct Input {
-        enigo: enigo::Enigo,
+        /// None for a dry run: every call succeeds and nothing is sent.
+        enigo: Option<enigo::Enigo>,
     }
 
     impl Input {
@@ -2022,13 +2653,17 @@ mod sys {
                 ..Default::default()
             };
             let enigo = enigo::Enigo::new(&settings).map_err(|err| format!("could not start mouse and keyboard input: {err}"))?;
-            Ok(Self { enigo })
+            Ok(Self { enigo: Some(enigo) })
+        }
+
+        pub fn dry() -> Self {
+            Self { enigo: None }
         }
 
         pub fn move_to(&mut self, x: i32, y: i32) -> Result<(), String> {
+            let Some(_enigo) = self.enigo.as_mut() else { return Ok(()) };
             #[cfg(windows)]
             {
-                let _ = &self.enigo;
                 // SAFETY: plain Win32 call with integer arguments.
                 if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) } == 0 {
                     return Err("could not move the mouse".into());
@@ -2038,7 +2673,7 @@ mod sys {
             #[cfg(not(windows))]
             {
                 use enigo::Mouse;
-                self.enigo
+                _enigo
                     .move_mouse(x, y, enigo::Coordinate::Abs)
                     .map_err(|err| format!("could not move the mouse: {err}"))
             }
@@ -2054,7 +2689,8 @@ mod sys {
 
         pub fn click(&mut self, button: Button) -> Result<(), String> {
             use enigo::Mouse;
-            self.enigo
+            let Some(enigo) = self.enigo.as_mut() else { return Ok(()) };
+            enigo
                 .button(Self::button(button), enigo::Direction::Click)
                 .map_err(|err| format!("could not click: {err}"))
         }
@@ -2062,23 +2698,26 @@ mod sys {
         pub fn press(&mut self, button: Button, down: bool) -> Result<(), String> {
             use enigo::Mouse;
             let direction = if down { enigo::Direction::Press } else { enigo::Direction::Release };
-            self.enigo.button(Self::button(button), direction).map_err(|err| format!("mouse button: {err}"))
+            let Some(enigo) = self.enigo.as_mut() else { return Ok(()) };
+            enigo.button(Self::button(button), direction).map_err(|err| format!("mouse button: {err}"))
         }
 
         pub fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), String> {
             use enigo::Mouse;
+            let Some(enigo) = self.enigo.as_mut() else { return Ok(()) };
             if dy != 0 {
-                self.enigo.scroll(dy, enigo::Axis::Vertical).map_err(|err| format!("could not scroll: {err}"))?;
+                enigo.scroll(dy, enigo::Axis::Vertical).map_err(|err| format!("could not scroll: {err}"))?;
             }
             if dx != 0 {
-                self.enigo.scroll(dx, enigo::Axis::Horizontal).map_err(|err| format!("could not scroll: {err}"))?;
+                enigo.scroll(dx, enigo::Axis::Horizontal).map_err(|err| format!("could not scroll: {err}"))?;
             }
             Ok(())
         }
 
         pub fn text(&mut self, text: &str) -> Result<(), String> {
             use enigo::Keyboard;
-            self.enigo.text(text).map_err(|err| format!("could not type: {err}"))
+            let Some(enigo) = self.enigo.as_mut() else { return Ok(()) };
+            enigo.text(text).map_err(|err| format!("could not type: {err}"))
         }
 
         pub fn combo(&mut self, combo: &KeyCombo) -> Result<(), String> {
@@ -2094,10 +2733,11 @@ mod sys {
                 })
                 .collect();
             let key = key_of(&combo.key)?;
+            let Some(kb) = self.enigo.as_mut() else { return Ok(()) };
             let mut pressed = Vec::new();
             let mut result = Ok(());
             for m in &modifiers {
-                if let Err(err) = self.enigo.key(*m, Direction::Press) {
+                if let Err(err) = kb.key(*m, Direction::Press) {
                     result = Err(format!("could not press a key: {err}"));
                     break;
                 }
@@ -2105,13 +2745,257 @@ mod sys {
             }
             if result.is_ok() {
                 if let Some(key) = key {
-                    result = self.enigo.key(key, Direction::Click).map_err(|err| format!("could not press a key: {err}"));
+                    result = kb.key(key, Direction::Click).map_err(|err| format!("could not press a key: {err}"));
                 }
             }
             for m in pressed.iter().rev() {
-                let _ = self.enigo.key(*m, Direction::Release);
+                let _ = kb.key(*m, Direction::Release);
             }
             result
+        }
+    }
+
+    impl Input {
+        /// Press the modifiers, then the key, and leave them down.
+        #[allow(dead_code)]
+        pub fn key_down(&mut self, combo: &KeyCombo) -> Result<(), String> {
+            self.key_direction(combo, true)
+        }
+
+        /// Release the key, then the modifiers.
+        #[allow(dead_code)]
+        pub fn key_up(&mut self, combo: &KeyCombo) -> Result<(), String> {
+            self.key_direction(combo, false)
+        }
+
+        #[allow(dead_code)]
+        fn key_direction(&mut self, combo: &KeyCombo, down: bool) -> Result<(), String> {
+            use enigo::{Direction, Key, Keyboard};
+            let key = key_of(&combo.key)?;
+            let Some(kb) = self.enigo.as_mut() else { return Ok(()) };
+            let modifiers: Vec<Key> = combo
+                .modifiers
+                .iter()
+                .map(|m| match m {
+                    Modifier::Ctrl => Key::Control,
+                    Modifier::Shift => Key::Shift,
+                    Modifier::Alt => Key::Alt,
+                    Modifier::Meta => Key::Meta,
+                })
+                .collect();
+            let fail = |err: enigo::InputError| format!("could not press a key: {err}");
+            if down {
+                for m in &modifiers {
+                    kb.key(*m, Direction::Press).map_err(fail)?;
+                }
+                if let Some(key) = key {
+                    kb.key(key, Direction::Press).map_err(fail)?;
+                }
+            } else {
+                if let Some(key) = key {
+                    kb.key(key, Direction::Release).map_err(fail)?;
+                }
+                for m in modifiers.iter().rev() {
+                    kb.key(*m, Direction::Release).map_err(fail)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Windows: keys as hardware scan codes, and mouse buttons and wheel at the cursor, each
+    /// in one SendInput call.
+    #[cfg(windows)]
+    pub mod scan {
+        use super::super::{Button, KeyCombo, KeyName, Modifier};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+        /// Marks Pilot's own events (dwExtraInfo), "SRKA".
+        const TAG: usize = 0x5352_4B41;
+
+        /// A key as SendInput takes it: a scan code (with its extended flag), or a virtual key
+        /// when the key has no scan code (media keys), or a UTF-16 unit for text.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Code {
+            Scan { code: u16, extended: bool },
+            Virtual(u16),
+            Unicode(u16),
+        }
+
+        /// Keys that share a scan code with the numpad and are told apart by the extended flag.
+        /// MapVirtualKeyW does not always report it (it gives the numpad code for arrows).
+        const EXTENDED: &[u16] = &[
+            VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_INSERT, VK_DELETE,
+            VK_RCONTROL, VK_RMENU, VK_LWIN, VK_RWIN, VK_APPS, VK_DIVIDE, VK_NUMLOCK, VK_SNAPSHOT,
+        ];
+
+        fn scan_of(vk: u16) -> Code {
+            // SAFETY: a pure table lookup.
+            let sc = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
+            if sc == 0 {
+                return Code::Virtual(vk);
+            }
+            Code::Scan { code: (sc & 0xff) as u16, extended: matches!(sc >> 8, 0xe0 | 0xe1) || EXTENDED.contains(&vk) }
+        }
+
+        pub fn modifier_code(m: Modifier) -> Code {
+            scan_of(match m {
+                Modifier::Ctrl => VK_LCONTROL,
+                Modifier::Shift => VK_LSHIFT,
+                Modifier::Alt => VK_LMENU,
+                Modifier::Meta => VK_LWIN,
+            })
+        }
+
+        /// The key's code, and the modifiers its character needs (Shift for "!").
+        pub fn key_code(key: &KeyName) -> Result<Option<(Code, Vec<Modifier>)>, String> {
+            let vk = match key {
+                KeyName::None => return Ok(None),
+                KeyName::Char(c) => {
+                    let mut units = [0u16; 2];
+                    let encoded = c.encode_utf16(&mut units);
+                    if encoded.len() != 1 {
+                        return Ok(Some((Code::Unicode(encoded[0]), Vec::new())));
+                    }
+                    // SAFETY: a pure table lookup.
+                    let both = unsafe { VkKeyScanW(units[0]) };
+                    if both == -1 {
+                        // Not on this keyboard layout: send the character itself.
+                        return Ok(Some((Code::Unicode(units[0]), Vec::new())));
+                    }
+                    let vk = (both as u16) & 0xff;
+                    let shift = ((both as u16) >> 8) & 0xff;
+                    let mut implied = Vec::new();
+                    if shift & 1 != 0 {
+                        implied.push(Modifier::Shift);
+                    }
+                    if shift & 2 != 0 {
+                        implied.push(Modifier::Ctrl);
+                    }
+                    if shift & 4 != 0 {
+                        implied.push(Modifier::Alt);
+                    }
+                    return Ok(Some((scan_of(vk), implied)));
+                }
+                KeyName::Enter => VK_RETURN,
+                KeyName::Tab => VK_TAB,
+                KeyName::Escape => VK_ESCAPE,
+                KeyName::Backspace => VK_BACK,
+                KeyName::Delete => VK_DELETE,
+                KeyName::Space => VK_SPACE,
+                KeyName::Home => VK_HOME,
+                KeyName::End => VK_END,
+                KeyName::PageUp => VK_PRIOR,
+                KeyName::PageDown => VK_NEXT,
+                KeyName::Up => VK_UP,
+                KeyName::Down => VK_DOWN,
+                KeyName::Left => VK_LEFT,
+                KeyName::Right => VK_RIGHT,
+                KeyName::Insert => VK_INSERT,
+                KeyName::CapsLock => VK_CAPITAL,
+                KeyName::PrintScreen => VK_SNAPSHOT,
+                KeyName::F(n) => VK_F1 + (*n as u16).clamp(1, 24) - 1,
+                // Media keys are read by virtual key, not by games: keep them virtual.
+                KeyName::VolumeUp => return Ok(Some((Code::Virtual(VK_VOLUME_UP), Vec::new()))),
+                KeyName::VolumeDown => return Ok(Some((Code::Virtual(VK_VOLUME_DOWN), Vec::new()))),
+                KeyName::VolumeMute => return Ok(Some((Code::Virtual(VK_VOLUME_MUTE), Vec::new()))),
+                KeyName::PlayPause => return Ok(Some((Code::Virtual(VK_MEDIA_PLAY_PAUSE), Vec::new()))),
+            };
+            Ok(Some((scan_of(vk), Vec::new())))
+        }
+
+        pub fn key_input(code: Code, down: bool) -> INPUT {
+            let up = if down { 0 } else { KEYEVENTF_KEYUP };
+            let (vk, scan, flags) = match code {
+                Code::Scan { code, extended } => {
+                    (0, code, KEYEVENTF_SCANCODE | up | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 })
+                }
+                Code::Virtual(vk) => (vk, 0, up),
+                Code::Unicode(unit) => (0, unit, KEYEVENTF_UNICODE | up),
+            };
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: TAG } },
+            }
+        }
+
+        /// Down: the modifiers in order, then the key. Up: the key, then the modifiers in
+        /// reverse. A character's own Shift joins the modifiers.
+        pub fn combo_codes(combo: &KeyCombo, down: bool) -> Result<Vec<Code>, String> {
+            let key = key_code(&combo.key)?;
+            let mut modifiers = combo.modifiers.clone();
+            if let Some((_, implied)) = &key {
+                for m in implied {
+                    if !modifiers.contains(m) {
+                        modifiers.push(*m);
+                    }
+                }
+            }
+            let mut codes: Vec<Code> = modifiers.iter().map(|m| modifier_code(*m)).collect();
+            if let Some((code, _)) = key {
+                codes.push(code);
+            }
+            if !down {
+                codes.reverse();
+            }
+            Ok(codes)
+        }
+
+        pub fn combo_inputs(combo: &KeyCombo, down: bool) -> Result<Vec<INPUT>, String> {
+            Ok(combo_codes(combo, down)?.into_iter().map(|code| key_input(code, down)).collect())
+        }
+
+        fn mouse_input(flags: u32, data: i32) -> INPUT {
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: TAG },
+                },
+            }
+        }
+
+        pub fn send(inputs: &[INPUT]) -> Result<(), String> {
+            if inputs.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: the slice outlives the call; its length and element size are passed.
+            let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+            if sent as usize != inputs.len() {
+                return Err("Windows did not take the input (a window running as administrator may be in front)".into());
+            }
+            Ok(())
+        }
+
+        pub fn click(button: Button, count: u32) -> Result<(), String> {
+            let (down, up) = match button {
+                Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            };
+            let mut inputs = Vec::new();
+            for _ in 0..count {
+                inputs.push(mouse_input(down, 0));
+                inputs.push(mouse_input(up, 0));
+            }
+            send(&inputs)
+        }
+
+        pub fn scroll(dx: i32, dy: i32) -> Result<(), String> {
+            let mut inputs = Vec::new();
+            if dy != 0 {
+                // A positive wheel delta scrolls up; positive dy means down.
+                inputs.push(mouse_input(MOUSEEVENTF_WHEEL, -dy * 120));
+            }
+            if dx != 0 {
+                inputs.push(mouse_input(MOUSEEVENTF_HWHEEL, dx * 120));
+            }
+            send(&inputs)
+        }
+
+        /// A mouse "move" by zero pixels: a real SendInput that changes nothing, for timing.
+        #[cfg(test)]
+        pub fn null_move() -> Result<(), String> {
+            send(&[mouse_input(MOUSEEVENTF_MOVE, 0)])
         }
     }
 
@@ -2213,6 +3097,38 @@ mod sys {
     }
 
     #[cfg(windows)]
+    pub fn foreground_process() -> Option<String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        // SAFETY: plain Win32 calls; the handle is closed and the buffer outlives the call.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return None;
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut buffer = [0u16; 1024];
+            let mut len = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len);
+            CloseHandle(process);
+            if ok == 0 || len == 0 {
+                return None;
+            }
+            let path = String::from_utf16_lossy(&buffer[..len as usize]);
+            std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_string())
+        }
+    }
+
+    #[cfg(windows)]
     pub fn issues() -> Vec<Value> {
         Vec::new()
     }
@@ -2287,6 +3203,54 @@ mod sys {
     #[cfg(target_os = "macos")]
     pub fn foreground_title() -> Option<String> {
         None
+    }
+
+    /// NSWorkspace.sharedWorkspace.frontmostApplication.executableURL.lastPathComponent.
+    #[cfg(target_os = "macos")]
+    pub fn foreground_process() -> Option<String> {
+        use std::ffi::{c_char, c_void, CStr};
+        #[link(name = "AppKit", kind = "framework")]
+        extern "C" {}
+        #[link(name = "objc")]
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        type Send0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type SendStr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char;
+        // SAFETY: objc_msgSend is called through the signature of each message sent (no
+        // arguments, an object or a C string back); nil results are checked before use.
+        unsafe {
+            let send: Send0 = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let send_str: SendStr = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let class = objc_getClass(c"NSWorkspace".as_ptr());
+            if class.is_null() {
+                return None;
+            }
+            let workspace = send(class, sel_registerName(c"sharedWorkspace".as_ptr()));
+            if workspace.is_null() {
+                return None;
+            }
+            let app = send(workspace, sel_registerName(c"frontmostApplication".as_ptr()));
+            if app.is_null() {
+                return None;
+            }
+            let url = send(app, sel_registerName(c"executableURL".as_ptr()));
+            if url.is_null() {
+                return None;
+            }
+            let name = send(url, sel_registerName(c"lastPathComponent".as_ptr()));
+            if name.is_null() {
+                return None;
+            }
+            let utf8 = send_str(name, sel_registerName(c"UTF8String".as_ptr()));
+            if utf8.is_null() {
+                return None;
+            }
+            let text = CStr::from_ptr(utf8).to_string_lossy().to_string();
+            (!text.is_empty()).then_some(text)
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2440,6 +3404,17 @@ mod sys {
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn foreground_process() -> Option<String> {
+        if wayland() {
+            return None;
+        }
+        let pid = x11::active_pid()?;
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let name = comm.trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     pub fn issues() -> Vec<Value> {
         if wayland() {
             vec![json!({"id": "wayland", "text": "Pilot cannot click or type on Wayland yet", "fix": "Log in with an X11 session (for example \"Ubuntu on Xorg\") to let Pilot act. On Wayland it can only look at the screen, and only where grim works.", "url": ""})]
@@ -2532,6 +3507,24 @@ mod sys {
             let root = conn.setup().roots[screen].root;
             let reply = conn.query_pointer(root).ok()?.reply().ok()?;
             Some((reply.root_x as i32, reply.root_y as i32))
+        }
+
+        /// The process id of the active window (_NET_ACTIVE_WINDOW, then its _NET_WM_PID).
+        pub fn active_pid() -> Option<u32> {
+            use x11rb::protocol::xproto::AtomEnum;
+            let (conn, screen) = connect().ok()?;
+            let root = conn.setup().roots[screen].root;
+            let atom = |name: &[u8]| conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom);
+            let active = atom(b"_NET_ACTIVE_WINDOW")?;
+            let pid_atom = atom(b"_NET_WM_PID")?;
+            let reply = conn.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?;
+            let window = reply.value32()?.next()?;
+            if window == 0 {
+                return None;
+            }
+            let reply = conn.get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
+            let pid = reply.value32()?.next()?;
+            (pid > 0).then_some(pid)
         }
 
         /// Whether Escape (keycode 9 on evdev keyboards) is down.
@@ -2742,7 +3735,7 @@ mod sys {
             let mut esc_was_down = false;
             while !poll_stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(25));
-                if poll_inner.injecting.load(Ordering::SeqCst) {
+                if input_in_flight(&poll_inner) {
                     last = None;
                     continue;
                 }
@@ -2780,6 +3773,37 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
+    /// Capture cost on this computer, and frame size and encode time per resolution and
+    /// JPEG quality. Reads the screen into memory only.
+    /// `cargo test -p serika-runtime --lib frame_cost_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn frame_cost_bench() {
+        let t = Instant::now();
+        let displays = sys::displays().unwrap();
+        println!("list displays: {:.1} ms ({} displays)", ms_since(t), displays.len());
+        let display = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).clone();
+        let mut raw = None;
+        for i in 0..5 {
+            let t = Instant::now();
+            let frame = sys::capture(&display).unwrap();
+            println!("capture {i}: {:.1} ms ({}x{})", ms_since(t), frame.0, frame.1);
+            raw = Some(frame);
+        }
+        let (w, h, rgba) = raw.unwrap();
+        for side in [1440u32, 1280, 1024] {
+            let (mw, mh) = model_size(w, h, side);
+            let t = Instant::now();
+            let rgb = downscale_rgb(&rgba, w, h, mw, mh);
+            let down = ms_since(t);
+            for q in [72u8, 60, 50] {
+                let t = Instant::now();
+                let jpeg = encode_jpeg_q(&rgb, mw, mh, q).unwrap();
+                println!("{mw}x{mh} q{q}: downscale {down:.1} ms, encode {:.1} ms, {} KB", ms_since(t), jpeg.len() / 1024);
+            }
+        }
+    }
+
     use super::*;
 
     fn display(x: i32, y: i32, w: u32, h: u32) -> Display {
@@ -3186,6 +4210,311 @@ $timer = New-Object Windows.Forms.Timer; $timer.Interval = 25000; $timer.Add_Tic
             // SAFETY: plain Win32 call.
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) };
         }
+    }
+
+    /// The column-summing box filter this replaced, kept as the reference.
+    fn downscale_reference(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+        let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+        let span = |i: usize, src: usize, dst: usize| {
+            let a = i * src / dst;
+            (a, ((i + 1) * src / dst).max(a + 1).min(src))
+        };
+        let mut out = vec![0u8; dw * dh * 3];
+        for oy in 0..dh {
+            let (ya, yb) = span(oy, sh, dh);
+            for ox in 0..dw {
+                let (xa, xb) = span(ox, sw, dw);
+                let n = ((yb - ya) * (xb - xa)) as u32;
+                for c in 0..3 {
+                    let mut sum = 0u32;
+                    for y in ya..yb {
+                        for x in xa..xb {
+                            sum += rgba[(y * sw + x) * 4 + c] as u32;
+                        }
+                    }
+                    out[(oy * dw + ox) * 3 + c] = ((sum + n / 2) / n) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fast_downscale_matches_the_reference() {
+        let (sw, sh) = (97u32, 61u32);
+        let rgba: Vec<u8> = (0..sw * sh * 4).map(|i| (i.wrapping_mul(2654435761u32) >> 13) as u8).collect();
+        for (dw, dh) in [(40, 25), (97, 61), (13, 7), (96, 60)] {
+            assert_eq!(downscale_rgb(&rgba, sw, sh, dw, dh), downscale_reference(&rgba, sw, sh, dw, dh), "{dw}x{dh}");
+        }
+    }
+
+    #[test]
+    fn frames_match_ignores_a_caret_but_not_a_new_dialog() {
+        let (w, h) = (400u32, 300u32);
+        let base = vec![200u8; (w * h * 4) as usize];
+        assert!(frames_match(&base, &base, w, h));
+        // A 2x16 caret appears.
+        let mut caret = base.clone();
+        for y in 100..116 {
+            for x in 50..52 {
+                let i = ((y * w + x) * 4) as usize;
+                caret[i..i + 3].copy_from_slice(&[0, 0, 0]);
+            }
+        }
+        assert!(frames_match(&base, &caret, w, h));
+        // A 120x80 dialog opens.
+        let mut dialog = base.clone();
+        for y in 100..180 {
+            for x in 100..220 {
+                let i = ((y * w + x) * 4) as usize;
+                dialog[i..i + 3].copy_from_slice(&[30, 30, 30]);
+            }
+        }
+        assert!(!frames_match(&base, &dialog, w, h));
+        assert!(!frames_match(&base, &base[4..], w, h));
+    }
+
+    #[test]
+    fn a_video_playing_in_one_spot_counts_as_settled_but_a_loading_page_does_not() {
+        let small = SampleDiff { samples: 100_000, differ: 3, bounds: Some((10, 10, 14, 30)) };
+        assert!(settled(None, &small));
+        let video = SampleDiff { samples: 100_000, differ: 9000, bounds: Some((100, 100, 580, 370)) };
+        let video_again = SampleDiff { samples: 100_000, differ: 8800, bounds: Some((104, 100, 576, 372)) };
+        assert!(!settled(None, &video), "one look is not enough to tell");
+        assert!(settled(Some(&video), &video_again));
+        // A page filling in: the change moves down the screen.
+        let header = SampleDiff { samples: 100_000, differ: 5000, bounds: Some((0, 0, 1900, 200)) };
+        let body = SampleDiff { samples: 100_000, differ: 9000, bounds: Some((0, 180, 1900, 900)) };
+        assert!(!settled(Some(&header), &body));
+    }
+
+    #[test]
+    fn the_model_hears_what_changed() {
+        let (w, h) = (100u32, 50u32);
+        let a = vec![10u8; (w * h * 3) as usize];
+        let mut b = a.clone();
+        assert_eq!(changed_region(&a, &b, w, h), None);
+        assert!(change_note(None, w, h).contains("Nothing on the screen changed"));
+        for (x, y) in [(20u32, 10u32), (30, 12)] {
+            let i = ((y * w + x) * 3) as usize;
+            b[i] = 250;
+        }
+        let region = changed_region(&a, &b, w, h);
+        assert_eq!(region, Some(((20, 10, 30, 12), 2)));
+        assert!(change_note(region, w, h).contains("(20, 10) to (30, 12)"));
+        let everything = Some(((0, 0, 99, 49), 5000));
+        assert!(change_note(everything, w, h).contains("Most of the screen"));
+    }
+
+    #[test]
+    fn settle_times_fit_the_action() {
+        let click = Settle::after("computer_click");
+        let hover = Settle::after("computer_move");
+        assert!(click.min < click.max && hover.max < click.max);
+        assert_eq!(click.fixed, Duration::from_millis(450));
+        assert!(click.max <= Duration::from_millis(700));
+    }
+
+    /// Batch mode: an action returns at once without a screenshot, and leaves the screen
+    /// marked as settling for the next look. Dry input, so nothing is pressed.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn batch_mode_actions_defer_the_screenshot() {
+        let host = ComputerHost::new();
+        host.set_dry_input(true);
+        host.set_excluded(true);
+        let approvals = ApprovalHub::new();
+        let cancel = CancellationToken::new();
+        let _guard = host.arm(PermissionMode::Full, cancel.clone(), "batch test").unwrap();
+        host.grant_for_test(None);
+        host.set_deferred_frames(true);
+        host.state().geom = Some(Geom { display: display(0, 0, 1920, 1080), model_w: 1280, model_h: 720 });
+        let started = Instant::now();
+        let click = host.call("computer_click", &json!({"x": 10, "y": 10, "label": "a"}), &approvals, None, false).await;
+        assert!(click.ok, "{}", click.text);
+        assert!(click.shot.is_none());
+        assert!(click.text.starts_with("Clicked at"), "{}", click.text);
+        assert!(host.state().pending.is_some());
+        assert!(host.take_frame().is_none());
+        // No settle wait or capture happened inside the call: only the (dry) action's own time.
+        let timing = host.take_timing();
+        assert_eq!(timing.frames, 0);
+        assert!(timing.action_ms > 0.0);
+        assert!(ms_since(started) < timing.action_ms + 250.0, "{:?} for a {} ms action", started.elapsed(), timing.action_ms);
+    }
+
+    #[test]
+    fn instant_input_works_without_an_arm_and_tracks_held_keys() {
+        let host = ComputerHost::new();
+        host.set_dry_input(true);
+        let w = KeyCombo::parse("w").unwrap();
+        let sprint = KeyCombo::parse("shift").unwrap();
+        host.instant(InstantInput::KeyDown(&w)).unwrap();
+        host.instant(InstantInput::KeyDown(&sprint)).unwrap();
+        assert_eq!(host.held_keys(), vec![w.clone(), sprint.clone()]);
+        host.instant(InstantInput::KeyUp(&w)).unwrap();
+        assert_eq!(host.held_keys(), vec![sprint.clone()]);
+        host.release_held();
+        assert!(host.held_keys().is_empty());
+        host.instant(InstantInput::Tap(&KeyCombo::parse("space").unwrap())).unwrap();
+        assert!(host.held_keys().is_empty());
+        host.instant(InstantInput::Click { button: "right", count: 2 }).unwrap();
+        host.instant(InstantInput::Scroll { dx: 0, dy: 3 }).unwrap();
+        host.instant(InstantInput::Text("gg")).unwrap();
+        assert!(host.instant(InstantInput::Click { button: "fourth", count: 1 }).is_err());
+        // Pilot's own input must never look like the user's.
+        assert_eq!(host.inner.injecting.load(Ordering::SeqCst), 0);
+        assert!(input_in_flight(&host.inner), "the pollers wait for the last instant input to land");
+    }
+
+    #[test]
+    fn instant_hold_releases_on_its_own() {
+        let host = ComputerHost::new();
+        host.set_dry_input(true);
+        let w = KeyCombo::parse("w").unwrap();
+        host.instant_hold(&w, Duration::from_millis(40)).unwrap();
+        assert_eq!(host.held_keys(), vec![w]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !host.held_keys().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.held_keys().is_empty());
+    }
+
+    #[tokio::test]
+    async fn instant_input_respects_read_only_and_stop_releases_keys() {
+        let host = ComputerHost::new();
+        host.set_dry_input(true);
+        let cancel = CancellationToken::new();
+        {
+            let _guard = host.arm(PermissionMode::ReadOnly, cancel.clone(), "look only").unwrap();
+            let err = host.instant(InstantInput::Tap(&KeyCombo::parse("enter").unwrap())).unwrap_err();
+            assert!(err.contains("read-only"), "{err}");
+        }
+        let _guard = host.arm(PermissionMode::Full, CancellationToken::new(), "play").unwrap();
+        host.instant(InstantInput::KeyDown(&KeyCombo::parse("d").unwrap())).unwrap();
+        assert_eq!(host.held_keys().len(), 1);
+        host.stop("you said stop");
+        assert!(host.held_keys().is_empty(), "stopping Pilot lets go of every key");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sends_hardware_scan_codes() {
+        use sys::scan::{combo_codes, Code};
+        // W is scan code 0x11, not extended; arrows are extended; Ctrl is 0x1D.
+        assert_eq!(combo_codes(&KeyCombo::parse("w").unwrap(), true).unwrap(), vec![Code::Scan { code: 0x11, extended: false }]);
+        assert_eq!(
+            combo_codes(&KeyCombo::parse("ctrl+left").unwrap(), true).unwrap(),
+            vec![Code::Scan { code: 0x1d, extended: false }, Code::Scan { code: 0x4b, extended: true }]
+        );
+        // Releasing goes the other way round.
+        assert_eq!(
+            combo_codes(&KeyCombo::parse("ctrl+left").unwrap(), false).unwrap(),
+            vec![Code::Scan { code: 0x4b, extended: true }, Code::Scan { code: 0x1d, extended: false }]
+        );
+        assert_eq!(combo_codes(&KeyCombo::parse("space").unwrap(), true).unwrap(), vec![Code::Scan { code: 0x39, extended: false }]);
+        assert_eq!(combo_codes(&KeyCombo::parse("f5").unwrap(), true).unwrap(), vec![Code::Scan { code: 0x3f, extended: false }]);
+        // Media keys stay virtual.
+        assert!(matches!(combo_codes(&KeyCombo::parse("volumeup").unwrap(), true).unwrap()[0], Code::Virtual(_)));
+        // A lone modifier can be held (sprint).
+        assert_eq!(combo_codes(&KeyCombo::parse("shift").unwrap(), true).unwrap(), vec![Code::Scan { code: 0x2a, extended: false }]);
+    }
+
+    /// Time from instant() to SendInput, and SendInput itself, without pressing anything:
+    /// the first part runs dry, the second sends zero-pixel mouse moves.
+    /// `cargo test --release -p serika-runtime --lib instant_latency_bench -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn instant_latency_bench() {
+        let host = ComputerHost::new();
+        host.set_dry_input(true);
+        let jump = KeyCombo::parse("space").unwrap();
+        let mut overhead = Vec::new();
+        for _ in 0..200 {
+            let t = Instant::now();
+            host.instant(InstantInput::KeyDown(&jump)).unwrap();
+            overhead.push(t.elapsed().as_secs_f64() * 1e6);
+            host.instant(InstantInput::KeyUp(&jump)).unwrap();
+        }
+        let mut send = Vec::new();
+        for _ in 0..200 {
+            let t = Instant::now();
+            sys::scan::null_move().unwrap();
+            send.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        let stats = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (v[v.len() / 2], v[v.len() * 99 / 100])
+        };
+        let (o50, o99) = stats(&mut overhead);
+        let (s50, s99) = stats(&mut send);
+        println!("instant() to SendInput (dry): median {o50:.1} us, p99 {o99:.1} us");
+        println!("SendInput (one event): median {s50:.1} us, p99 {s99:.1} us");
+    }
+
+    /// Live, in a window this test opens: instant keys arrive as scan codes in a real app.
+    /// Checks the window is in front before every key. Cursor is restored.
+    /// `cargo test -p serika-runtime --lib live_instant -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore]
+    async fn live_instant_keys_in_a_throwaway_window() {
+        use std::io::BufRead;
+        const FORM: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form
+$f.Text = 'Serika instant test'; $f.TopMost = $true; $f.StartPosition = 'Manual'
+$f.Location = New-Object Drawing.Point(200,200); $f.Size = New-Object Drawing.Size(420,160)
+$t = New-Object Windows.Forms.TextBox; $t.Location = New-Object Drawing.Point(20,20); $t.Width = 360; $f.Controls.Add($t)
+$script:scans = ''
+$t.Add_KeyDown({ $script:scans += [string]$_.KeyCode + ' '; if ($_.KeyCode -eq 'Return') { [Console]::Out.WriteLine('TEXT:' + $t.Text + '|KEYS:' + $script:scans); [Console]::Out.Flush(); $f.Close() } })
+$f.Add_Shown({ $f.Activate(); $t.Focus(); [Console]::Out.WriteLine('READY'); [Console]::Out.Flush() })
+$timer = New-Object Windows.Forms.Timer; $timer.Interval = 15000; $timer.Add_Tick({ $f.Close() }); $timer.Start()
+[Windows.Forms.Application]::Run($f)
+"#;
+        let before = sys::cursor();
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", FORM])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap().trim(), "READY");
+        std::thread::sleep(Duration::from_millis(300));
+        let host = ComputerHost::new();
+        let in_front = || sys::foreground_title().unwrap_or_default() == "Serika instant test";
+        if !in_front() {
+            let _ = child.kill();
+            println!("the test window did not come to the front; skipped (nothing was typed)");
+            return;
+        }
+        assert_eq!(foreground_process().unwrap_or_default().to_ascii_lowercase(), "powershell");
+        let mut latencies = Vec::new();
+        for key in ["s", "e", "r", "i", "k", "a"] {
+            assert!(in_front(), "the test window lost focus; stopping before typing elsewhere");
+            host.instant(InstantInput::Tap(&KeyCombo::parse(key).unwrap())).unwrap();
+            latencies.push(host.instant_latency());
+        }
+        assert!(in_front());
+        let shift = KeyCombo::parse("shift").unwrap();
+        host.instant(InstantInput::KeyDown(&shift)).unwrap();
+        host.instant(InstantInput::Tap(&KeyCombo::parse("x").unwrap())).unwrap();
+        host.release_held();
+        assert!(in_front());
+        host.instant(InstantInput::Tap(&KeyCombo::parse("enter").unwrap())).unwrap();
+        let result = lines.next().unwrap().unwrap();
+        let _ = child.wait();
+        if let (Some((x, y)), Some(now)) = (before, sys::cursor()) {
+            if now != (x, y) {
+                // SAFETY: plain Win32 call.
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) };
+            }
+        }
+        println!("window reported: {result}");
+        println!("instant() to SendInput, per key: {latencies:?}");
+        assert!(result.contains("TEXT:serikaX"), "{result}");
     }
 
     #[test]

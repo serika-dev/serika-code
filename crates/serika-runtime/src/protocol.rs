@@ -75,6 +75,77 @@ pub fn extract_reasoning_and_tool_calls(text: &str) -> (String, String, Vec<Tool
     (visible, reasoning, calls)
 }
 
+/// Finds tool calls that are complete while a reply is still streaming, so they can start
+/// before it ends. A call counts once its closing tag (`</tool>`, `</invoke>`,
+/// `<|tool_call:end|>`, `</computer_click>`…) is in; the text is parsed only up to the last
+/// such tag, exactly as the whole reply is parsed at its end, so the calls found here are the
+/// first calls the end of the reply finds too.
+#[derive(Debug, Default)]
+pub struct SettledCalls {
+    text: String,
+    emitted: usize,
+}
+
+impl SettledCalls {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add streamed text; returns the calls that became complete with it, in order.
+    pub fn feed(&mut self, chunk: &str) -> Vec<ToolCall> {
+        let checked_from = self.text.len().saturating_sub(48);
+        self.text.push_str(chunk);
+        // Only a new closing tag can complete a call.
+        let Some(cut) = last_call_close(&self.text, checked_from) else {
+            return Vec::new();
+        };
+        let (_, _, calls) = extract_reasoning_and_tool_calls(&self.text[..cut]);
+        if calls.len() <= self.emitted {
+            return Vec::new();
+        }
+        let fresh = calls[self.emitted..].to_vec();
+        self.emitted = calls.len();
+        fresh
+    }
+
+    /// Calls handed out so far.
+    pub fn emitted(&self) -> usize {
+        self.emitted
+    }
+}
+
+/// The end of the last closing tag of a tag-style call that ends at or after `from`.
+fn last_call_close(text: &str, from: usize) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for marker in ["</tool>", "</invoke>", "<|tool_call:end|>"] {
+        if let Some(at) = text.rfind(marker) {
+            let end = at + marker.len();
+            if end > from {
+                best = best.max(Some(end));
+            }
+        }
+    }
+    // `</computer_click>` and the other bare tool tags.
+    let mut search = text.len();
+    while let Some(at) = text[..search].rfind("</") {
+        let rest = &text[at + 2..];
+        if let Some(gt) = rest.find('>') {
+            if gt < 40 && known_tool(&rest[..gt]) {
+                let end = at + 2 + gt + 1;
+                if end > from {
+                    best = best.max(Some(end));
+                }
+                break;
+            }
+        }
+        if at + 64 < from {
+            break;
+        }
+        search = at;
+    }
+    best
+}
+
 /// Split assistant text into the prose the user should see and any tool calls.
 pub fn extract_tool_calls(text: &str) -> (String, Vec<ToolCall>) {
     let (visible, _reasoning, calls) = extract_reasoning_and_tool_calls(text);
@@ -1471,4 +1542,50 @@ mod tests {
         assert!(!shown.contains("print(1)"), "{shown}");
     }
 
+
+    #[test]
+    fn settled_calls_come_out_as_their_closing_tags_stream_in() {
+        let reply = "I'll open the search box.\n<tool name=\"computer_click\">\n<x>300</x>\n<y>40</y>\n<label>Search</label>\n</tool>\n<tool name=\"computer_type\">\n<text>cats</text>\n</tool>\n<computer_key><keys>enter</keys></computer_key>\nDone soon.";
+        let mut detector = SettledCalls::new();
+        let mut seen = Vec::new();
+        let mut when = Vec::new();
+        // Small pieces, as a stream delivers them.
+        let bytes: Vec<char> = reply.chars().collect();
+        for (i, piece) in bytes.chunks(7).enumerate() {
+            let text: String = piece.iter().collect();
+            for call in detector.feed(&text) {
+                seen.push(call);
+                when.push(i);
+            }
+        }
+        let (_, _, all) = extract_reasoning_and_tool_calls(reply);
+        assert_eq!(seen, all, "the stream finds the same calls, in the same order, as the whole reply");
+        assert_eq!(seen.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["computer_click", "computer_type", "computer_key"]);
+        // Each call came out before the reply ended, and in order.
+        assert!(when.windows(2).all(|w| w[0] < w[1]));
+        assert!(*when.last().unwrap() < bytes.len() / 7);
+        assert_eq!(seen[0].arguments["x"], 300);
+    }
+
+    #[test]
+    fn half_a_call_is_not_settled() {
+        let mut detector = SettledCalls::new();
+        assert!(detector.feed("<tool name=\"computer_type\">\n<text>hel").is_empty());
+        assert!(detector.feed("lo</text>\n").is_empty());
+        let calls = detector.feed("</tool>");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["text"], "hello");
+        assert!(detector.feed("\nthat is all").is_empty());
+        assert_eq!(detector.emitted(), 1);
+    }
+
+    #[test]
+    fn calls_written_in_a_think_block_settle_like_at_the_end() {
+        let reply = "<think>plan</think><tool name=\"computer_screenshot\">\n</tool>";
+        let mut detector = SettledCalls::new();
+        let mut got = detector.feed(&reply[..20]);
+        got.extend(detector.feed(&reply[20..]));
+        let (_, _, all) = extract_reasoning_and_tool_calls(reply);
+        assert_eq!(got, all);
+    }
 }

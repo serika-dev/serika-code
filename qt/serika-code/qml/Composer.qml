@@ -80,6 +80,17 @@ Rectangle {
         return null
     }
 
+    // Voice: finished phrases land in the box (voice.cpp sends Pilot's elsewhere).
+    Connections {
+        target: voice
+        function onAppendToComposer(text) {
+            const before = input.text.replace(/\s+$/, "")
+            input.text = before.length > 0 ? before + " " + text : text
+            input.cursorPosition = input.text.length
+        }
+        function onSubmitComposer() { composer.submit() }
+    }
+
     Connections {
         target: ipc
         function onComposerFill(text) {
@@ -292,6 +303,68 @@ Rectangle {
             }
         }
 
+        // Voice: listening, the live transcript, the download, or what went wrong.
+        RowLayout {
+            id: voiceStrip
+            readonly property bool show: voice.listening || voice.installing.length > 0 || voice.error.length > 0 || voice.partial.length > 0
+            visible: show
+            Layout.fillWidth: true
+            Layout.topMargin: 4
+            spacing: 10
+            VoiceMeter {
+                visible: voice.listening
+                level: voice.level
+                active: voice.speaking
+                color: Theme.accent
+            }
+            Icon {
+                visible: !voice.listening
+                name: voice.error.length > 0 ? "alert-circle" : (voice.installing.length > 0 ? "download" : "mic")
+                size: 14
+                color: voice.error.length > 0 ? Theme.warning : Theme.textDim
+            }
+            Text {
+                Layout.fillWidth: true
+                text: voice.error.length > 0 ? voice.error
+                      : voice.installing.length > 0
+                        ? Format.tr(composer.dict, "VoiceDownloading", "Downloading the voice model… {done} of {total}", { done: voice.formatSize(voice.downloadDone), total: voice.formatSize(voice.downloadTotal) })
+                      : voice.loading ? Format.tr(composer.dict, "VoiceLoading", "Loading the voice model…")
+                      : voice.partial.length > 0 ? voice.partial
+                      : (voice.gameMode ? Format.tr(composer.dict, "VoiceGameListening", "Game mode: say a command (“right”, “jump”, “stop”)")
+                         : ipc.pilotMode ? Format.tr(composer.dict, "VoicePilotListening", "Listening… Pilot starts after your first pause; say “stop” to stop it")
+                         : Format.tr(composer.dict, "VoiceListening", "Listening…"))
+                elide: Text.ElideLeft
+                color: voice.error.length > 0 ? Theme.warning : (voice.partial.length > 0 && voice.listening ? Theme.text : Theme.textDim)
+                font.family: Theme.sans
+                font.pixelSize: 13
+                font.italic: voice.partial.length > 0 && voice.speaking
+            }
+            Text {
+                visible: voice.errorUrl.length > 0
+                text: Format.tr(composer.dict, "PilotOpenSettings", "Open Settings")
+                color: Theme.accentSecondary
+                font.family: Theme.sans
+                font.pixelSize: 12
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: voice.openUrl(voice.errorUrl) }
+            }
+            Text {
+                visible: voice.listening && voice.pttLabel.length > 0 && voice.partial.length === 0
+                text: Format.tr(composer.dict, "VoicePttHint", "Hold {key} to talk", { key: voice.pttLabel })
+                color: Theme.textDim
+                font.family: Theme.sans
+                font.pixelSize: 12
+            }
+            IconButton {
+                visible: voice.error.length > 0 || voice.installing.length > 0
+                implicitWidth: 24
+                implicitHeight: 24
+                icon: "x"
+                iconSize: 12
+                tip: voice.installing.length > 0 ? Format.tr(composer.dict, "Cancel", "Cancel") : Format.tr(composer.dict, "Dismiss", "Dismiss")
+                onClicked: voice.installing.length > 0 ? voice.cancelInstall() : voice.dismissError()
+            }
+        }
+
         // Attached files and images, removable until you send
         Flow {
             visible: ipc.attachments.length > 0
@@ -318,6 +391,8 @@ Rectangle {
             TextArea {
                 id: input
                 onTextChanged: if (!composer.filling) draftTimer.restart()
+                // Load the voice model before the first word, so talking starts at once.
+                onActiveFocusChanged: if (activeFocus) voice.warm()
                 placeholderText: composer.t("MessageSerika")
                 placeholderTextColor: Theme.textDim
                 color: Theme.text
@@ -362,6 +437,30 @@ Rectangle {
                 iconSize: 17
                 tip: Format.tr(composer.dict, "AttachFiles", "Attach files or images")
                 onClicked: attachDialog.open()
+            }
+            // Voice: click to listen (or hold the push-to-talk key). Speech stays on this computer.
+            IconButton {
+                id: micButton
+                icon: "mic"
+                iconSize: 17
+                active: voice.listening
+                tip: voice.listening ? Format.tr(composer.dict, "VoiceStop", "Stop listening")
+                     : (voice.pttLabel.length > 0 ? Format.tr(composer.dict, "VoiceTalkKey", "Talk (click, or hold {key})", { key: voice.pttLabel })
+                        : Format.tr(composer.dict, "VoiceTalk", "Talk"))
+                color: voice.listening ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22) : (hovered ? Theme.hover : "transparent")
+                onClicked: voice.toggle()
+                HoverHandler { onHoveredChanged: if (hovered) voice.warm() }
+                Rectangle {
+                    visible: voice.listening
+                    anchors.centerIn: parent
+                    width: parent.width + 6 + voice.level * 8
+                    height: width
+                    radius: width / 2
+                    color: "transparent"
+                    border.width: 2
+                    border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35 + voice.level * 0.4)
+                    Behavior on width { NumberAnimation { duration: 90 } }
+                }
             }
             IconButton {
                 icon: "folder-plus"

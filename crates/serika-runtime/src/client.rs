@@ -15,7 +15,14 @@ pub struct SerikaClient {
     http: reqwest::Client,
     pub api_base: String,
     pub accounts_base: String,
+    /// What the server said it supports (`x-serika-features`), once a chat response came back.
+    /// None until then. Older servers send no header: then it is an empty list.
+    features: std::sync::Arc<std::sync::RwLock<Option<Vec<String>>>>,
 }
+
+/// The server takes screenshots inline in the chat request (`inlineImages`), so Serika
+/// Pilot can skip the separate upload round trip.
+pub const FEATURE_INLINE_IMAGES: &str = "inline-images";
 
 #[derive(Debug, Clone)]
 pub struct ChatTurn {
@@ -72,7 +79,20 @@ impl SerikaClient {
             http,
             api_base: api_base.into().trim_end_matches('/').to_string(),
             accounts_base: accounts_base.into().trim_end_matches('/').to_string(),
+            features: Default::default(),
         })
+    }
+
+    /// Whether the server supports `feature`: None while unknown (no chat response yet).
+    pub fn supports(&self, feature: &str) -> Option<bool> {
+        let known = self.features.read().unwrap_or_else(|e| e.into_inner());
+        known.as_ref().map(|list| list.iter().any(|f| f == feature))
+    }
+
+    /// Remember the features a Serika API response advertised.
+    fn learn_features(&self, headers: &reqwest::header::HeaderMap) {
+        let list = parse_features(headers.get("x-serika-features").and_then(|v| v.to_str().ok()).unwrap_or(""));
+        *self.features.write().unwrap_or_else(|e| e.into_inner()) = Some(list);
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -283,6 +303,9 @@ impl SerikaClient {
             .send()
             .await?;
         let status = response.status();
+        if status.is_success() {
+            self.learn_features(response.headers());
+        }
         let text = response.text().await.unwrap_or_default();
         if matches!(status.as_u16(), 404 | 405 | 501) {
             return Err(Error::msg("Image uploads are not available on this Serika server yet."));
@@ -314,8 +337,7 @@ impl SerikaClient {
             .await
     }
 
-    /// `chat`, offering the model this app's tools (`clientTools`). A model that calls one
-    /// natively gets the call back in `ChatReply::tool_calls`.
+    /// `chat_with_hooks` without the raw-text and native-call hooks.
     #[allow(clippy::too_many_arguments)]
     pub async fn chat_with_tools(
         &self,
@@ -327,8 +349,40 @@ impl SerikaClient {
         client_tools: &[Value],
         stream: bool,
         cancel: &CancellationToken,
+        on_content: impl FnMut(&str),
+        on_reasoning: impl FnMut(&str),
+    ) -> Result<ChatReply> {
+        self.chat_with_hooks(
+            token, model_id, message, history, attachments, client_tools, stream, cancel, on_content, on_reasoning,
+            |_| {}, |_| {},
+        )
+        .await
+    }
+
+    /// `chat`, offering the model this app's tools (`clientTools`). A model that calls one
+    /// natively gets the call back in `ChatReply::tool_calls`.
+    ///
+    /// `on_raw` gets every piece of reply text as it arrives, think blocks and tool tags
+    /// included (the agent loop runs a Pilot call as soon as its closing tag is in), and
+    /// `on_calls` gets native tool calls the moment their event arrives.
+    ///
+    /// An attachment that is a `data:` URL travels inline (`inlineImages`); only send those
+    /// when [`Self::supports`] says the server takes them ([`FEATURE_INLINE_IMAGES`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_with_hooks(
+        &self,
+        token: &str,
+        model_id: &str,
+        message: &str,
+        history: &[ChatTurn],
+        attachments: &[String],
+        client_tools: &[Value],
+        stream: bool,
+        cancel: &CancellationToken,
         mut on_content: impl FnMut(&str),
         mut on_reasoning: impl FnMut(&str),
+        mut on_raw: impl FnMut(&str),
+        mut on_calls: impl FnMut(&[crate::protocol::ToolCall]),
     ) -> Result<ChatReply> {
         let image_list = |urls: &[String]| -> Vec<Value> {
             urls.iter().map(|url| json!({ "url": url, "type": "image" })).collect()
@@ -357,8 +411,14 @@ impl SerikaClient {
             "mcp": false,
             "imageRequest": false,
         });
-        if !attachments.is_empty() {
-            body["attachments"] = Value::Array(image_list(attachments));
+        let (inline, hosted): (Vec<String>, Vec<String>) =
+            attachments.iter().cloned().partition(|url| url.starts_with("data:"));
+        if !hosted.is_empty() {
+            body["attachments"] = Value::Array(image_list(&hosted));
+        }
+        if !inline.is_empty() {
+            body["inlineImages"] =
+                Value::Array(inline.iter().map(|data| json!({ "data": data, "type": "image" })).collect());
         }
         if !client_tools.is_empty() {
             body["clientTools"] = Value::Array(client_tools.to_vec());
@@ -379,6 +439,9 @@ impl SerikaClient {
             response = send_retrying(request) => response?,
         };
         let status = response.status();
+        if status.is_success() {
+            self.learn_features(response.headers());
+        }
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(error_from_status(status.as_u16(), &text));
@@ -498,6 +561,7 @@ impl SerikaClient {
                     match item {
                         SseItem::Content(text) => {
                             saw_sse = true;
+                            on_raw(&text);
                             full.push_str(&text);
                             splitter.feed(&text, &mut on_content, &mut on_reasoning);
                         }
@@ -506,7 +570,10 @@ impl SerikaClient {
                             on_reasoning(&text);
                         }
                         SseItem::Run(id) => run_id = Some(id),
-                        SseItem::ToolCalls(calls) => native_calls.extend(calls),
+                        SseItem::ToolCalls(calls) => {
+                            on_calls(&calls);
+                            native_calls.extend(calls);
+                        }
                         SseItem::Ping => {}
                         SseItem::Idle => {
                             truncated = true;
@@ -715,6 +782,15 @@ async fn send_retrying(builder: reqwest::RequestBuilder) -> std::result::Result<
 }
 
 /// SSE must not be gzip-buffered. Identity makes each token leave the proxy as it is written.
+/// `inline-images, other` to a list of feature names.
+pub fn parse_features(header: &str) -> Vec<String> {
+    header
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect()
+}
+
 fn stream_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
     let mut headers = common_headers(token);
     headers.insert(
@@ -1266,5 +1342,47 @@ mod tests {
             .unwrap();
         assert_eq!(reply.text, "Hello");
         assert!(reply.truncated);
+    }
+
+    #[test]
+    fn feature_header_parses() {
+        assert_eq!(parse_features("inline-images, Other"), vec!["inline-images".to_string(), "other".to_string()]);
+        assert!(parse_features("").is_empty());
+    }
+
+    /// Inline frames go in `inlineImages`, hosted ones in `attachments`; the client learns from
+    /// the response header whether the server takes inline frames.
+    #[tokio::test]
+    async fn inline_images_and_feature_detection() {
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        let (new_server, _a) = crate::testsupport::spawn_with_headers("X-Serika-Features: inline-images\r\n", move |request| {
+            seen.lock().unwrap().push(request.body);
+            crate::testsupport::Response { status: 200, content_type: "text/event-stream", body: "data: {\"content\":\"ok\"}\n\ndata: [DONE]\n\n".into() }
+        })
+        .await;
+        let client = SerikaClient::new(&new_server, &new_server).unwrap();
+        assert_eq!(client.supports(FEATURE_INLINE_IMAGES), None);
+        let images = vec!["https://cdn.example/a.webp".to_string(), "data:image/jpeg;base64,/9j/AAAA".to_string()];
+        client
+            .chat("t", "m", "look", &[], &images, true, &CancellationToken::new(), |_| {}, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(client.supports(FEATURE_INLINE_IMAGES), Some(true));
+        let body: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(body["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(body["attachments"][0]["url"], "https://cdn.example/a.webp");
+        assert_eq!(body["inlineImages"][0]["data"], "data:image/jpeg;base64,/9j/AAAA");
+
+        // An older server sends no header: inline frames are not supported there.
+        let (old_server, _b) = crate::testsupport::spawn(|_| crate::testsupport::Response {
+            status: 200,
+            content_type: "text/event-stream",
+            body: "data: {\"content\":\"ok\"}\n\ndata: [DONE]\n\n".into(),
+        })
+        .await;
+        let old = SerikaClient::new(&old_server, &old_server).unwrap();
+        old.chat("t", "m", "hi", &[], &[], true, &CancellationToken::new(), |_| {}, |_| {}).await.unwrap();
+        assert_eq!(old.supports(FEATURE_INLINE_IMAGES), Some(false));
     }
 }

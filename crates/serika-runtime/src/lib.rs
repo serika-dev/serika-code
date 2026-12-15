@@ -45,6 +45,7 @@ pub mod shell;
 pub mod skills;
 pub mod tools;
 pub mod updater;
+pub mod voice;
 pub mod workspace;
 
 #[cfg(test)]

@@ -101,7 +101,7 @@ Architecture: amd64
 Maintainer: Serika <58044069+Pikachubolk@users.noreply.github.com>
 Homepage: https://github.com/serika-dev/serika-code
 Installed-Size: $(du -sk "$PKG" | cut -f1)
-Depends: libc6 (>= 2.35), libstdc++6, libgcc-s1, zlib1g, libglib2.0-0, libdbus-1-3, libfontconfig1, libfreetype6, libgl1, libegl1, libx11-6, libx11-xcb1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libxcb-cursor0 | libxcb-cursor-dev, libwayland-client0, libwayland-cursor0, libwayland-egl1
+Depends: libc6 (>= 2.35), libstdc++6, libgcc-s1, zlib1g, libglib2.0-0, libdbus-1-3, libfontconfig1, libfreetype6, libgl1, libegl1, libx11-6, libx11-xcb1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libxcb-cursor0 | libxcb-cursor-dev, libwayland-client0, libwayland-cursor0, libwayland-egl1, libasound2t64 | libasound2
 Recommends: git
 Description: Fast, native coding agent for your desktop and terminal
  Chat with any model, let it read and edit your project, run commands, browse

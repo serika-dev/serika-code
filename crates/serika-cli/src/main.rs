@@ -9,6 +9,7 @@ mod run;
 mod style;
 mod tui;
 mod turn;
+mod voice;
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -118,6 +119,11 @@ enum Commands {
     },
     /// Launch the Qt desktop app.
     Desktop,
+    /// Local speech-to-text and voice commands (`serika voice help`).
+    Voice {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// JSON-lines host used by the Qt desktop. Not a user-facing command.
     Ipc,
     /// A task written directly after `serika`.
@@ -247,6 +253,7 @@ async fn dispatch(runtime: Runtime, cli: Cli, term: &Term) -> serika_runtime::Re
             setup_cmd(&runtime, prefix, no_path, no_shortcuts, uninstall, purge)
         }
         Some(Commands::Desktop) => launch_desktop(&project, term),
+        Some(Commands::Voice { args }) => voice::run(&runtime, args).await,
         Some(Commands::Ipc) => ipc::serve(runtime).await,
     }
 }

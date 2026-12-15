@@ -36,6 +36,8 @@ struct Host {
     runs: Mutex<HashMap<String, Run>>,
     providers: Mutex<Option<Vec<ProviderStatus>>>,
     terminals: serika_runtime::terminal::TerminalHost,
+    /// Voice control: the local speech model and the microphone (voice.rs).
+    voice: serika_runtime::voice::VoiceHost,
 }
 
 /// The project to open first: the folder the app was started in when it is a git checkout,
@@ -71,7 +73,9 @@ fn initial_project(runtime: &Runtime) -> PathBuf {
 pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
     let project = initial_project(&runtime);
     let _ = runtime.sessions.remember_project(&project);
+    let voice = serika_runtime::voice::VoiceHost::new(runtime.paths.data_dir.clone());
     let host = Arc::new(Host {
+        voice,
         runtime: Arc::new(runtime),
         project: Mutex::new(project),
         stdout: Mutex::new(std::io::stdout()),
@@ -101,6 +105,17 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
             value["event"] = json!("pilot");
             sink_host.emit(&value);
         }));
+    }
+    // Voice control: transcripts, levels and instant commands for the app; "stop" stops Pilot.
+    {
+        let sink_host = host.clone();
+        host.voice.set_listener(Arc::new(move |mut value: Value| {
+            value["event"] = json!("voice");
+            sink_host.emit(&value);
+        }));
+        let computer = host.runtime.computer.clone();
+        host.voice.set_stop_pilot(Arc::new(move || computer.stop("you said stop")));
+        host.voice.set_computer(host.runtime.computer.clone());
     }
     serika_runtime::git::warm_up(host.runtime.paths.data_dir.clone());
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -785,6 +800,50 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             .map_err(|err| err.to_string())?;
             let overview = serika_runtime::git::overview(&project).await.map_err(|err| err.to_string())?;
             Ok(json!({"message": message, "overview": overview}))
+        }
+        // Voice control (voice.rs): downloads, the microphone, transcripts as `voice` events.
+        "voice.status" => Ok(host.voice.status()),
+        "voice.devices" => {
+            let list = tokio::task::spawn_blocking(serika_runtime::voice::devices).await.map_err(|err| err.to_string())??;
+            Ok(json!(list.into_iter().map(|(name, default)| json!({"name": name, "default": default})).collect::<Vec<_>>()))
+        }
+        "voice.install" => {
+            host.voice.install(&text(&params, "model")).await?;
+            Ok(host.voice.status())
+        }
+        "voice.cancelInstall" => {
+            host.voice.cancel_install();
+            Ok(json!({"ok": true}))
+        }
+        "voice.remove" => {
+            let voice = host.voice.clone();
+            let what = text(&params, "what");
+            tokio::task::spawn_blocking(move || voice.remove(&what)).await.map_err(|err| err.to_string())??;
+            Ok(host.voice.status())
+        }
+        "voice.start" => {
+            let options: serika_runtime::voice::Options = serde_json::from_value(params.clone()).map_err(|err| err.to_string())?;
+            let voice = host.voice.clone();
+            tokio::task::spawn_blocking(move || voice.start(options)).await.map_err(|err| err.to_string())?
+        }
+        "voice.stop" => {
+            let flush = params.get("flush").and_then(Value::as_bool).unwrap_or(true);
+            let voice = host.voice.clone();
+            tokio::task::spawn_blocking(move || voice.stop(flush)).await.map_err(|err| err.to_string())?;
+            Ok(json!({"ok": true}))
+        }
+        "voice.configure" => {
+            let options: serika_runtime::voice::Options = serde_json::from_value(params.clone()).map_err(|err| err.to_string())?;
+            host.voice.configure(options);
+            Ok(json!({"ok": true}))
+        }
+        "voice.warm" => {
+            host.voice.warm(&text(&params, "model"), &raw(&params, "language"));
+            Ok(json!({"ok": true}))
+        }
+        "voice.micTest" => {
+            let device = raw(&params, "device");
+            tokio::task::spawn_blocking(move || serika_runtime::voice::mic_test(&device, 800)).await.map_err(|err| err.to_string())?
         }
         // Serika Pilot: the control pill and the app's overlay windows.
         "pilot.status" => Ok(pilot_status(&runtime)),
