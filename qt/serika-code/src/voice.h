@@ -18,6 +18,8 @@ class PilotController;
 class VoiceController : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool supported READ supported NOTIFY statusChanged)
+    // The model in use: the one chosen in Settings, else the backend's default.
+    Q_PROPERTY(QString model READ model NOTIFY statusChanged)
     // The chosen model (and the engine) are downloaded.
     Q_PROPERTY(bool ready READ ready NOTIFY statusChanged)
     Q_PROPERTY(QVariantMap status READ status NOTIFY statusChanged)
@@ -51,6 +53,7 @@ public:
     VoiceController(IpcClient *ipc, PilotController *pilot, QObject *parent = nullptr);
 
     bool supported() const { return m_status.value(QStringLiteral("supported"), true).toBool(); }
+    QString model() const;
     bool ready() const;
     QVariantMap status() const { return m_status; }
     QString installing() const { return m_installing; }
@@ -81,9 +84,10 @@ public:
     Q_INVOKABLE void start();
     Q_INVOKABLE void stop(bool flush = true);
     Q_INVOKABLE void refresh();
-    // Ask before downloading (the sheet), then download after the yes.
+    // Ask before downloading (the sheet), then download after the yes; `instead` downloads
+    // another model than the one asked about (the sheet's smaller choice).
     Q_INVOKABLE void requestDownload(const QString &model);
-    Q_INVOKABLE void confirmDownload(bool yes);
+    Q_INVOKABLE void confirmDownload(bool yes, const QString &instead = QString());
     Q_INVOKABLE void cancelInstall();
     Q_INVOKABLE void remove(const QString &what);
     Q_INVOKABLE void listDevices();

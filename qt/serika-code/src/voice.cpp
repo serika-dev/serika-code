@@ -69,11 +69,19 @@ QVariant VoiceController::ui(const char *key, const QVariant &fallback) const {
     return value.isValid() && !value.isNull() ? value : fallback;
 }
 
+QString VoiceController::model() const {
+    // Not chosen yet: the backend's pick (the accurate English model once it is downloaded, the
+    // small one for people who have only that, and the accurate one to offer on a new setup).
+    const QString fallback = m_status.value(QStringLiteral("defaultModel"), QStringLiteral("en")).toString();
+    const QString chosen = ui("voiceModel", QString()).toString();
+    return chosen.isEmpty() ? fallback : chosen;
+}
+
 bool VoiceController::ready() const {
-    const QString model = ui("voiceModel", QStringLiteral("en")).toString();
+    const QString current = model();
     for (const QVariant &m : m_status.value(QStringLiteral("models")).toList()) {
         const QVariantMap map = m.toMap();
-        if (str(map, "id") == model)
+        if (str(map, "id") == current)
             return map.value(QStringLiteral("installed")).toBool();
     }
     return false;
@@ -168,7 +176,7 @@ bool VoiceController::eventFilter(QObject *watched, QEvent *event) {
 }
 
 QVariantMap VoiceController::options() const {
-    QVariantMap o{{QStringLiteral("model"), ui("voiceModel", QStringLiteral("en")).toString()},
+    QVariantMap o{{QStringLiteral("model"), model()},
                   {QStringLiteral("language"), ui("voiceLanguage", QString()).toString()},
                   {QStringLiteral("device"), ui("voiceDevice", QString()).toString()},
                   {QStringLiteral("endSilenceMs"), ui("voiceEndSilence", 700).toInt()},
@@ -206,7 +214,7 @@ void VoiceController::start() {
     if (m_listening || m_starting)
         return;
     if (!ready()) {
-        requestDownload(ui("voiceModel", QStringLiteral("en")).toString());
+        requestDownload(model());
         return;
     }
 #ifdef Q_OS_MACOS
@@ -268,18 +276,18 @@ void VoiceController::refresh() {
 }
 
 void VoiceController::requestDownload(const QString &model) {
-    m_askDownload = model.isEmpty() ? ui("voiceModel", QStringLiteral("en")).toString() : model;
+    m_askDownload = model.isEmpty() ? this->model() : model;
     emit askDownloadChanged();
     refresh();
 }
 
-void VoiceController::confirmDownload(bool yes) {
-    const QString model = m_askDownload;
+void VoiceController::confirmDownload(bool yes, const QString &instead) {
+    const QString model = instead.isEmpty() ? m_askDownload : instead;
     m_askDownload.clear();
     emit askDownloadChanged();
     if (!yes || model.isEmpty())
         return;
-    if (ui("voiceModel", QStringLiteral("en")).toString() != model)
+    if (this->model() != model)
         m_ipc->setUi(QStringLiteral("voiceModel"), model);
     m_installing = model;
     m_done = 0;
@@ -319,13 +327,13 @@ void VoiceController::testMic() {
 void VoiceController::warm() {
     if (!m_demo.isEmpty() || !ready())
         return;
-    const QString model = ui("voiceModel", QStringLiteral("en")).toString();
+    const QString current = model();
     const QString language = ui("voiceLanguage", QString()).toString();
-    const QString key = model + QLatin1Char(':') + language;
+    const QString key = current + QLatin1Char(':') + language;
     if (key == m_warmed)
         return;
     m_warmed = key;
-    m_ipc->voiceCall(QStringLiteral("voice.warm"), {{QStringLiteral("model"), model}, {QStringLiteral("language"), language}});
+    m_ipc->voiceCall(QStringLiteral("voice.warm"), {{QStringLiteral("model"), current}, {QStringLiteral("language"), language}});
 }
 
 void VoiceController::dismissError() { setError(QString()); }
@@ -491,14 +499,20 @@ void VoiceController::onFinal(const QVariantMap &event) {
 void VoiceController::loadDemo(const QString &scene) {
     // Screenshot harness: a made-up state for each picture.
     m_status = {{QStringLiteral("supported"), true},
+                {QStringLiteral("defaultModel"), QStringLiteral("en-accurate")},
                 {QStringLiteral("models"), QVariantList{
-                     QVariantMap{{QStringLiteral("id"), QStringLiteral("en")}, {QStringLiteral("label"), QStringLiteral("English")},
-                                 {QStringLiteral("description"), QStringLiteral("Streaming: text appears while you speak and instant commands react at once.")},
+                     QVariantMap{{QStringLiteral("id"), QStringLiteral("en-accurate")}, {QStringLiteral("label"), QStringLiteral("English · accurate")},
+                                 {QStringLiteral("description"), QStringLiteral("NVIDIA Parakeet: far fewer mistakes with accents, casual speech and noise. Text still appears while you speak and instant commands react at once; each phrase is re-read when you pause.")},
+                                 {QStringLiteral("streaming"), true}, {QStringLiteral("recommended"), true}, {QStringLiteral("live"), QStringLiteral("en")},
+                                 {QStringLiteral("size"), 661288526.0}, {QStringLiteral("installed"), scene != QLatin1String("download")},
+                                 {QStringLiteral("downloadSize"), scene == QLatin1String("download") ? 742421294.0 : 0.0}},
+                     QVariantMap{{QStringLiteral("id"), QStringLiteral("en")}, {QStringLiteral("label"), QStringLiteral("English · fast")},
+                                 {QStringLiteral("description"), QStringLiteral("Small and quick to download. Text appears while you speak and instant commands react at once, but it often mishears accents, casual speech and noisy rooms.")},
                                  {QStringLiteral("streaming"), true}, {QStringLiteral("size"), 72654782.0}, {QStringLiteral("installed"), scene != QLatin1String("download")},
                                  {QStringLiteral("downloadSize"), scene == QLatin1String("download") ? 81132768.0 : 0.0}},
                      QVariantMap{{QStringLiteral("id"), QStringLiteral("multi")}, {QStringLiteral("label"), QStringLiteral("Multilingual")},
                                  {QStringLiteral("description"), QStringLiteral("Whisper base, 99 languages. Text arrives after each pause, not while you speak.")},
-                                 {QStringLiteral("streaming"), false}, {QStringLiteral("size"), 160609290.0}, {QStringLiteral("installed"), false},
+                                 {QStringLiteral("streaming"), false}, {QStringLiteral("languages"), true}, {QStringLiteral("size"), 160609290.0}, {QStringLiteral("installed"), false},
                                  {QStringLiteral("downloadSize"), 160609290.0}}}},
                 {QStringLiteral("languages"), QVariantList{QVariantMap{{QStringLiteral("code"), QString()}, {QStringLiteral("name"), QStringLiteral("Detect automatically")}},
                                                            QVariantMap{{QStringLiteral("code"), QStringLiteral("en")}, {QStringLiteral("name"), QStringLiteral("English")}},
@@ -524,5 +538,5 @@ void VoiceController::loadDemo(const QString &scene) {
         m_hud = true;
     }
     if (scene == QLatin1String("download"))
-        m_askDownload = QStringLiteral("en");
+        m_askDownload = QStringLiteral("en-accurate");
 }

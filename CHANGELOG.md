@@ -4,6 +4,26 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Voice control understands you much better.** A new recommended model, English · accurate
+  (NVIDIA Parakeet TDT 0.6B, 661 MB, still entirely on this computer), re-reads each phrase when
+  you pause and its text replaces the quick live text. Live text and instant commands still come
+  from the small streaming model, so they are as fast as before; phrases that are only commands,
+  or one short word, keep the streaming text. The re-read adds about 0.35–0.45 s after a 3–5 s
+  phrase. On a test set of real recordings (meetings, accented conversation, phone calls, read
+  speech) the word error rate fell from 39 % to 13 %. Turning on voice for the
+  first time offers it (with the small model as the lighter choice); people who have only the
+  small model keep using it and see an upgrade offer in Settings › Voice.
+- Voice: a new European languages · accurate model (NVIDIA Parakeet v3, 25 languages, detected
+  automatically), next to Whisper.
+- Voice: quiet microphones are lifted by a gentle automatic gain, a high-pass filter removes hum
+  and DC offset, and the microphone is resampled with a proper low-pass filter. With a quiet
+  microphone the error rate fell from 72 % to 48 % (small model) and from 33 % to 18 % (accurate
+  model); at normal levels the small model went from 39 % to 34 %.
+- `serika voice transcribe` shows what the accurate pass changed and how long it took;
+  `SERIKA_VOICE_DUMP=<folder>` writes each phrase's audio and text there for troubleshooting
+  (off by default).
+
 ### Added
 - **Serika Pilot draws on your screen like a person with a pen.** Circles, arrows, boxes and
   underlines now draw themselves in with a hand-drawn marker look (the old precise look stays

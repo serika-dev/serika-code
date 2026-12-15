@@ -13,22 +13,33 @@ const HELP: &str = "\
 serika voice: local speech-to-text and instant voice commands
 
   serika voice status                  what is downloaded
-  serika voice install [en|multi] [-y] download the speech engine and a model
-  serika voice remove [all|engine|en|multi]
+  serika voice install [MODEL] [-y]    download the speech engine and a model (default en-accurate)
+  serika voice remove [all|engine|MODEL]
   serika voice devices                 list microphones
   serika voice mic-test [--device NAME]   open the microphone for under a second (audio is discarded)
   serika voice transcribe FILE.wav...  run WAV files through the pipeline
   serika voice listen [--seconds N]    transcribe the microphone
 
+Models:
+  en-accurate  English, accurate (NVIDIA Parakeet re-reads each phrase; live text from en)
+  en           English, fast and small (streaming)
+  eu           25 European languages, accurate (NVIDIA Parakeet v3; text after each pause)
+  multi        Whisper base, 99 languages (text after each pause)
+
 Options for transcribe and listen:
-  --model en|multi     model (default en)
+  --model MODEL        model (default: en-accurate when downloaded, else en)
   --language CODE      language for the multilingual model (default: detect)
   --instant            instant commands (as with Pilot on)
   --game               game mode: every word is a command
   --fast               transcribe: do not pace files like a live microphone
   --json               print every event as JSON
-  --model-dir DIR      try another sherpa-onnx model from a folder
+  --model-dir DIR      try another sherpa-onnx streaming or Whisper model from a folder
+  --final-dir DIR      re-read each phrase with a non-streaming NeMo transducer from a folder
   --press              listen: really press the keys (otherwise commands are only shown)
+
+Diagnostics:
+  SERIKA_VOICE_DUMP=DIR  write each phrase's 16 kHz audio (WAV) and its text (JSON) to DIR.
+                         Off by default; the audio is otherwise never written anywhere.
 ";
 
 struct Args {
@@ -39,7 +50,7 @@ struct Args {
 
 impl Args {
     fn parse(raw: &[String]) -> Self {
-        let takes_value = ["--model", "--language", "--seconds", "--device", "--model-dir", "--end-silence"];
+        let takes_value = ["--model", "--language", "--seconds", "--device", "--model-dir", "--final-dir", "--end-silence"];
         let mut out = Args { rest: Vec::new(), flags: Vec::new(), values: Vec::new() };
         let mut it = raw.iter();
         while let Some(arg) = it.next() {
@@ -59,9 +70,9 @@ impl Args {
     fn value(&self, name: &str) -> Option<&str> {
         self.values.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
-    fn options(&self) -> Options {
+    fn options(&self, data_dir: &std::path::Path) -> Options {
         Options {
-            model: self.value("--model").unwrap_or("en").to_string(),
+            model: self.value("--model").unwrap_or(voice::default_model(data_dir)).to_string(),
             language: self.value("--language").unwrap_or("").to_string(),
             device: self.value("--device").unwrap_or("").to_string(),
             end_silence_ms: self.value("--end-silence").and_then(|v| v.parse().ok()).unwrap_or(700),
@@ -69,6 +80,7 @@ impl Args {
             game: self.flag("--game"),
             bindings: None,
             model_dir: self.value("--model-dir").map(PathBuf::from),
+            final_dir: self.value("--final-dir").map(PathBuf::from),
         }
     }
 }
@@ -91,25 +103,38 @@ pub async fn run(runtime: &Runtime, raw: Vec<String>) -> serika_runtime::Result<
             println!("speech engine: sherpa-onnx {} — {}", voice::ENGINE_VERSION, if status["engine"]["installed"].as_bool() == Some(true) { "downloaded" } else { "not downloaded" });
             for m in status["models"].as_array().into_iter().flatten() {
                 println!(
-                    "  {:6} {:13} {:>9}  {}",
+                    "  {:12} {:30} {:>9}  {}{}",
                     m["id"].as_str().unwrap_or(""),
                     m["label"].as_str().unwrap_or(""),
                     mb(m["size"].as_u64().unwrap_or(0)),
-                    if m["installed"].as_bool() == Some(true) { "downloaded".to_string() } else { format!("{} to download", mb(m["downloadSize"].as_u64().unwrap_or(0))) }
+                    if m["installed"].as_bool() == Some(true) { "downloaded".to_string() } else { format!("{} to download", mb(m["downloadSize"].as_u64().unwrap_or(0))) },
+                    if m["recommended"].as_bool() == Some(true) { "  (recommended)" } else { "" }
                 );
             }
             println!("folder: {}", status["dir"].as_str().unwrap_or(""));
             Ok(0)
         }
         "install" => {
-            let id = args.rest.get(1).map(String::as_str).unwrap_or("en");
-            let spec = voice::model_spec(id).ok_or_else(|| err(format!("unknown model \"{id}\" (en or multi)")))?;
+            let id = args.rest.get(1).map(String::as_str).unwrap_or("en-accurate");
+            let names: Vec<&str> = voice::MODELS.iter().map(|m| m.id).collect();
+            let spec = voice::model_spec(id).ok_or_else(|| err(format!("unknown model \"{id}\" ({})", names.join(", "))))?;
             let size = voice::download_size(&runtime.paths.data_dir, id);
             if size == 0 {
                 println!("{} is already downloaded.", spec.label);
                 return Ok(0);
             }
-            println!("This downloads {} (the sherpa-onnx speech engine and the {} model) into", mb(size), spec.label);
+            let data = &runtime.paths.data_dir;
+            let mut parts = Vec::new();
+            if !voice::engine_installed(data) {
+                parts.push("the sherpa-onnx speech engine".to_string());
+            }
+            if !voice::model_installed(data, id) {
+                parts.push(format!("the {} model", spec.label));
+            }
+            if let Some(live) = spec.live.and_then(voice::model_spec).filter(|l| !voice::model_installed(data, l.id)) {
+                parts.push(format!("the {} model for live text", live.label));
+            }
+            println!("This downloads {} ({}) into", mb(size), parts.join(", "));
             println!("{}. Speech is then recognised on this computer; no audio leaves it.", voice::voice_dir(&runtime.paths.data_dir).display());
             if !args.flag("-y") && !args.flag("--yes") {
                 if !std::io::stdin().is_terminal() {
@@ -158,14 +183,18 @@ pub async fn run(runtime: &Runtime, raw: Vec<String>) -> serika_runtime::Result<
             if files.is_empty() {
                 return Err(err("give one or more WAV files"));
             }
-            let options = args.options();
+            let options = args.options(&runtime.paths.data_dir);
             let realtime = !args.flag("--fast");
             let json = args.flag("--json");
             let mut finals_latency = Vec::new();
             let mut first_partial = Vec::new();
             let mut instant_latency = Vec::new();
+            let mut final_pass = Vec::new();
             for file in &files {
                 let samples = voice::read_wav(file).map_err(err)?;
+                if json {
+                    println!("{}", serde_json::json!({"kind": "file", "path": file}));
+                }
                 let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
                 let sink_events = events.clone();
                 host.set_listener(Arc::new(move |e: Value| {
@@ -195,15 +224,22 @@ pub async fn run(runtime: &Runtime, raw: Vec<String>) -> serika_runtime::Result<
                     if let Some(p) = f["firstPartialMs"].as_f64() {
                         first_partial.push(p);
                     }
+                    if let Some(p) = f["finalPassMs"].as_f64() {
+                        final_pass.push(p);
+                    }
                     if !json {
                         println!(
-                            "{name}: \"{}\"  final {} ms after speech ended, first partial {} ms after it began{}",
+                            "{name}: \"{}\"  final {} ms after speech ended, first partial {} ms after it began{}{}",
                             f["text"].as_str().unwrap_or(""),
                             lat,
                             f["firstPartialMs"].as_f64().map(|v| v.to_string()).unwrap_or("-".into()),
                             match f["command"].as_str() {
                                 Some(c) => format!("  [command: {c}]"),
                                 None => String::new(),
+                            },
+                            match (f["finalPassMs"].as_f64(), f["streamingText"].as_str()) {
+                                (Some(ms), Some(fast)) => format!("\n    re-read {:.1} s of audio in {ms} ms; the fast model heard \"{fast}\"", f["finalPassAudioMs"].as_f64().unwrap_or(0.0) / 1000.0),
+                                _ => String::new(),
                             }
                         );
                     }
@@ -244,11 +280,12 @@ pub async fn run(runtime: &Runtime, raw: Vec<String>) -> serika_runtime::Result<
                 stats("final text after end of speech", &mut finals_latency);
                 stats("first partial after start of speech", &mut first_partial);
                 stats("instant command after end of word", &mut instant_latency);
+                stats("accurate re-read per phrase", &mut final_pass);
             }
             Ok(0)
         }
         "listen" => {
-            let options = args.options();
+            let options = args.options(&runtime.paths.data_dir);
             let seconds: u64 = args.value("--seconds").and_then(|s| s.parse().ok()).unwrap_or(30);
             let press = args.flag("--press");
             if options.instant && !press {

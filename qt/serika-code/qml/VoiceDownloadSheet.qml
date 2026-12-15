@@ -8,15 +8,18 @@ Sheet {
     readonly property var dict: ipc.strings
     function tr(key, fallback, values) { return Format.tr(dict, key, fallback, values) }
     readonly property string modelId: voice.askDownload
-    readonly property var model: {
+    function find(id) {
         const list = voice.status.models || []
         for (let i = 0; i < list.length; ++i)
-            if (list[i].id === modelId) return list[i]
+            if (list[i].id === id) return list[i]
         return null
     }
+    readonly property var model: find(modelId)
+    // The accurate model works with a small streaming one; that one alone is the lighter choice.
+    readonly property var smaller: model && model.live ? find(model.live) : null
 
     title: tr("VoiceDownloadTitle", "Download voice control?")
-    maxWidth: 520
+    maxWidth: 560
     onClosed: if (voice.askDownload.length > 0) voice.confirmDownload(false)
 
     Connections {
@@ -86,6 +89,15 @@ Sheet {
                 }
                 Text {
                     Layout.fillWidth: true
+                    visible: sheet.smaller !== null
+                    wrapMode: Text.WordWrap
+                    text: sheet.tr("VoiceDownloadAccurate", "It is a large download, but it understands you much better than the small model, especially with an accent, casual speech or a noisy room.")
+                    color: Theme.textSecondary
+                    font.family: Theme.sans
+                    font.pixelSize: 13
+                }
+                Text {
+                    Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     text: sheet.tr("VoiceDownloadWhere", "From the sherpa-onnx project (GitHub and Hugging Face), checked against fixed checksums. You can delete it in Settings › Voice.")
                     color: Theme.textDim
@@ -98,6 +110,12 @@ Sheet {
         RowLayout {
             Layout.fillWidth: true
             spacing: 10
+            GhostButton {
+                visible: sheet.smaller !== null && !sheet.smaller.installed
+                text: sheet.smaller ? sheet.tr("VoiceDownloadSmaller", "Small model only ({size})", { size: voice.formatSize(sheet.smaller.downloadSize || 0) }) : ""
+                implicitHeight: 40
+                onClicked: voice.confirmDownload(true, sheet.smaller.id)
+            }
             Item { Layout.fillWidth: true }
             GhostButton {
                 text: sheet.tr("PilotNotNow", "Not now")

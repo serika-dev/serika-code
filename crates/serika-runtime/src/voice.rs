@@ -4,10 +4,16 @@
 //!   libloading, so nothing here compiles C++. The library and a model download on first use,
 //!   only after the user agrees, are checked against the SHA-256 sums pinned below, and live in
 //!   `<data>/voice`. Settings can delete them again.
-//! * **Audio.** cpal captures the chosen (or default) microphone. Samples become 16 kHz mono and
-//!   stay in memory: nothing is written to disk and nothing is sent anywhere.
+//! * **Audio.** cpal captures the chosen (or default) microphone. Samples become 16 kHz mono
+//!   (windowed-sinc resampling), pass a high-pass filter and a slow automatic gain for quiet
+//!   microphones, and stay in memory: nothing is sent anywhere, and nothing is written to disk
+//!   unless SERIKA_VOICE_DUMP names a folder (a debugging aid, off by default).
 //! * **Endpointing.** An energy detector with an adaptive noise floor finds where speech starts
 //!   and where a pause ends it. The streaming model gives partial text while you speak.
+//! * **Accurate pass.** With the accurate English model (NVIDIA Parakeet TDT 0.6B), each finished
+//!   phrase (from 300 ms before speech to 300 ms after it) is re-read on its own thread and that
+//!   text replaces the streaming one. Live text and instant commands still come from the
+//!   streaming model, so they are as quick as before.
 //! * **Instant commands.** Short commands ("right", "jump", "hold left", "stop") are matched on
 //!   the partial text and fire keys at once, with no model round trip.
 //!
@@ -143,6 +149,8 @@ pub enum ModelKind {
     Streaming,
     /// Whisper: text for each finished phrase (any of its 99 languages).
     Whisper,
+    /// A non-streaming NeMo transducer (NVIDIA Parakeet TDT): text for each finished phrase.
+    Transducer,
 }
 
 #[derive(Debug)]
@@ -154,6 +162,13 @@ pub struct ModelSpec {
     pub files: &'static [ModelFile],
     /// Encoder, decoder, joiner (empty for Whisper), tokens: names from `files`.
     pub parts: [&'static str; 4],
+    /// A streaming model that gives the live text and instant commands while this one writes
+    /// each phrase's final text. It is downloaded along with this one.
+    pub live: Option<&'static str>,
+    /// Offered first when voice is set up.
+    pub recommended: bool,
+    /// The user picks a language (Whisper); the others know theirs or detect it.
+    pub languages: bool,
 }
 
 macro_rules! hf {
@@ -164,9 +179,45 @@ macro_rules! hf {
 
 pub const MODELS: &[ModelSpec] = &[
     ModelSpec {
+        id: "en-accurate",
+        label: "English · accurate",
+        description: "NVIDIA Parakeet: far fewer mistakes with accents, casual speech and noise. Text still appears while you speak and instant commands react at once; each phrase is re-read when you pause.",
+        kind: ModelKind::Transducer,
+        files: &[
+            ModelFile {
+                name: "parakeet-encoder.int8.onnx",
+                url: hf!("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "84b478d541cdbf0c296a7ab5f1e20a6f8f998114", "encoder.int8.onnx"),
+                sha256: "92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b",
+                size: 652_282_309,
+            },
+            ModelFile {
+                name: "parakeet-decoder.int8.onnx",
+                url: hf!("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "84b478d541cdbf0c296a7ab5f1e20a6f8f998114", "decoder.int8.onnx"),
+                sha256: "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41",
+                size: 7_257_753,
+            },
+            ModelFile {
+                name: "parakeet-joiner.int8.onnx",
+                url: hf!("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "84b478d541cdbf0c296a7ab5f1e20a6f8f998114", "joiner.int8.onnx"),
+                sha256: "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428",
+                size: 1_739_080,
+            },
+            ModelFile {
+                name: "parakeet-tokens.txt",
+                url: hf!("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "84b478d541cdbf0c296a7ab5f1e20a6f8f998114", "tokens.txt"),
+                sha256: "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d",
+                size: 9_384,
+            },
+        ],
+        parts: ["parakeet-encoder.int8.onnx", "parakeet-decoder.int8.onnx", "parakeet-joiner.int8.onnx", "parakeet-tokens.txt"],
+        live: Some("en"),
+        recommended: true,
+        languages: false,
+    },
+    ModelSpec {
         id: "en",
-        label: "English",
-        description: "Streaming: text appears while you speak and instant commands react at once.",
+        label: "English · fast",
+        description: "Small and quick to download. Text appears while you speak and instant commands react at once, but it often mishears accents, casual speech and noisy rooms.",
         kind: ModelKind::Streaming,
         files: &[
             ModelFile {
@@ -195,6 +246,45 @@ pub const MODELS: &[ModelSpec] = &[
             },
         ],
         parts: ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"],
+        live: None,
+        recommended: false,
+        languages: false,
+    },
+    ModelSpec {
+        id: "eu",
+        label: "European languages · accurate",
+        description: "NVIDIA Parakeet v3: 25 European languages, detected as you speak. Text arrives after each pause, not while you speak.",
+        kind: ModelKind::Transducer,
+        files: &[
+            ModelFile {
+                name: "parakeet3-encoder.int8.onnx",
+                url: hf!("sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "47ae16ffe8296c615b38407145d645adf5f9e8c0", "encoder.int8.onnx"),
+                sha256: "269c3819b33395c9a85b68afa6378d76cb52ccb2f38cb9e657285c23e0a1ebe8",
+                size: 653_312_901,
+            },
+            ModelFile {
+                name: "parakeet3-decoder.int8.onnx",
+                url: hf!("sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "47ae16ffe8296c615b38407145d645adf5f9e8c0", "decoder.int8.onnx"),
+                sha256: "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5",
+                size: 11_845_274,
+            },
+            ModelFile {
+                name: "parakeet3-joiner.int8.onnx",
+                url: hf!("sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "47ae16ffe8296c615b38407145d645adf5f9e8c0", "joiner.int8.onnx"),
+                sha256: "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98",
+                size: 6_355_277,
+            },
+            ModelFile {
+                name: "parakeet3-tokens.txt",
+                url: hf!("sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "47ae16ffe8296c615b38407145d645adf5f9e8c0", "tokens.txt"),
+                sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+                size: 93_939,
+            },
+        ],
+        parts: ["parakeet3-encoder.int8.onnx", "parakeet3-decoder.int8.onnx", "parakeet3-joiner.int8.onnx", "parakeet3-tokens.txt"],
+        live: None,
+        recommended: false,
+        languages: false,
     },
     ModelSpec {
         id: "multi",
@@ -222,8 +312,21 @@ pub const MODELS: &[ModelSpec] = &[
             },
         ],
         parts: ["base-encoder.int8.onnx", "base-decoder.int8.onnx", "", "base-tokens.txt"],
+        live: None,
+        recommended: false,
+        languages: true,
     },
 ];
+
+/// The model used when none was chosen: the accurate English one once it is downloaded, else
+/// the small one (so voice keeps working for people who have only that).
+pub fn default_model(data_dir: &Path) -> &'static str {
+    if model_ready(data_dir, "en-accurate") || !model_ready(data_dir, "en") {
+        "en-accurate"
+    } else {
+        "en"
+    }
+}
 
 pub fn model_spec(id: &str) -> Option<&'static ModelSpec> {
     MODELS.iter().find(|m| m.id == id)
@@ -319,13 +422,31 @@ pub fn model_installed(data_dir: &Path, id: &str) -> bool {
             .all(|f| std::fs::metadata(dir.join(f.name)).map(|m| m.len() == f.size).unwrap_or(false))
 }
 
-/// Bytes still to download before `id` works: the engine (if missing) and the model.
-pub fn download_size(data_dir: &Path, id: &str) -> u64 {
-    let engine = if engine_installed(data_dir) { 0 } else { engine_asset().map(|a| a.size).unwrap_or(0) };
-    let model = if model_installed(data_dir, id) { 0 } else { model_spec(id).map(|m| m.files.iter().map(|f| f.size).sum()).unwrap_or(0) };
-    engine + model
+/// The model and the live model it works with (if any) are downloaded.
+pub fn model_ready(data_dir: &Path, id: &str) -> bool {
+    let Some(spec) = model_spec(id) else { return false };
+    model_installed(data_dir, id) && spec.live.is_none_or(|live| model_installed(data_dir, live))
 }
 
+/// The models `id` needs: itself, then its live model.
+fn needed(id: &str) -> Vec<&'static ModelSpec> {
+    let Some(spec) = model_spec(id) else { return Vec::new() };
+    let mut out = vec![spec];
+    if let Some(live) = spec.live.and_then(model_spec) {
+        out.push(live);
+    }
+    out
+}
+
+/// Bytes still to download before `id` works: the engine (if missing), the model and its live
+/// model.
+pub fn download_size(data_dir: &Path, id: &str) -> u64 {
+    let engine = if engine_installed(data_dir) { 0 } else { engine_asset().map(|a| a.size).unwrap_or(0) };
+    let models: u64 = needed(id).iter().filter(|m| !model_installed(data_dir, m.id)).map(|m| model_size(m.id)).sum();
+    engine + models
+}
+
+/// The model's own files (without its live model).
 pub fn model_size(id: &str) -> u64 {
     model_spec(id).map(|m| m.files.iter().map(|f| f.size).sum()).unwrap_or(0)
 }
@@ -443,7 +564,7 @@ pub async fn install(
     cancel: &CancellationToken,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
 ) -> Result<(), String> {
-    let spec = model_spec(id).ok_or_else(|| format!("unknown voice model \"{id}\""))?;
+    model_spec(id).ok_or_else(|| format!("unknown voice model \"{id}\""))?;
     let asset = engine_asset().ok_or("voice control has no speech engine for this kind of computer")?;
     let total = download_size(data_dir, id);
     let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -473,8 +594,12 @@ pub async fn install(
         extracted?;
         std::fs::write(dir.join(MARKER), asset.sha256).map_err(|err| err.to_string())?;
     }
-    if !model_installed(data_dir, id) {
-        let dir = model_dir(data_dir, id);
+    // The small live model first: it is quick, and voice works with it alone.
+    for spec in needed(id).into_iter().rev() {
+        if model_installed(data_dir, spec.id) {
+            continue;
+        }
+        let dir = model_dir(data_dir, spec.id);
         let _ = std::fs::remove_file(dir.join(MARKER));
         for file in spec.files {
             let dest = dir.join(file.name);
@@ -561,7 +686,7 @@ struct OnlineModelConfig {
     kaldi: One,
 }
 
-/// `SherpaOnnxOnlineRecognizerConfig`, with zeroed room after it in case a field was added.
+/// `SherpaOnnxOnlineRecognizerConfig` (sherpa-onnx 2.0.4 c-api.h).
 #[repr(C)]
 struct OnlineRecognizerConfig {
     feat: FeatureConfig,
@@ -581,9 +706,9 @@ struct OnlineRecognizerConfig {
     hotwords_buf: P,
     hotwords_buf_size: i32,
     hr: Three,
-    _spare: [u64; 64],
 }
 
+/// `SherpaOnnxOfflineWhisperModelConfig`.
 #[repr(C)]
 struct OfflineWhisper {
     encoder: P,
@@ -595,9 +720,81 @@ struct OfflineWhisper {
     enable_segment_timestamps: i32,
 }
 
-/// The start of `SherpaOnnxOfflineModelConfig`; every later field stays zero (its default).
+/// `SherpaOnnxOfflineSenseVoiceModelConfig`.
 #[repr(C)]
-struct OfflineModelPrefix {
+struct OfflineSenseVoice {
+    model: P,
+    language: P,
+    use_itn: i32,
+}
+
+/// `SherpaOnnxOfflineMoonshineModelConfig`.
+#[repr(C)]
+struct OfflineMoonshine {
+    preprocessor: P,
+    encoder: P,
+    uncached_decoder: P,
+    cached_decoder: P,
+    merged_decoder: P,
+}
+
+/// `SherpaOnnxOfflineCanaryModelConfig`.
+#[repr(C)]
+struct OfflineCanary {
+    encoder: P,
+    decoder: P,
+    src_lang: P,
+    tgt_lang: P,
+    use_pnc: i32,
+}
+
+/// `SherpaOnnxOfflineFunASRNanoModelConfig`.
+#[repr(C)]
+struct OfflineFunAsrNano {
+    encoder_adaptor: P,
+    llm: P,
+    embedding: P,
+    tokenizer: P,
+    system_prompt: P,
+    user_prompt: P,
+    max_new_tokens: i32,
+    temperature: f32,
+    top_p: f32,
+    seed: i32,
+    language: P,
+    itn: i32,
+    hotwords: P,
+}
+
+/// `SherpaOnnxOfflineQwen3ASRModelConfig`.
+#[repr(C)]
+struct OfflineQwen3Asr {
+    conv_frontend: P,
+    encoder: P,
+    decoder: P,
+    tokenizer: P,
+    max_total_len: i32,
+    max_new_tokens: i32,
+    temperature: f32,
+    top_p: f32,
+    seed: i32,
+    hotwords: P,
+}
+
+/// `SherpaOnnxOfflineCohereTranscribeModelConfig`.
+#[repr(C)]
+struct OfflineCohere {
+    encoder: P,
+    decoder: P,
+    language: P,
+    use_punct: i32,
+    use_itn: i32,
+}
+
+/// `SherpaOnnxOfflineModelConfig` (sherpa-onnx 2.0.4 c-api.h), field for field. Only one model
+/// family is filled in; everything else stays zero, which the library reads as "not used".
+#[repr(C)]
+struct OfflineModelConfig {
     transducer: Three,
     paraformer: One,
     nemo_ctc: One,
@@ -607,16 +804,51 @@ struct OfflineModelPrefix {
     num_threads: i32,
     debug: i32,
     provider: P,
+    model_type: P,
+    modeling_unit: P,
+    bpe_vocab: P,
+    telespeech_ctc: P,
+    sense_voice: OfflineSenseVoice,
+    moonshine: OfflineMoonshine,
+    fire_red_asr: Two,
+    dolphin: One,
+    zipformer_ctc: One,
+    canary: OfflineCanary,
+    wenet_ctc: One,
+    omnilingual: One,
+    medasr: One,
+    funasr_nano: OfflineFunAsrNano,
+    fire_red_asr_ctc: One,
+    qwen3_asr: OfflineQwen3Asr,
+    cohere_transcribe: OfflineCohere,
+    w2v_bert_ctc: One,
+    kaldi: One,
 }
 
-/// `SherpaOnnxOfflineRecognizerConfig`: only the leading fields are set, the rest (model
-/// families, LM, decoding method, hotwords) stays zero, which the library reads as defaults.
-/// The zeroed tail is far larger than the real struct.
+/// `SherpaOnnxOfflineLMConfig`.
+#[repr(C)]
+struct OfflineLm {
+    model: P,
+    scale: f32,
+}
+
+/// `SherpaOnnxOfflineRecognizerConfig` (sherpa-onnx 2.0.4 c-api.h), field for field. Zeroed
+/// fields are the library's defaults. The layout test below checks sizes and offsets against
+/// the C header.
 #[repr(C)]
 struct OfflineRecognizerConfig {
     feat: FeatureConfig,
-    model: OfflineModelPrefix,
-    _rest: [u64; 1024],
+    model: OfflineModelConfig,
+    lm: OfflineLm,
+    decoding_method: P,
+    max_active_paths: i32,
+    hotwords_file: P,
+    hotwords_score: f32,
+    rule_fsts: P,
+    rule_fars: P,
+    blank_penalty: f32,
+    hr: Three,
+    ctc_fst_decoder: PtrInt,
 }
 
 /// The first field of `SherpaOnnxOnlineRecognizerResult`.
@@ -732,6 +964,36 @@ fn threads() -> i32 {
     std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(1, 4) as i32).unwrap_or(2)
 }
 
+/// Threads for an offline model (Whisper, Parakeet): SERIKA_VOICE_THREADS overrides it, for
+/// tuning.
+fn offline_threads() -> i32 {
+    std::env::var("SERIKA_VOICE_THREADS").ok().and_then(|v| v.parse().ok()).map(|n: i32| n.clamp(1, 16)).unwrap_or_else(threads)
+}
+
+/// Text of `audio` from an offline recognizer.
+fn offline_text(api: &Api, rec: Handle, audio: &[f32]) -> String {
+    // SAFETY: valid handles; the stream is destroyed before returning.
+    let text = unsafe {
+        let stream = (api.offline_stream)(rec);
+        if stream.is_null() {
+            return String::new();
+        }
+        (api.offline_accept)(stream, SAMPLE_RATE as i32, audio.as_ptr(), audio.len() as i32);
+        (api.offline_decode)(rec, stream);
+        let json = (api.offline_json)(stream);
+        let raw = cstr(json);
+        if !json.is_null() {
+            (api.offline_json_free)(json);
+        }
+        (api.offline_stream_destroy)(stream);
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default()
+    };
+    text.trim().to_string()
+}
+
 /// Where a model's files are.
 #[derive(Debug, Clone)]
 pub struct ModelPaths {
@@ -756,8 +1018,8 @@ impl ModelPaths {
 
     /// Any sherpa-onnx streaming transducer or Whisper model in a folder (for trying other
     /// models from the command line): encoder*, decoder*, joiner* and *tokens.txt, preferring
-    /// int8 files.
-    pub fn guess(dir: &Path) -> Result<Self, String> {
+    /// int8 files. With `offline`, a transducer is a non-streaming NeMo one (Parakeet).
+    pub fn guess(dir: &Path, offline: bool) -> Result<Self, String> {
         let names: Vec<String> = std::fs::read_dir(dir)
             .map_err(|err| format!("{}: {err}", dir.display()))?
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
@@ -771,7 +1033,11 @@ impl ModelPaths {
         let encoder = pick("encoder").ok_or("no encoder*.onnx in the folder")?;
         let decoder = pick("decoder").ok_or("no decoder*.onnx in the folder")?;
         let joiner = pick("joiner");
-        let kind = if joiner.is_some() { ModelKind::Streaming } else { ModelKind::Whisper };
+        let kind = match (joiner.is_some(), offline) {
+            (true, false) => ModelKind::Streaming,
+            (true, true) => ModelKind::Transducer,
+            (false, _) => ModelKind::Whisper,
+        };
         Ok(Self { kind, encoder, decoder, joiner, tokens })
     }
 }
@@ -827,26 +1093,40 @@ impl Model {
                 }
                 Ok(Model::Online { api, handle })
             }
-            ModelKind::Whisper => {
+            ModelKind::Whisper | ModelKind::Transducer => {
                 let (enc, dec, tokens) = (path_c(&paths.encoder)?, path_c(&paths.decoder)?, path_c(&paths.tokens)?);
                 let provider = CString::new("cpu").unwrap();
+                let method = CString::new("greedy_search").unwrap();
                 let language = CString::new(language).map_err(|_| "bad language")?;
                 let task = CString::new("transcribe").unwrap();
+                let nemo = CString::new("nemo_transducer").unwrap();
+                let joiner = match &paths.joiner {
+                    Some(j) => Some(path_c(j)?),
+                    None => None,
+                };
                 // SAFETY: as above.
                 let mut config: Box<OfflineRecognizerConfig> = Box::new(unsafe { std::mem::zeroed() });
+                // Parakeet reads its own feature size (128) from the model; 80 is Whisper's.
                 config.feat = FeatureConfig { sample_rate: SAMPLE_RATE as i32, feature_dim: 80 };
-                config.model.whisper = OfflineWhisper {
-                    encoder: enc.as_ptr(),
-                    decoder: dec.as_ptr(),
-                    language: language.as_ptr(),
-                    task: task.as_ptr(),
-                    tail_paddings: -1,
-                    enable_token_timestamps: 0,
-                    enable_segment_timestamps: 0,
-                };
+                if paths.kind == ModelKind::Whisper {
+                    config.model.whisper = OfflineWhisper {
+                        encoder: enc.as_ptr(),
+                        decoder: dec.as_ptr(),
+                        language: language.as_ptr(),
+                        task: task.as_ptr(),
+                        tail_paddings: -1,
+                        enable_token_timestamps: 0,
+                        enable_segment_timestamps: 0,
+                    };
+                } else {
+                    let joiner = joiner.as_ref().ok_or("a transducer model needs a joiner")?;
+                    config.model.transducer = Three { a: enc.as_ptr(), b: dec.as_ptr(), c: joiner.as_ptr() };
+                    config.model.model_type = nemo.as_ptr();
+                }
                 config.model.tokens = tokens.as_ptr();
-                config.model.num_threads = threads();
+                config.model.num_threads = offline_threads();
                 config.model.provider = provider.as_ptr();
+                config.decoding_method = method.as_ptr();
                 // SAFETY: as above.
                 let handle = unsafe { (api.offline_create)(&*config) };
                 if handle.is_null() {
@@ -857,6 +1137,12 @@ impl Model {
         }
     }
 
+    /// Decode one finished phrase with an offline model ("" for a streaming one).
+    fn transcribe(&self, audio: &[f32]) -> String {
+        let Model::Offline { api, handle } = self else { return String::new() };
+        offline_text(api, *handle, audio)
+    }
+
     fn decoder(self: &Arc<Self>) -> Box<dyn Decoder> {
         match &**self {
             Model::Online { api, handle } => {
@@ -864,7 +1150,7 @@ impl Model {
                 let stream = unsafe { (api.online_stream)(*handle) };
                 Box::new(OnlineDecoder { model: self.clone(), api: api.clone(), rec: *handle, stream, last: String::new() })
             }
-            Model::Offline { api, handle } => Box::new(WhisperDecoder {
+            Model::Offline { api, handle } => Box::new(PhraseDecoder {
                 _model: self.clone(),
                 api: api.clone(),
                 rec: *handle,
@@ -986,9 +1272,9 @@ impl Drop for OnlineDecoder {
     }
 }
 
-/// Whisper decodes a whole phrase. While you speak it re-reads the phrase about once a second
-/// when that is cheap, so there is still something to show.
-struct WhisperDecoder {
+/// An offline model (Whisper, Parakeet) decodes a whole phrase. While you speak it re-reads the
+/// phrase about once a second when that is cheap, so there is still something to show.
+struct PhraseDecoder {
     _model: Arc<Model>,
     api: Arc<Api>,
     rec: Handle,
@@ -999,40 +1285,22 @@ struct WhisperDecoder {
 }
 
 // SAFETY: as for OnlineDecoder.
-unsafe impl Send for WhisperDecoder {}
+unsafe impl Send for PhraseDecoder {}
 
-impl WhisperDecoder {
+impl PhraseDecoder {
     fn decode(&mut self) -> String {
         let started = Instant::now();
         // Whisper reads at most 30 s; longer phrases keep their end.
         let max = SAMPLE_RATE as usize * 29;
         let audio = if self.audio.len() > max { &self.audio[self.audio.len() - max..] } else { &self.audio[..] };
-        // SAFETY: valid handles; the stream is destroyed before returning.
-        let text = unsafe {
-            let stream = (self.api.offline_stream)(self.rec);
-            if stream.is_null() {
-                return String::new();
-            }
-            (self.api.offline_accept)(stream, SAMPLE_RATE as i32, audio.as_ptr(), audio.len() as i32);
-            (self.api.offline_decode)(self.rec, stream);
-            let json = (self.api.offline_json)(stream);
-            let raw = cstr(json);
-            if !json.is_null() {
-                (self.api.offline_json_free)(json);
-            }
-            (self.api.offline_stream_destroy)(stream);
-            serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_default()
-        };
+        let text = offline_text(&self.api, self.rec, audio);
         self.last_cost = started.elapsed();
         self.decoded_len = self.audio.len();
-        text.trim().to_string()
+        text
     }
 }
 
-impl Decoder for WhisperDecoder {
+impl Decoder for PhraseDecoder {
     fn accept(&mut self, samples: &[f32]) {
         self.audio.extend_from_slice(samples);
     }
@@ -1151,6 +1419,11 @@ impl Vad {
         self.last_voiced
     }
 
+    /// Frames seen so far.
+    pub fn frames(&self) -> u64 {
+        self.frame
+    }
+
     /// Feed one 20 ms frame. Returns the event, the frame's level in dBFS, and whether it was
     /// voiced.
     pub fn push(&mut self, frame: &[f32]) -> (VadEvent, f32, bool) {
@@ -1227,17 +1500,72 @@ pub fn meter(db: f32) -> f32 {
 // Resampling to 16 kHz mono
 // =============================================================================================
 
-/// Box-filtered linear resampler: averages over each output step when downsampling, which
-/// keeps aliasing low enough for speech, and interpolates when upsampling.
+/// Windowed-sinc resampler (Kaiser window, 16 zero crossings each side). Downsampling low-passes
+/// just below the new Nyquist frequency first, so consonants above 8 kHz do not fold back into
+/// the band the models listen to. Any ratio works (44.1 kHz too), with a precomputed table.
 pub struct Resampler {
     step: f64,
     pos: f64,
     buf: Vec<f32>,
+    /// The kernel's half width in input samples.
+    half: f64,
+    /// The kernel from 0 to `half`, `TABLE_RES` entries per input sample.
+    table: Vec<f32>,
+    /// The old box filter (SERIKA_VOICE_FRONTEND=boxresample), for comparisons.
+    boxed: bool,
+}
+
+const TABLE_RES: usize = 256;
+
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
+    while term > sum * 1e-12 {
+        term *= (x / (2.0 * k)).powi(2);
+        sum += term;
+        k += 1.0;
+    }
+    sum
 }
 
 impl Resampler {
     pub fn new(from: u32, to: u32) -> Self {
-        Self { step: from as f64 / to as f64, pos: 0.0, buf: Vec::new() }
+        let step = from as f64 / to as f64;
+        // Cutoff as a fraction of the input's Nyquist frequency: 92 % of the output's when
+        // downsampling (7.4 kHz for 16 kHz), of the input's when upsampling.
+        let fc = (1.0 / step).min(1.0) * 0.92;
+        let zero_crossings = 16.0;
+        let half = zero_crossings / fc;
+        let beta = 8.0;
+        let n = (half * TABLE_RES as f64).ceil() as usize + 2;
+        let norm = bessel_i0(beta);
+        let table = (0..n)
+            .map(|i| {
+                let d = i as f64 / TABLE_RES as f64;
+                let r = (d / half).min(1.0);
+                let window = bessel_i0(beta * (1.0 - r * r).sqrt()) / norm;
+                let x = std::f64::consts::PI * fc * d;
+                let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+                (fc * sinc * window) as f32
+            })
+            .collect();
+        let boxed = std::env::var("SERIKA_VOICE_FRONTEND").map(|f| f.contains("boxresample")).unwrap_or(false);
+        let pad = if boxed { 0 } else { half.ceil() as usize };
+        Self { step, pos: pad as f64, buf: vec![0.0; pad], half, table, boxed }
+    }
+
+    /// How many input samples an output lags behind: feed this many zeros to flush the end.
+    pub fn lookahead(&self) -> usize {
+        self.half.ceil() as usize + 2
+    }
+
+    fn kernel(&self, d: f64) -> f32 {
+        let x = d.abs() * TABLE_RES as f64;
+        let i = x as usize;
+        if i + 1 >= self.table.len() {
+            return 0.0;
+        }
+        let frac = (x - i as f64) as f32;
+        self.table[i] * (1.0 - frac) + self.table[i + 1] * frac
     }
 
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
@@ -1245,6 +1573,29 @@ impl Resampler {
             out.extend_from_slice(input);
             return;
         }
+        if self.boxed {
+            return self.process_box(input, out);
+        }
+        self.buf.extend_from_slice(input);
+        while self.pos + self.half + 1.0 < self.buf.len() as f64 {
+            let lo = (self.pos - self.half).ceil().max(0.0) as usize;
+            let hi = ((self.pos + self.half).floor() as usize).min(self.buf.len() - 1);
+            let mut acc = 0.0f32;
+            for (i, s) in self.buf[lo..=hi].iter().enumerate() {
+                acc += s * self.kernel(self.pos - (lo + i) as f64);
+            }
+            out.push(acc);
+            self.pos += self.step;
+        }
+        let drop = ((self.pos - self.half).floor() as isize - 1).max(0) as usize;
+        if drop > 0 {
+            let drop = drop.min(self.buf.len());
+            self.buf.drain(..drop);
+            self.pos -= drop as f64;
+        }
+    }
+
+    fn process_box(&mut self, input: &[f32], out: &mut Vec<f32>) {
         self.buf.extend_from_slice(input);
         let half = (self.step / 2.0).max(0.5);
         while self.pos + half + 1.0 < self.buf.len() as f64 {
@@ -2583,7 +2934,10 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
     let mut out = Vec::with_capacity(mono.len() * SAMPLE_RATE as usize / rate as usize + 1);
     let mut resampler = Resampler::new(rate, SAMPLE_RATE);
     resampler.process(&mono, &mut out);
-    resampler.process(&vec![0.0; 64], &mut out);
+    resampler.process(&vec![0.0; resampler.lookahead() + 64], &mut out);
+    if rate != SAMPLE_RATE {
+        out.truncate((mono.len() as f64 * SAMPLE_RATE as f64 / rate as f64).round() as usize);
+    }
     Ok(out)
 }
 
@@ -2608,11 +2962,24 @@ pub struct Options {
     /// A folder with another sherpa-onnx model to use instead (command line only).
     #[serde(skip)]
     pub model_dir: Option<PathBuf>,
+    /// A folder with a non-streaming transducer that re-reads each phrase (command line only).
+    #[serde(skip)]
+    pub final_dir: Option<PathBuf>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { model: "en".into(), language: String::new(), device: String::new(), end_silence_ms: 700, instant: false, game: false, bindings: None, model_dir: None }
+        Self {
+            model: "en".into(),
+            language: String::new(),
+            device: String::new(),
+            end_silence_ms: 700,
+            instant: false,
+            game: false,
+            bindings: None,
+            model_dir: None,
+            final_dir: None,
+        }
     }
 }
 
@@ -2660,11 +3027,279 @@ fn ms(clock: Instant) -> f64 {
     (clock.elapsed().as_secs_f64() * 1000.0).round()
 }
 
+/// Audio kept after the last voiced frame for the accurate pass, so a soft final consonant
+/// (below the detector's threshold) is still in it.
+const TAIL: usize = SAMPLE_RATE as usize * 3 / 10;
+
+/// A phrase that ended, on its way out: the streaming text, what instant commands used of it,
+/// its timing and its audio (with the pre-roll before speech started).
+struct FinalJob {
+    utterance: u64,
+    text: String,
+    /// Words of `text` that instant commands used.
+    consumed: usize,
+    commands: usize,
+    game: bool,
+    /// Wall ms (session clock) where speech started and ended, and of the first partial.
+    start: f64,
+    end: f64,
+    first_partial: Option<f64>,
+    audio: Vec<f32>,
+    /// Re-read the audio with the accurate model. Not for game mode, nor for phrases that were
+    /// commands: those already fired, and their text is not sent anywhere.
+    reread: bool,
+}
+
+fn final_event(job: &FinalJob, text: &str, at: f64) -> Value {
+    let all = words(text);
+    let rest = if job.game {
+        String::new()
+    } else if job.consumed == 0 {
+        text.to_string()
+    } else {
+        capitalize(&all[job.consumed.min(all.len())..].iter().map(|w| w.raw.as_str()).collect::<Vec<_>>().join(" "))
+    };
+    let command = if rest.is_empty() { None } else { classify_utterance(&rest) };
+    json!({
+        "kind": "final",
+        "utterance": job.utterance,
+        "text": text,
+        "rest": rest,
+        "command": command,
+        "commands": job.commands,
+        "game": job.game,
+        "atMs": at,
+        "speechStartMs": job.start.round(),
+        "speechEndMs": job.end.round(),
+        "latencyMs": (at - job.end).round(),
+        "firstPartialMs": job.first_partial.map(|p| (p - job.start).round()),
+    })
+}
+
+/// Finish a phrase: with an accurate model, re-read its audio and let that text replace the
+/// streaming one; then send the final event (and write the audio when SERIKA_VOICE_DUMP asks).
+fn deliver(job: FinalJob, accurate: Option<&Model>, clock: Instant, listener: &Listener) {
+    let mut text = job.text.clone();
+    let mut pass = None;
+    if let (Some(model), true) = (accurate, job.reread) {
+        let started = Instant::now();
+        text = tidy(&model.transcribe(&job.audio));
+        pass = Some(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut event = final_event(&job, &text, ms(clock));
+    if let Some(cost) = pass {
+        event["streamingText"] = json!(job.text);
+        event["finalPassMs"] = json!(cost.round());
+        event["finalPassAudioMs"] = json!((job.audio.len() as f64 * 1000.0 / SAMPLE_RATE as f64).round());
+    }
+    if let Some(dir) = dump_dir() {
+        dump_phrase(dir, &job, &event);
+    }
+    listener(event);
+}
+
+/// SERIKA_VOICE_DUMP=<folder>: every phrase's 16 kHz audio is written there as a WAV file (with
+/// its text next to it), for looking into recognition problems. Off unless set.
+fn dump_dir() -> Option<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = PathBuf::from(std::env::var_os("SERIKA_VOICE_DUMP").filter(|v| !v.is_empty())?);
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => {
+                tracing::warn!("voice: SERIKA_VOICE_DUMP is set; phrases are written to {}", dir.display());
+                Some(dir)
+            }
+            Err(err) => {
+                tracing::warn!("voice: SERIKA_VOICE_DUMP {}: {err}", dir.display());
+                None
+            }
+        }
+    })
+    .as_deref()
+}
+
+fn dump_phrase(dir: &Path, job: &FinalJob, event: &Value) {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let base = dir.join(format!("phrase-{stamp}-{:04}", job.utterance));
+    if let Err(err) = write_wav(&base.with_extension("wav"), &job.audio) {
+        tracing::warn!("voice: could not write {}: {err}", base.display());
+        return;
+    }
+    let _ = std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(event).unwrap_or_default());
+}
+
+/// Write 16 kHz mono samples as a 16-bit PCM WAV file.
+pub fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {
+    let bytes = (samples.len() * 2) as u32;
+    let mut data = Vec::with_capacity(44 + samples.len() * 2);
+    data.extend(b"RIFF");
+    data.extend((36 + bytes).to_le_bytes());
+    data.extend(b"WAVEfmt ");
+    data.extend(16u32.to_le_bytes());
+    data.extend(1u16.to_le_bytes());
+    data.extend(1u16.to_le_bytes());
+    data.extend(SAMPLE_RATE.to_le_bytes());
+    data.extend((SAMPLE_RATE * 2).to_le_bytes());
+    data.extend(2u16.to_le_bytes());
+    data.extend(16u16.to_le_bytes());
+    data.extend(b"data");
+    data.extend(bytes.to_le_bytes());
+    for s in samples {
+        data.extend(((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+    }
+    std::fs::write(path, data)
+}
+
+/// The accurate pass runs on its own thread: the streaming model keeps listening (and instant
+/// commands keep firing) while a phrase is re-read. Every final goes through it, so they stay
+/// in order. It loads its model itself, so a session starts listening at once.
+struct Finalizer {
+    tx: Sender<FinalJob>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+fn spawn_finalizer(load: Loader, clock: Instant, listener: Listener) -> Finalizer {
+    let (tx, rx) = mpsc::channel::<FinalJob>();
+    let thread = std::thread::Builder::new()
+        .name("serika-voice-final".into())
+        .spawn(move || {
+            let model = match load() {
+                Ok(model) => Some(model),
+                Err(err) => {
+                    listener(json!({"kind": "warning", "code": "accurate", "message": format!("The accurate model did not load, so the fast model's text is used: {err}")}));
+                    None
+                }
+            };
+            while let Ok(job) = rx.recv() {
+                deliver(job, model.as_deref(), clock, &listener);
+            }
+        })
+        .expect("spawn voice final-pass thread");
+    Finalizer { tx, thread }
+}
+
+/// Light clean-up of the 16 kHz signal before anything listens to it.
+struct FrontEnd {
+    /// High-pass at 80 Hz: DC offset, desk rumble and hum go before the detector and the models.
+    hpf: Option<Biquad>,
+    /// A slow automatic gain that lifts quiet microphones.
+    agc: Option<Agc>,
+}
+
+impl FrontEnd {
+    /// Both on; SERIKA_VOICE_FRONTEND=nohpf,noagc turns them off (for comparisons).
+    fn new() -> Self {
+        let flags = std::env::var("SERIKA_VOICE_FRONTEND").unwrap_or_default();
+        Self {
+            hpf: (!flags.contains("nohpf")).then(|| Biquad::highpass(80.0, SAMPLE_RATE as f32)),
+            agc: (!flags.contains("noagc")).then(Agc::default),
+        }
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        if let Some(hpf) = self.hpf.as_mut() {
+            hpf.process(samples);
+        }
+    }
+
+    fn frame(&mut self, frame: &mut [f32]) {
+        if let Some(agc) = self.agc.as_mut() {
+            agc.process(frame);
+        }
+    }
+}
+
+/// A second-order IIR section (RBJ cookbook), direct form I.
+#[derive(Clone, Copy)]
+struct Biquad {
+    b: [f32; 3],
+    a: [f32; 2],
+    x: [f32; 2],
+    y: [f32; 2],
+}
+
+impl Biquad {
+    fn highpass(freq: f32, rate: f32) -> Self {
+        let w = 2.0 * std::f32::consts::PI * freq / rate;
+        let alpha = w.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
+        let cos = w.cos();
+        let a0 = 1.0 + alpha;
+        let b = [(1.0 + cos) / 2.0 / a0, -(1.0 + cos) / a0, (1.0 + cos) / 2.0 / a0];
+        let a = [-2.0 * cos / a0, (1.0 - alpha) / a0];
+        Self { b, a, x: [0.0; 2], y: [0.0; 2] }
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        for s in samples {
+            let x = *s;
+            let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1] - self.a[0] * self.y[0] - self.a[1] * self.y[1];
+            self.x = [x, self.x[0]];
+            self.y = [y, self.y[0]];
+            *s = y;
+        }
+    }
+}
+
+/// Automatic gain for quiet microphones: follows the level of speech (not of silence), and
+/// raises it towards -26 dBFS by at most +20 dB, slowly, never lowering a loud voice and never
+/// lifting the room noise above -50 dBFS.
+struct Agc {
+    gain_db: f32,
+    speech_db: Option<f32>,
+    floor_db: f32,
+}
+
+impl Default for Agc {
+    fn default() -> Self {
+        Self { gain_db: 0.0, speech_db: None, floor_db: -70.0 }
+    }
+}
+
+impl Agc {
+    const TARGET_DB: f32 = -26.0;
+    const MAX_DB: f32 = 20.0;
+    const NOISE_CEILING_DB: f32 = -50.0;
+
+    fn process(&mut self, frame: &mut [f32]) {
+        let db = frame_db(frame);
+        if db < self.floor_db {
+            self.floor_db = self.floor_db * 0.7 + db * 0.3;
+        } else {
+            self.floor_db += 0.05;
+        }
+        if db > self.floor_db + 10.0 {
+            self.speech_db = Some(match self.speech_db {
+                Some(level) => level * 0.97 + db * 0.03,
+                None => db,
+            });
+        }
+        let want = match self.speech_db {
+            Some(level) => (Self::TARGET_DB - level).clamp(0.0, Self::MAX_DB).min((Self::NOISE_CEILING_DB - self.floor_db).max(0.0)),
+            None => 0.0,
+        };
+        let from = self.gain_db;
+        self.gain_db += (want - from).clamp(-0.5, 0.25);
+        let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let limit = if peak > 0.0 { 20.0 * (0.98 / peak).log10() } else { Self::MAX_DB };
+        self.gain_db = self.gain_db.min(limit);
+        let (g0, g1) = (10f32.powf(from.min(limit) / 20.0), 10f32.powf(self.gain_db / 20.0));
+        let n = frame.len().max(1) as f32;
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s *= g0 + (g1 - g0) * (i as f32 / n);
+        }
+    }
+}
+
 struct Worker {
     model: Option<Arc<Model>>,
     decoder: Option<Box<dyn Decoder>>,
-    /// The current utterance's audio, for the early check of short commands.
+    /// The current utterance's audio from the pre-roll on: for the early check of short
+    /// commands, and for the accurate pass.
     utt_audio: Vec<f32>,
+    /// The detector's frame index of `utt_audio[0]`.
+    utt_first_frame: u64,
+    finalizer: Option<Finalizer>,
+    front: FrontEnd,
     options: Options,
     matcher: Matcher,
     clock: Instant,
@@ -2716,7 +3351,9 @@ impl Worker {
         if self.origin.is_none() {
             self.origin = Some(chunk.at_ms - chunk.samples.len() as f64 * 1000.0 / SAMPLE_RATE as f64);
         }
-        for s in chunk.samples {
+        let mut samples = chunk.samples;
+        self.front.process(&mut samples);
+        for s in samples {
             self.frame.push(s);
             if self.frame.len() == FRAME {
                 let frame = std::mem::replace(&mut self.frame, Vec::with_capacity(FRAME));
@@ -2725,7 +3362,10 @@ impl Worker {
         }
     }
 
-    fn on_frame(&mut self, frame: Vec<f32>) {
+    fn on_frame(&mut self, mut frame: Vec<f32>) {
+        // The silence warning looks at what the microphone sent, before any gain.
+        let all_zero = frame.iter().all(|s| *s == 0.0);
+        self.front.frame(&mut frame);
         let (event, db, _voiced) = self.vad.push(&frame);
         let m = meter(db);
         self.smoothed = if m > self.smoothed { m } else { self.smoothed * 0.8 + m * 0.2 };
@@ -2734,7 +3374,7 @@ impl Worker {
             self.emit(json!({"kind": "level", "level": (self.smoothed * 100.0).round() / 100.0, "speaking": self.vad.in_speech()}));
         }
         if self.live && !self.warned_silent {
-            if frame.iter().all(|s| *s == 0.0) {
+            if all_zero {
                 self.zero_ms += Vad::frame_ms() as f64;
             } else {
                 self.zero_ms = 0.0;
@@ -2762,6 +3402,8 @@ impl Worker {
             if let Some(d) = self.decoder.as_mut() {
                 d.accept(&pre);
             }
+            // This frame is the newest the detector has seen; the pre-roll is the frames before.
+            self.utt_first_frame = self.vad.frames().saturating_sub(1 + (pre.len() / FRAME) as u64);
             self.utt_audio = pre;
             self.emit(json!({"kind": "speech", "on": true, "utterance": self.utterance}));
         }
@@ -2871,37 +3513,65 @@ impl Worker {
         self.complete(text, last_voiced);
     }
 
+    /// The phrase's audio for the accurate pass: from the pre-roll to a little after the last
+    /// voiced frame (the pause that ended it is left out).
+    fn phrase_audio(&mut self, last_voiced: u64) -> Vec<f32> {
+        let mut audio = std::mem::take(&mut self.utt_audio);
+        let voiced = (last_voiced + 1).saturating_sub(self.utt_first_frame) as usize * FRAME;
+        audio.truncate(voiced + TAIL);
+        audio
+    }
+
+    /// The phrase is nothing but command words (or "stop", "send it"). The streaming model hears
+    /// those better than the accurate one, which is made for sentences and, given one short
+    /// word without context, guesses ("up" became "optum" in tests).
+    fn only_commands(&self, text: &str) -> bool {
+        if classify_utterance(text).is_some() {
+            return true;
+        }
+        let all = words(text);
+        if all.is_empty() {
+            return false;
+        }
+        let mut state = MatchState::default();
+        self.matcher.step(&all, true, true, &mut state, self.app.as_deref());
+        !state.text && state.consumed == all.len()
+    }
+
     fn complete(&mut self, text: String, last_voiced: u64) {
-        self.utt_audio.clear();
+        let audio = self.phrase_audio(last_voiced);
         self.partial = text.clone();
         self.instant(true, true);
-        let all = words(&text);
-        let rest = if self.options.game {
-            String::new()
-        } else if self.state.consumed == 0 {
-            text.clone()
-        } else {
-            capitalize(&all[self.state.consumed.min(all.len())..].iter().map(|w| w.raw.as_str()).collect::<Vec<_>>().join(" "))
-        };
-        let command = if rest.is_empty() { None } else { classify_utterance(&rest) };
         let frame_ms = Vad::frame_ms() as f64;
-        let start = self.wall(self.vad.speech_start_frame() as f64 * frame_ms);
-        let end = self.wall((last_voiced + 1) as f64 * frame_ms);
-        let at = ms(self.clock);
-        self.emit(json!({
-            "kind": "final",
-            "utterance": self.utterance,
-            "text": text,
-            "rest": rest,
-            "command": command,
-            "commands": self.state.fired,
-            "game": self.options.game,
-            "atMs": at,
-            "speechStartMs": start.round(),
-            "speechEndMs": end.round(),
-            "latencyMs": (at - end).round(),
-            "firstPartialMs": self.first_partial.map(|p| (p - start).round()),
-        }));
+        // One short word ("yes", "go") gives the accurate model no context to work with; the
+        // streaming model hears those as well or better. Re-read everything longer, and a short
+        // phrase the streaming model heard nothing in.
+        let voiced_ms = (last_voiced + 1).saturating_sub(self.vad.speech_start_frame()) as f64 * frame_ms;
+        let one_short_word = voiced_ms < 1000.0 && words(&text).len() == 1;
+        let reread = self.finalizer.is_some()
+            && !self.options.game
+            && self.state.consumed == 0
+            && audio.len() >= SAMPLE_RATE as usize / 4
+            && !one_short_word
+            && !self.only_commands(&text);
+        let job = FinalJob {
+            utterance: self.utterance,
+            consumed: self.state.consumed,
+            commands: self.state.fired,
+            game: self.options.game,
+            start: self.wall(self.vad.speech_start_frame() as f64 * frame_ms),
+            end: self.wall((last_voiced + 1) as f64 * frame_ms),
+            first_partial: self.first_partial,
+            reread,
+            audio,
+            text,
+        };
+        match &self.finalizer {
+            Some(f) => {
+                let _ = f.tx.send(job);
+            }
+            None => deliver(job, None, self.clock, &self.listener),
+        }
         self.partial.clear();
         self.state = MatchState::default();
     }
@@ -2910,6 +3580,7 @@ impl Worker {
 #[allow(clippy::too_many_arguments)]
 fn spawn_worker(
     load: Loader,
+    accurate: Option<Loader>,
     options: Options,
     clock: Instant,
     listener: Listener,
@@ -2926,6 +3597,9 @@ fn spawn_worker(
             let mut worker = Worker {
                 model: None,
                 utt_audio: Vec::new(),
+                utt_first_frame: 0,
+                finalizer: None,
+                front: FrontEnd::new(),
                 decoder: None,
                 matcher: Worker::compile(&options),
                 vad: Vad::new(VadConfig { end_silence_ms: options.end_silence(), ..Default::default() }),
@@ -2961,6 +3635,7 @@ fn spawn_worker(
                     return;
                 }
             }
+            worker.finalizer = accurate.map(|load| spawn_finalizer(load, clock, listener.clone()));
             worker.emit(json!({"kind": "state", "listening": true, "loading": false, "model": worker.options.model, "loadMs": loaded_at.elapsed().as_millis() as u64}));
             let mut flush = None;
             loop {
@@ -2986,8 +3661,13 @@ fn spawn_worker(
                 worker.finish(flush.unwrap_or(true), last_voiced);
             }
             let _ = worker.input.send(InputMsg::ReleaseAll);
-            let Worker { input, .. } = worker;
+            let Worker { input, finalizer, .. } = worker;
             drop(input);
+            // The last phrase may still be re-read; its text arrives before "stopped".
+            if let Some(Finalizer { tx, thread }) = finalizer {
+                drop(tx);
+                let _ = thread.join();
+            }
             let _ = input_thread.join();
             listener(json!({"kind": "state", "listening": false, "loading": false}));
         })
@@ -2997,6 +3677,28 @@ fn spawn_worker(
 // =============================================================================================
 // VoiceHost: what the app and the CLI use
 // =============================================================================================
+
+/// The cache key of a loaded model (Whisper is loaded per language).
+fn model_key(spec: &ModelSpec, language: &str) -> String {
+    if spec.kind == ModelKind::Whisper {
+        format!("{}:{language}", spec.id)
+    } else {
+        spec.id.to_string()
+    }
+}
+
+/// The model that listens for `id`, and the accurate model that re-reads each phrase (if any).
+fn plan(id: &str) -> Result<(&'static ModelSpec, Option<&'static ModelSpec>), String> {
+    let spec = model_spec(id).ok_or_else(|| format!("unknown voice model \"{id}\""))?;
+    match spec.live {
+        Some(live) => Ok((model_spec(live).ok_or_else(|| format!("unknown voice model \"{live}\""))?, Some(spec))),
+        None => Ok((spec, None)),
+    }
+}
+
+fn keys(live: &ModelSpec, accurate: Option<&ModelSpec>, language: &str) -> Vec<String> {
+    std::iter::once(live).chain(accurate).map(|m| model_key(m, language)).collect()
+}
 
 struct HostInner {
     data_dir: PathBuf,
@@ -3078,11 +3780,16 @@ impl VoiceHost {
                 "id": m.id,
                 "label": m.label,
                 "description": m.description,
-                "streaming": m.kind == ModelKind::Streaming,
+                // Text appears while you speak (from this model or the live one it works with).
+                "streaming": m.kind == ModelKind::Streaming || m.live.is_some(),
+                "live": m.live,
+                "recommended": m.recommended,
+                "languages": m.languages,
                 "size": model_size(m.id),
-                "installed": model_installed(data, m.id) && engine_installed(data),
+                "installed": model_ready(data, m.id) && engine_installed(data),
                 "downloadSize": download_size(data, m.id),
             })).collect::<Vec<_>>(),
+            "defaultModel": default_model(data),
             "languages": LANGUAGES.iter().map(|(code, name)| json!({"code": code, "name": name})).collect::<Vec<_>>(),
             "listening": self.listening(),
             "installing": installing,
@@ -3107,13 +3814,12 @@ impl VoiceHost {
         Ok(loaded)
     }
 
-    fn model(&self, id: &str, language: &str, end_silence_ms: u32) -> Result<Arc<Model>, String> {
-        let spec = model_spec(id).ok_or_else(|| format!("unknown voice model \"{id}\""))?;
-        let key = if spec.kind == ModelKind::Whisper { format!("{id}:{language}") } else { id.to_string() };
+    fn model(&self, spec: &ModelSpec, language: &str, end_silence_ms: u32) -> Result<Arc<Model>, String> {
+        let key = model_key(spec, language);
         if let Some((_, m)) = lock(&self.inner.models).iter().find(|(k, _)| *k == key) {
             return Ok(m.clone());
         }
-        if !model_installed(&self.inner.data_dir, id) {
+        if !model_installed(&self.inner.data_dir, spec.id) {
             return Err(format!("The {} voice model is not downloaded yet.", spec.label));
         }
         let api = self.api()?;
@@ -3121,28 +3827,47 @@ impl VoiceHost {
         let model = Arc::new(Model::load(api, &ModelPaths::installed(&self.inner.data_dir, spec), language, end_silence_ms as f32 / 1000.0)?);
         tracing::info!("voice: model {key} loaded in {} ms", started.elapsed().as_millis());
         let mut models = lock(&self.inner.models);
-        // One loaded model at a time keeps memory down.
-        models.clear();
-        models.push((key, model.clone()));
+        if !models.iter().any(|(k, _)| *k == key) {
+            models.push((key, model.clone()));
+        }
         Ok(model)
     }
 
-    /// Load the model in the background so the first words are not delayed.
+    /// Unload models the chosen one does not use (they are large); the rest stay warm.
+    fn keep_only(&self, keys: &[String]) {
+        lock(&self.inner.models).retain(|(k, _)| keys.contains(k));
+    }
+
+    /// Load the models in the background so the first words are not delayed.
     pub fn warm(&self, id: &str, language: &str) {
-        if !model_installed(&self.inner.data_dir, id) || !engine_installed(&self.inner.data_dir) {
+        if !model_ready(&self.inner.data_dir, id) || !engine_installed(&self.inner.data_dir) {
             return;
         }
+        let Ok((live, accurate)) = plan(id) else { return };
+        self.keep_only(&keys(live, accurate, language));
         let host = self.clone();
-        let (id, language) = (id.to_string(), language.to_string());
+        let language = language.to_string();
         std::thread::spawn(move || {
-            let _ = host.model(&id, &language, 700);
+            let _ = host.model(live, &language, 700);
+            if let Some(accurate) = accurate {
+                let _ = host.model(accurate, &language, 700);
+            }
         });
     }
 
-    fn loader(&self, options: &Options) -> Loader {
+    /// Loaders for the live model and the accurate one (if the chosen model has one).
+    fn loaders(&self, options: &Options) -> Result<(Loader, Option<Loader>), String> {
+        let (live, accurate) = plan(&options.model)?;
+        self.keep_only(&keys(live, accurate, &options.language));
+        let (language, end) = (options.language.clone(), options.end_silence_ms);
         let host = self.clone();
-        let (id, language, end) = (options.model.clone(), options.language.clone(), options.end_silence_ms);
-        Box::new(move || host.model(&id, &language, end))
+        let lang = language.clone();
+        let live_loader: Loader = Box::new(move || host.model(live, &lang, end));
+        let accurate_loader = accurate.map(|spec| {
+            let host = self.clone();
+            Box::new(move || host.model(spec, &language, end)) as Loader
+        });
+        Ok((live_loader, accurate_loader))
     }
 
     fn check_ready(&self, options: &Options) -> Result<(), String> {
@@ -3150,7 +3875,7 @@ impl VoiceHost {
         if engine_asset().is_none() {
             return Err("Voice control has no speech engine for this kind of computer.".into());
         }
-        if !engine_installed(&self.inner.data_dir) || !model_installed(&self.inner.data_dir, spec.id) {
+        if !engine_installed(&self.inner.data_dir) || !model_ready(&self.inner.data_dir, spec.id) {
             return Err(format!("Download the {} voice model first (Settings › Voice).", spec.label));
         }
         Ok(())
@@ -3165,6 +3890,7 @@ impl VoiceHost {
     pub fn start_with(&self, options: Options, sink: Option<Box<dyn InstantSink>>) -> Result<Value, String> {
         self.stop(false);
         self.check_ready(&options)?;
+        let (live, accurate) = self.loaders(&options)?;
         let clock = Instant::now();
         let (tx, rx) = mpsc::sync_channel::<Chunk>(4096);
         let mic = open_mic(&options.device, clock, tx)?;
@@ -3172,7 +3898,7 @@ impl VoiceHost {
         let (control_tx, control_rx) = mpsc::channel();
         let sink = sink.unwrap_or_else(|| make_sink(lock(&self.inner.computer).as_ref()));
         let stop_pilot = lock(&self.inner.stop_pilot).clone();
-        let worker = spawn_worker(self.loader(&options), options, clock, self.listener(), sink, stop_pilot, rx, control_rx, true);
+        let worker = spawn_worker(live, accurate, options, clock, self.listener(), sink, stop_pilot, rx, control_rx, true);
         *lock(&self.inner.session) = Some(Session { control: control_tx, mic: Some(mic), worker: Some(worker) });
         Ok(reply)
     }
@@ -3193,23 +3919,29 @@ impl VoiceHost {
     }
 
     /// Run 16 kHz samples through the same pipeline, paced like a microphone when `realtime`.
-    /// Blocks until the audio (and a little silence after it) is processed.
+    /// Blocks until the audio (and a little silence after it) is processed. The models are
+    /// loaded first, so the timings are those of a warm session.
     pub fn run_samples(&self, options: Options, samples: Vec<f32>, realtime: bool, sink: Box<dyn InstantSink>) -> Result<(), String> {
-        let model = match &options.model_dir {
-            Some(dir) => {
-                let paths = ModelPaths::guess(dir)?;
-                Arc::new(Model::load(self.api()?, &paths, &options.language, options.end_silence_ms as f32 / 1000.0)?)
-            }
+        let (live_spec, accurate_spec) = plan(&options.model)?;
+        let end = options.end_silence_ms;
+        let live = match &options.model_dir {
+            Some(dir) => Arc::new(Model::load(self.api()?, &ModelPaths::guess(dir, false)?, &options.language, end as f32 / 1000.0)?),
             None => {
                 self.check_ready(&options)?;
-                self.model(&options.model, &options.language, options.end_silence_ms)?
+                self.model(live_spec, &options.language, end)?
             }
+        };
+        let accurate = match (&options.final_dir, accurate_spec) {
+            (Some(dir), _) => Some(Arc::new(Model::load(self.api()?, &ModelPaths::guess(dir, true)?, &options.language, end as f32 / 1000.0)?)),
+            (None, Some(spec)) => Some(self.model(spec, &options.language, end)?),
+            (None, None) => None,
         };
         let clock = Instant::now();
         let (tx, rx) = mpsc::sync_channel::<Chunk>(1 << 16);
         let (_control_tx, control_rx) = mpsc::channel();
         let stop_pilot = lock(&self.inner.stop_pilot).clone();
-        let worker = spawn_worker(Box::new(move || Ok(model)), options, clock, self.listener(), sink, stop_pilot, rx, control_rx, false);
+        let accurate = accurate.map(|m| Box::new(move || Ok(m)) as Loader);
+        let worker = spawn_worker(Box::new(move || Ok(live)), accurate, options, clock, self.listener(), sink, stop_pilot, rx, control_rx, false);
         let mut all = samples;
         all.extend(std::iter::repeat(0.0).take(SAMPLE_RATE as usize * 6 / 5));
         let step = SAMPLE_RATE as usize / 100; // 10 ms, like a microphone callback
@@ -3398,14 +4130,122 @@ mod tests {
         for piece in input.chunks(480) {
             r.process(piece, &mut out);
         }
+        // The filter holds back about a millisecond until it has seen what follows.
+        assert!((out.len() as i64 - 16_000).abs() < 30, "{}", out.len());
+        r.process(&vec![0.0; r.lookahead()], &mut out);
         assert!((out.len() as i64 - 16_000).abs() < 10, "{}", out.len());
+        let out = &out[..16_000.min(out.len()) - 20];
         let rms = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
         assert!((rms - 0.5 / 2f32.sqrt()).abs() < 0.03, "rms {rms}");
         let mut up = Resampler::new(8_000, SAMPLE_RATE);
         let mut out = Vec::new();
         up.process(&vec![0.25; 8000], &mut out);
-        assert!((out.len() as i64 - 16_000).abs() < 10, "{}", out.len());
-        assert!(out.iter().all(|s| (*s - 0.25).abs() < 1e-5));
+        assert!((out.len() as i64 - 16_000).abs() < 40, "{}", out.len());
+        // Away from the edges (where the filter sees the zeros before the start) the level holds.
+        assert!(out[64..out.len() - 64].iter().all(|s| (*s - 0.25).abs() < 2e-3));
+    }
+
+    /// A tone above the new Nyquist frequency must not fold back into the speech band (the old
+    /// box filter let a 10 kHz tone through at about -5 dB, as a 6 kHz alias).
+    #[test]
+    fn resampler_removes_what_would_alias() {
+        for rate in [48_000u32, 44_100] {
+            let input: Vec<f32> = (0..rate).map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 10_000.0 / rate as f32).sin() * 0.5).collect();
+            let mut r = Resampler::new(rate, SAMPLE_RATE);
+            let mut out = Vec::new();
+            r.process(&input, &mut out);
+            let rms = (out[200..].iter().map(|s| s * s).sum::<f32>() / (out.len() - 200) as f32).sqrt();
+            assert!(rms < 0.005, "{rate} Hz: alias rms {rms}");
+            // And speech frequencies pass unchanged.
+            let tone: Vec<f32> = (0..rate).map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 3_000.0 / rate as f32).sin() * 0.5).collect();
+            let mut r = Resampler::new(rate, SAMPLE_RATE);
+            let mut out = Vec::new();
+            r.process(&tone, &mut out);
+            let rms = (out[200..].iter().map(|s| s * s).sum::<f32>() / (out.len() - 200) as f32).sqrt();
+            assert!((rms - 0.5 / 2f32.sqrt()).abs() < 0.01, "{rate} Hz: 3 kHz rms {rms}");
+        }
+    }
+
+    #[test]
+    fn high_pass_removes_dc_and_hum_but_not_speech() {
+        let rms = |x: &[f32]| (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt();
+        let mut f = Biquad::highpass(80.0, SAMPLE_RATE as f32);
+        let mut dc = vec![0.2f32; 16_000];
+        f.process(&mut dc);
+        assert!(dc[8000..].iter().all(|s| s.abs() < 1e-3), "DC is gone");
+        let mut f = Biquad::highpass(80.0, SAMPLE_RATE as f32);
+        let mut hum: Vec<f32> = (0..16_000).map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 30.0 / 16_000.0).sin() * 0.3).collect();
+        f.process(&mut hum);
+        assert!(rms(&hum[8000..]) < 0.3 / 2f32.sqrt() * 0.2, "30 Hz rumble is cut by over 14 dB");
+        let mut f = Biquad::highpass(80.0, SAMPLE_RATE as f32);
+        let mut voice: Vec<f32> = (0..16_000).map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 300.0 / 16_000.0).sin() * 0.3).collect();
+        f.process(&mut voice);
+        assert!((rms(&voice[8000..]) - 0.3 / 2f32.sqrt()).abs() < 0.01, "300 Hz passes");
+    }
+
+    /// The structs handed to sherpa-onnx must match its C header exactly; a wrong layout either
+    /// crashes or silently misconfigures the engine. The numbers come from compiling
+    /// sherpa-onnx v2.0.4's c-api.h (sizeof/offsetof, 64-bit).
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn c_structs_match_the_v2_0_4_header() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<OnlineModelConfig>(), 144);
+        assert_eq!(size_of::<OnlineRecognizerConfig>(), 280);
+        assert_eq!(offset_of!(OnlineRecognizerConfig, model), 8);
+        assert_eq!(offset_of!(OnlineRecognizerConfig, decoding_method), 152);
+        assert_eq!(offset_of!(OnlineRecognizerConfig, hr), 256);
+        assert_eq!(size_of::<OfflineModelConfig>(), 520);
+        assert_eq!(size_of::<OfflineRecognizerConfig>(), 640);
+        for (offset, expected) in [
+            (offset_of!(OfflineModelConfig, whisper), 40),
+            (offset_of!(OfflineModelConfig, tokens), 96),
+            (offset_of!(OfflineModelConfig, num_threads), 104),
+            (offset_of!(OfflineModelConfig, provider), 112),
+            (offset_of!(OfflineModelConfig, model_type), 120),
+            (offset_of!(OfflineModelConfig, telespeech_ctc), 144),
+            (offset_of!(OfflineModelConfig, sense_voice), 152),
+            (offset_of!(OfflineModelConfig, moonshine), 176),
+            (offset_of!(OfflineModelConfig, canary), 248),
+            (offset_of!(OfflineModelConfig, funasr_nano), 312),
+            (offset_of!(OfflineModelConfig, qwen3_asr), 408),
+            (offset_of!(OfflineModelConfig, cohere_transcribe), 472),
+            (offset_of!(OfflineModelConfig, w2v_bert_ctc), 504),
+            (offset_of!(OfflineModelConfig, kaldi), 512),
+            (offset_of!(OfflineRecognizerConfig, model), 8),
+            (offset_of!(OfflineRecognizerConfig, lm), 528),
+            (offset_of!(OfflineRecognizerConfig, decoding_method), 544),
+            (offset_of!(OfflineRecognizerConfig, max_active_paths), 552),
+            (offset_of!(OfflineRecognizerConfig, hotwords_file), 560),
+            (offset_of!(OfflineRecognizerConfig, blank_penalty), 592),
+            (offset_of!(OfflineRecognizerConfig, hr), 600),
+            (offset_of!(OfflineRecognizerConfig, ctc_fst_decoder), 624),
+        ] {
+            assert_eq!(offset, expected);
+        }
+    }
+
+    /// Loads the accurate English model and transcribes its own test clip, when the engine and
+    /// the model are downloaded on this computer (`serika voice install en-accurate`); without
+    /// them there is nothing to check and the test passes.
+    #[test]
+    fn the_accurate_model_loads_and_transcribes_when_downloaded() {
+        let Some(data) = dirs::data_local_dir().map(|d| d.join("serika-code")) else { return };
+        if !engine_installed(&data) || !model_installed(&data, "en-accurate") {
+            eprintln!("skipped: the en-accurate voice model is not downloaded");
+            return;
+        }
+        let api = Arc::new(Api::load(&engine_dir(&data)).unwrap());
+        let model = Model::load(api, &ModelPaths::installed(&data, model_spec("en-accurate").unwrap()), "", 0.7).unwrap();
+        // Speech made here: a 1 s rising tone gives no words, and must not crash or hang.
+        let silence = model.transcribe(&tone(1000, 0.05));
+        assert!(silence.split_whitespace().count() <= 2, "{silence}");
+        // A real clip, when the evaluation set is around (SERIKA_VOICE_TEST_WAV).
+        if let Some(wav) = std::env::var_os("SERIKA_VOICE_TEST_WAV") {
+            let text = model.transcribe(&read_wav(Path::new(&wav)).unwrap());
+            eprintln!("{text}");
+            assert!(!text.is_empty());
+        }
     }
 
     #[test]

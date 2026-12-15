@@ -10,11 +10,19 @@ ColumnLayout {
     readonly property var dict: ipc.strings
     function t(key, fallback, values) { return Format.tr(dict, key, fallback, values) }
 
-    readonly property string modelId: ipc.ui.voiceModel || "en"
+    readonly property string modelId: voice.model
     readonly property var models: voice.status.models || []
-    readonly property var current: {
+    function modelById(id) {
         for (let i = 0; i < models.length; ++i)
-            if (models[i].id === modelId) return models[i]
+            if (models[i].id === id) return models[i]
+        return null
+    }
+    readonly property var current: modelById(modelId)
+    // Someone using the small English model: offer the accurate one (its live model is there).
+    readonly property var upgrade: {
+        if (!current || current.id !== "en" || !current.installed) return null
+        for (let i = 0; i < models.length; ++i)
+            if (models[i].recommended && models[i].live === "en" && !models[i].installed) return models[i]
         return null
     }
     readonly property var languageOptions: (voice.status.languages || []).map(function (l) {
@@ -71,13 +79,24 @@ ColumnLayout {
         title: section.t("VoiceModel", "Speech model")
         description: section.t("VoiceModelHelp", "Speech is recognised on this computer with sherpa-onnx. Audio stays in memory and is never recorded or sent anywhere.")
 
+        SettingRow {
+            visible: section.upgrade !== null && voice.installing.length === 0
+            heading: section.t("VoiceUpgrade", "Understand you much better")
+            help: section.t("VoiceUpgradeHelp", "The accurate English model makes far fewer mistakes with accents, casual speech and noisy rooms. Live text and instant commands stay as quick as now.")
+            ChipButton {
+                iconName: "download"
+                primary: true
+                text: section.upgrade ? section.t("VoiceDownloadSize", "Download {size}", { size: voice.formatSize(section.upgrade.downloadSize) }) : ""
+                onClicked: voice.requestDownload(section.upgrade.id)
+            }
+        }
         Repeater {
             model: section.models
             delegate: SettingRow {
                 required property var modelData
                 readonly property bool chosen: modelData.id === section.modelId
                 readonly property bool busy: voice.installing === modelData.id
-                heading: modelData.label + (chosen ? "  ✓" : "")
+                heading: modelData.label + (modelData.recommended ? "  ·  " + section.t("VoiceRecommended", "recommended") : "") + (chosen ? "  ✓" : "")
                 help: modelData.description + "  ·  " + voice.formatSize(modelData.size)
                 RowLayout {
                     spacing: 8
@@ -138,7 +157,7 @@ ColumnLayout {
             }
         }
         SettingRow {
-            visible: section.current !== null && !section.current.streaming
+            visible: section.current !== null && section.current.languages === true
             heading: section.t("VoiceLanguage", "Language")
             help: section.t("VoiceLanguageHelp", "What you speak. Automatic works for most languages; naming it is a little faster and surer.")
             Select {
