@@ -29,8 +29,12 @@ class PilotController : public QObject {
     // The pill is on screen: Pilot works, asks something, or just stopped.
     Q_PROPERTY(bool showing READ showing NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap approval READ approval NOTIFY approvalChanged)
+    // Annotations: display fractions, each with `t0` (epoch ms when it starts drawing) and a
+    // `serial` that stays with it (its hand-drawn wobble is seeded from it).
     Q_PROPERTY(QVariantList items READ items NOTIFY overlayChanged)
     Q_PROPERTY(QString caption READ caption NOTIFY overlayChanged)
+    // Captions over time: {t0, text}; the latest that has started shows.
+    Q_PROPERTY(QVariantList captions READ captions NOTIFY overlayChanged)
     // {x, y (fractions of the display), action, label, serial}
     Q_PROPERTY(QVariantMap target READ target NOTIFY targetChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
@@ -42,6 +46,12 @@ class PilotController : public QObject {
     Q_PROPERTY(bool demo READ demo CONSTANT)
     // Screenshot harness (SERIKA_PILOT_SHOTS): where to save the overlay and pill, then quit.
     Q_PROPERTY(QString shotPrefix READ shotPrefix CONSTANT)
+    // Demo scenes start drawing at demoBase (epoch ms). The harness renders the overlay at
+    // demoBase + shotTime (SERIKA_PILOT_TIME, ms; -1: when everything is drawn) and, with
+    // SERIKA_PILOT_FRAMES="<end ms>,<step ms>", a frame sequence for an animation.
+    Q_PROPERTY(double demoBase READ demoBase CONSTANT)
+    Q_PROPERTY(double shotTime READ shotTime CONSTANT)
+    Q_PROPERTY(QString shotFrames READ shotFrames CONSTANT)
 
 public:
     explicit PilotController(IpcClient *ipc, QObject *parent = nullptr);
@@ -60,6 +70,7 @@ public:
     QVariantMap approval() const { return m_approvals.isEmpty() ? QVariantMap() : m_approvals.first().toMap(); }
     QVariantList items() const { return m_items; }
     QString caption() const { return m_caption; }
+    QVariantList captions() const { return m_captions; }
     QVariantMap target() const { return m_target; }
     QString notice() const { return m_notice; }
     bool captureHidden() const { return m_captureHidden; }
@@ -67,6 +78,9 @@ public:
     QString screenName() const;
     bool demo() const { return !m_demoScene.isEmpty(); }
     QString shotPrefix() const { return m_shotPrefix; }
+    double demoBase() const { return double(m_demoBase); }
+    double shotTime() const { return m_shotTime; }
+    QString shotFrames() const { return m_shotFrames; }
 
     Q_INVOKABLE void stop();
     Q_INVOKABLE void resume();
@@ -100,6 +114,7 @@ private:
     void setDisplay(const QVariantMap &display);
     void clearOverlay();
     void loadDemo(const QString &scene);
+    void showInk(const QVariantList &items, const QString &caption, const QVariantList &captions, bool append, qint64 base);
     QScreen *matchScreen() const;
     void syncChatScope();
 
@@ -111,6 +126,11 @@ private:
     QVariantList m_approvals;
     QVariantList m_items;
     QString m_caption;
+    QVariantList m_captions;
+    int m_inkSerial = 0;
+    qint64 m_demoBase = 0;
+    double m_shotTime = -1;
+    QString m_shotFrames;
     QVariantMap m_target;
     int m_targetSerial = 0;
     QString m_notice;

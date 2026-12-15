@@ -772,8 +772,24 @@ impl Watcher {
 // Overlay items
 // ---------------------------------------------------------------------------------------------
 
-const MAX_ITEMS: usize = 16;
-const COLORS: &[&str] = &["accent", "red", "green", "yellow", "blue", "white"];
+/// Annotations in one overlay_show call (walkthrough steps included).
+const MAX_ITEMS: usize = 40;
+/// Steps in one walkthrough.
+const MAX_STEPS: usize = 12;
+/// Points kept for a pen stroke or a pointer path (longer ones are thinned out).
+const MAX_POINTS: usize = 200;
+/// Laser pointers in one call: one per step at most is plenty (only the latest one shows).
+const MAX_POINTERS: usize = 6;
+/// The last step of a walkthrough starts within this time.
+const MAX_TIMELINE_MS: f64 = 120_000.0;
+/// Default gap between walkthrough steps.
+const STEP_MS: f64 = 2200.0;
+/// Items of one step without their own delay_ms are drawn one after another, this far apart.
+const STAGGER_MS: f64 = 160.0;
+const COLORS: &[&str] = &["accent", "red", "green", "yellow", "blue", "white", "orange", "pink"];
+const LABEL_MAX: usize = 80;
+const NOTE_MAX: usize = 240;
+const CAPTION_MAX: usize = 300;
 
 fn num(value: Option<&Value>) -> Option<f64> {
     match value? {
@@ -785,8 +801,21 @@ fn num(value: Option<&Value>) -> Option<f64> {
 }
 
 fn pair(value: Option<&Value>) -> Option<(f64, f64)> {
-    let items = value?.as_array()?;
-    Some((num(items.first())?, num(items.get(1))?))
+    match value? {
+        Value::Array(items) => Some((num(items.first())?, num(items.get(1))?)),
+        Value::Object(_) => Some((num(value?.get("x"))?, num(value?.get("y"))?)),
+        _ => None,
+    }
+}
+
+/// `true`, "true", "yes", "1" or 1.
+fn flag(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"),
+        _ => false,
+    }
 }
 
 fn clip_text(text: &str, max: usize) -> String {
@@ -797,78 +826,385 @@ fn clip_text(text: &str, max: usize) -> String {
     trimmed.chars().take(max).collect::<String>() + "…"
 }
 
-/// Check overlay items written in screenshot pixels and turn them into display fractions.
-pub fn normalize_overlay(items: &Value, model_w: u32, model_h: u32) -> Result<Vec<Value>, String> {
-    let list = match items {
-        Value::Array(list) => list.clone(),
-        Value::Null => Vec::new(),
+/// A JSON array, or one written as a string (tag-format calls), or a single object.
+fn json_list(value: &Value, what: &str) -> Result<Vec<Value>, String> {
+    match value {
+        Value::Array(list) => Ok(list.clone()),
+        Value::Null => Ok(Vec::new()),
+        Value::String(text) if text.trim().is_empty() => Ok(Vec::new()),
         Value::String(text) => match serde_json::from_str::<Value>(text) {
-            Ok(Value::Array(list)) => list,
-            _ => return Err("items must be a JSON array".into()),
+            Ok(Value::Array(list)) => Ok(list),
+            Ok(other @ Value::Object(_)) => Ok(vec![other]),
+            _ => Err(format!("{what} must be a JSON array")),
         },
-        other @ Value::Object(_) => vec![other.clone()],
-        _ => return Err("items must be a JSON array".into()),
-    };
-    if list.len() > MAX_ITEMS {
-        return Err(format!("at most {MAX_ITEMS} overlay items at once"));
+        other @ Value::Object(_) => Ok(vec![other.clone()]),
+        _ => Err(format!("{what} must be a JSON array")),
     }
-    let (w, h) = (model_w.max(1) as f64, model_h.max(1) as f64);
-    let fx = |x: f64| (x / w).clamp(0.0, 1.0);
-    let fy = |y: f64| (y / h).clamp(0.0, 1.0);
-    let mut out = Vec::with_capacity(list.len());
-    for (i, item) in list.iter().enumerate() {
-        let n = i + 1;
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-        let color = item
-            .get("color")
-            .and_then(Value::as_str)
-            .map(|c| c.to_ascii_lowercase())
-            .filter(|c| COLORS.contains(&c.as_str()))
-            .unwrap_or_else(|| "accent".into());
-        let label = item.get("label").and_then(Value::as_str).map(|t| clip_text(t, 120)).unwrap_or_default();
-        let point = |kx: &str, ky: &str| -> Result<(f64, f64), String> {
-            match (num(item.get(kx)), num(item.get(ky))) {
-                (Some(x), Some(y)) => Ok((x, y)),
-                _ => Err(format!("item {n} ({kind}) needs numeric \"{kx}\" and \"{ky}\"")),
+}
+
+/// A list of points: `[[x, y], …]`, `[{"x": …, "y": …}, …]` or a flat `[x1, y1, x2, y2, …]`.
+fn point_list(value: Option<&Value>) -> Option<Vec<(f64, f64)>> {
+    let list = match value? {
+        Value::String(text) => serde_json::from_str::<Value>(text).ok()?,
+        other => other.clone(),
+    };
+    let items = list.as_array()?;
+    if items.iter().all(|v| v.is_number()) {
+        if items.len() % 2 != 0 {
+            return None;
+        }
+        return items.chunks(2).map(|c| Some((num(c.first())?, num(c.get(1))?))).collect();
+    }
+    items.iter().map(|p| pair(Some(p))).collect()
+}
+
+/// Keep at most `max` points, evenly spread, the first and last included.
+fn thin(points: Vec<(f64, f64)>, max: usize) -> Vec<(f64, f64)> {
+    if points.len() <= max || max < 2 {
+        return points;
+    }
+    let last = points.len() - 1;
+    (0..max).map(|i| points[(i * last + (max - 1) / 2) / (max - 1)]).collect()
+}
+
+/// What one overlay_show call puts on the screen, for the desktop.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OverlayPlan {
+    /// Normalized items; each has `delayMs` (from the moment the call lands).
+    pub items: Vec<Value>,
+    /// Shown at once.
+    pub caption: String,
+    /// Later captions of a walkthrough: `{"delayMs", "text"}`.
+    pub captions: Vec<Value>,
+    /// Add to what is already on the screen instead of replacing it.
+    pub append: bool,
+    /// When the last item has started drawing (pointers: arrived).
+    pub reveal_ms: u64,
+    pub steps: usize,
+}
+
+/// Running counts across one call: automatic step numbers and the per-call limits.
+struct Ctx {
+    w: f64,
+    h: f64,
+    style: String,
+    step_n: i64,
+    pointers: usize,
+}
+
+impl Ctx {
+    fn fx(&self, x: f64) -> f64 {
+        (x / self.w).clamp(0.0, 1.0)
+    }
+    fn fy(&self, y: f64) -> f64 {
+        (y / self.h).clamp(0.0, 1.0)
+    }
+    /// A rectangle in screenshot pixels as display fractions, kept on the screen.
+    fn rect(&self, x: f64, y: f64, bw: f64, bh: f64) -> (f64, f64, f64, f64) {
+        let (fx, fy) = (self.fx(x).min(0.998), self.fy(y).min(0.998));
+        let fw = (bw / self.w).clamp(0.002, 1.0 - fx);
+        let fh = (bh / self.h).clamp(0.002, 1.0 - fy);
+        (fx, fy, fw, fh)
+    }
+    fn points(&self, list: Vec<(f64, f64)>) -> Vec<Value> {
+        thin(list, MAX_POINTS).into_iter().map(|(x, y)| json!([self.fx(x), self.fy(y)])).collect()
+    }
+}
+
+fn style_name(value: Option<&Value>) -> Option<String> {
+    match value.and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("sketch" | "hand" | "handdrawn" | "hand-drawn" | "marker") => Some("sketch".into()),
+        Some("clean" | "classic" | "plain" | "precise") => Some("clean".into()),
+        _ => None,
+    }
+}
+
+fn color_name(item: &Value, default: &str) -> String {
+    match item.get("color").and_then(Value::as_str).map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("purple" | "violet" | "serika") => "accent".into(),
+        Some(c) if COLORS.contains(&c) => c.to_string(),
+        _ => default.to_string(),
+    }
+}
+
+const TYPES_HINT: &str =
+    "circle, box, arrow, text, pen, highlight, underline, spotlight, step, check, cross, or pointer";
+
+/// One item in screenshot pixels as display fractions. `None` delay: drawn in turn.
+fn normalize_item(item: &Value, n: usize, ctx: &mut Ctx) -> Result<(Value, Option<f64>), String> {
+    let (w, h) = (ctx.w, ctx.h);
+    let asked = item.get("type").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+    let label = item.get("label").and_then(Value::as_str).map(|t| clip_text(t, LABEL_MAX)).unwrap_or_default();
+    let style = style_name(item.get("style")).unwrap_or_else(|| ctx.style.clone());
+    let point = |kx: &str, ky: &str| -> Result<(f64, f64), String> {
+        match (num(item.get(kx)), num(item.get(ky))) {
+            (Some(x), Some(y)) => Ok((x, y)),
+            _ => Err(format!("item {n} ({asked}) needs numeric \"{kx}\" and \"{ky}\"")),
+        }
+    };
+    let size = |keys: &[&str]| keys.iter().find_map(|k| num(item.get(*k)));
+    let has_rect = size(&["width", "w", "height", "h"]).is_some();
+    let has_line = item.get("from").is_some() || item.get("x1").is_some();
+    // "highlight" was a circle; with a rectangle or a line it is the highlighter pen.
+    let kind = match asked.as_str() {
+        "highlight" if has_rect || has_line => "marker",
+        "highlight" => "circle",
+        other => other,
+    };
+    let value = match kind {
+        "circle" | "ring" | "ellipse" | "oval" => {
+            let color = color_name(item, "accent");
+            let (x, y) = point("x", "y")?;
+            let max_r = (w.max(h) / 2.0).max(6.0);
+            let mut v = json!({"type": "circle", "x": ctx.fx(x), "y": ctx.fy(y), "label": label, "color": color, "style": style});
+            let (cw, ch) = (size(&["width", "w"]), size(&["height", "h"]));
+            if cw.is_some() || ch.is_some() {
+                // An ellipse around something wide (a button, a word). Both radii are fractions
+                // of the display width, as the plain radius is.
+                let rx = (cw.or(ch).unwrap_or(56.0) / 2.0).clamp(6.0, max_r);
+                let ry = (ch.or(cw).unwrap_or(56.0) / 2.0).clamp(6.0, max_r);
+                v["r"] = json!(rx.max(ry) / w);
+                v["rx"] = json!(rx / w);
+                v["ry"] = json!(ry / w);
+            } else {
+                let r = size(&["radius", "r"]).unwrap_or(28.0).clamp(6.0, max_r);
+                v["r"] = json!(r / w);
             }
-        };
-        let value = match kind.as_str() {
-            "circle" | "ring" | "highlight" => {
-                let (x, y) = point("x", "y")?;
-                let r = num(item.get("radius")).or_else(|| num(item.get("r"))).unwrap_or(28.0).clamp(6.0, (w.max(h) / 2.0).max(6.0));
-                json!({"type": "circle", "x": fx(x), "y": fy(y), "r": r / w, "label": label, "color": color})
+            v
+        }
+        "box" | "rect" | "rectangle" | "square" => {
+            let color = color_name(item, "accent");
+            let (x, y) = point("x", "y")?;
+            let (Some(bw), Some(bh)) = (size(&["width", "w"]), size(&["height", "h"])) else {
+                return Err(format!("item {n} (box) needs \"width\" and \"height\""));
+            };
+            if bw <= 0.0 || bh <= 0.0 {
+                return Err(format!("item {n} (box) needs a positive width and height"));
             }
-            "box" | "rect" | "rectangle" => {
-                let (x, y) = point("x", "y")?;
-                let bw = num(item.get("width")).or_else(|| num(item.get("w")));
-                let bh = num(item.get("height")).or_else(|| num(item.get("h")));
-                let (Some(bw), Some(bh)) = (bw, bh) else {
-                    return Err(format!("item {n} (box) needs \"width\" and \"height\""));
-                };
-                if bw <= 0.0 || bh <= 0.0 {
-                    return Err(format!("item {n} (box) needs a positive width and height"));
-                }
-                json!({"type": "box", "x": fx(x), "y": fy(y), "w": (bw / w).min(1.0), "h": (bh / h).min(1.0), "label": label, "color": color})
+            let (fx, fy, fw, fh) = ctx.rect(x, y, bw, bh);
+            json!({"type": "box", "x": fx, "y": fy, "w": fw, "h": fh, "label": label, "color": color, "style": style})
+        }
+        "arrow" | "line" => {
+            let color = color_name(item, "accent");
+            let from = pair(item.get("from")).map(Ok).unwrap_or_else(|| point("x1", "y1"))?;
+            let to = pair(item.get("to")).map(Ok).unwrap_or_else(|| point("x2", "y2"))?;
+            let curve = num(item.get("curve")).unwrap_or(0.0).clamp(-1.0, 1.0);
+            json!({"type": "arrow", "x1": ctx.fx(from.0), "y1": ctx.fy(from.1), "x2": ctx.fx(to.0), "y2": ctx.fy(to.1),
+                   "curve": curve, "label": label, "color": color, "style": style})
+        }
+        "text" | "label" | "note" => {
+            let color = color_name(item, "accent");
+            let (x, y) = point("x", "y")?;
+            let text = item.get("text").and_then(Value::as_str).map(|t| clip_text(t, NOTE_MAX)).unwrap_or_default();
+            if text.is_empty() {
+                return Err(format!("item {n} (text) needs \"text\""));
             }
-            "arrow" | "line" => {
+            json!({"type": "text", "x": ctx.fx(x), "y": ctx.fy(y), "text": text, "color": color})
+        }
+        "pen" | "path" | "freehand" | "draw" | "scribble" | "stroke" => {
+            let color = color_name(item, "accent");
+            let Some(points) = point_list(item.get("points")) else {
+                return Err(format!("item {n} (pen) needs \"points\": [[x, y], [x, y], …]"));
+            };
+            if points.len() < 2 {
+                return Err(format!("item {n} (pen) needs at least 2 points"));
+            }
+            let thickness = num(item.get("thickness")).unwrap_or(5.0).clamp(2.0, 24.0);
+            json!({"type": "pen", "points": ctx.points(points), "closed": flag(item.get("closed")), "thickness": thickness,
+                   "label": label, "color": color, "style": style})
+        }
+        "marker" | "highlighter" => {
+            let color = color_name(item, "yellow");
+            let (x, y, bw, bh) = if has_line {
                 let from = pair(item.get("from")).map(Ok).unwrap_or_else(|| point("x1", "y1"))?;
                 let to = pair(item.get("to")).map(Ok).unwrap_or_else(|| point("x2", "y2"))?;
-                json!({"type": "arrow", "x1": fx(from.0), "y1": fy(from.1), "x2": fx(to.0), "y2": fy(to.1), "label": label, "color": color})
-            }
-            "text" | "label" | "note" => {
+                let thick = size(&["thickness", "height", "h"]).unwrap_or(22.0).max(4.0);
+                let mid = (from.1 + to.1) / 2.0;
+                (from.0.min(to.0), mid - thick / 2.0, (to.0 - from.0).abs().max(4.0), thick)
+            } else {
                 let (x, y) = point("x", "y")?;
-                let text = item.get("text").and_then(Value::as_str).map(|t| clip_text(t, 300)).unwrap_or_default();
-                if text.is_empty() {
-                    return Err(format!("item {n} (text) needs \"text\""));
+                let (Some(bw), Some(bh)) = (size(&["width", "w"]), size(&["height", "h"])) else {
+                    return Err(format!("item {n} (highlight) needs \"width\" and \"height\", or \"from\" and \"to\""));
+                };
+                if bw <= 0.0 || bh <= 0.0 {
+                    return Err(format!("item {n} (highlight) needs a positive width and height"));
                 }
-                json!({"type": "text", "x": fx(x), "y": fy(y), "text": text, "color": color})
+                (x, y, bw, bh)
+            };
+            let (fx, fy, fw, fh) = ctx.rect(x, y, bw, bh);
+            json!({"type": "marker", "x": fx, "y": fy, "w": fw, "h": fh, "label": label, "color": color, "style": style})
+        }
+        "underline" => {
+            let color = color_name(item, "accent");
+            let (from, to) = if has_line {
+                let from = pair(item.get("from")).map(Ok).unwrap_or_else(|| point("x1", "y1"))?;
+                let to = pair(item.get("to")).map(Ok).unwrap_or_else(|| point("x2", "y2"))?;
+                (from, to)
+            } else {
+                let (x, y) = point("x", "y")?;
+                let Some(bw) = size(&["width", "w"]).filter(|v| *v > 0.0) else {
+                    return Err(format!("item {n} (underline) needs \"from\" and \"to\", or \"x\", \"y\" and a positive \"width\""));
+                };
+                ((x, y), (x + bw, y))
+            };
+            json!({"type": "underline", "x1": ctx.fx(from.0), "y1": ctx.fy(from.1), "x2": ctx.fx(to.0), "y2": ctx.fy(to.1),
+                   "label": label, "color": color, "style": style})
+        }
+        "spotlight" | "focus" => {
+            let color = color_name(item, "accent");
+            let (x, y) = point("x", "y")?;
+            if let (Some(bw), Some(bh)) = (size(&["width", "w"]), size(&["height", "h"])) {
+                if bw <= 0.0 || bh <= 0.0 {
+                    return Err(format!("item {n} (spotlight) needs a positive width and height"));
+                }
+                let (fx, fy, fw, fh) = ctx.rect(x, y, bw, bh);
+                json!({"type": "spotlight", "shape": "rect", "x": fx, "y": fy, "w": fw, "h": fh, "label": label, "color": color, "style": style})
+            } else {
+                let r = size(&["radius", "r"]).unwrap_or(60.0).clamp(12.0, (w.max(h) / 2.0).max(12.0));
+                json!({"type": "spotlight", "shape": "circle", "x": ctx.fx(x), "y": ctx.fy(y), "r": r / w, "label": label, "color": color, "style": style})
             }
-            "" => return Err(format!("item {n} needs a \"type\": circle, box, arrow, or text")),
-            other => return Err(format!("item {n}: unknown type \"{other}\" (use circle, box, arrow, or text)")),
-        };
-        out.push(value);
+        }
+        "step" | "badge" | "number" => {
+            let color = color_name(item, "accent");
+            let (x, y) = point("x", "y")?;
+            let number = num(item.get("n")).or_else(|| num(item.get("number"))).map(|v| v.round() as i64);
+            let number = match number {
+                Some(v) => v.clamp(0, 99),
+                None => ctx.step_n + 1,
+            };
+            ctx.step_n = number;
+            json!({"type": "step", "x": ctx.fx(x), "y": ctx.fy(y), "n": number, "label": label, "color": color})
+        }
+        "check" | "tick" | "checkmark" | "cross" | "x" | "wrong" => {
+            let check = matches!(kind, "check" | "tick" | "checkmark");
+            let color = color_name(item, if check { "green" } else { "red" });
+            let (x, y) = point("x", "y")?;
+            let s = size(&["size", "radius", "r"]).unwrap_or(30.0).clamp(10.0, 160.0);
+            json!({"type": if check { "check" } else { "cross" }, "x": ctx.fx(x), "y": ctx.fy(y), "s": s / w,
+                   "label": label, "color": color, "style": style})
+        }
+        "pointer" | "laser" => {
+            let color = color_name(item, "accent");
+            let points = match point_list(item.get("points")) {
+                Some(points) if !points.is_empty() => points,
+                Some(_) => return Err(format!("item {n} (pointer) needs at least 1 point")),
+                None if item.get("points").is_some() => {
+                    return Err(format!("item {n} (pointer) needs \"points\": [[x, y], …]"));
+                }
+                None => vec![point("x", "y")?],
+            };
+            ctx.pointers += 1;
+            if ctx.pointers > MAX_POINTERS {
+                return Err(format!("at most {MAX_POINTERS} pointers at once"));
+            }
+            let segments = points.len().saturating_sub(1) as f64;
+            let default_ms = (segments * 700.0).clamp(0.0, 4000.0);
+            let move_ms = num(item.get("duration_ms")).unwrap_or(default_ms).clamp(0.0, 10_000.0).round();
+            json!({"type": "pointer", "points": ctx.points(points), "moveMs": move_ms, "label": label, "color": color})
+        }
+        "" => return Err(format!("item {n} needs a \"type\": {TYPES_HINT}")),
+        other => return Err(format!("item {n}: unknown type \"{other}\" (use {TYPES_HINT})")),
+    };
+    let delay = num(item.get("delay_ms")).map(|d| d.clamp(0.0, MAX_TIMELINE_MS));
+    Ok((value, delay))
+}
+
+/// Check overlay items written in screenshot pixels and turn them into display fractions.
+/// Every item gets `delayMs`: its own delay_ms, or drawn in turn after the one before.
+pub fn normalize_overlay(items: &Value, model_w: u32, model_h: u32) -> Result<Vec<Value>, String> {
+    let plan = plan_overlay(&json!({"items": items}), model_w, model_h)?;
+    Ok(plan.items)
+}
+
+/// Turn an overlay_show call (items, walkthrough steps, captions, append, style) into what the
+/// desktop draws. Coordinates are screenshot pixels; the plan holds display fractions.
+pub fn plan_overlay(args: &Value, model_w: u32, model_h: u32) -> Result<OverlayPlan, String> {
+    let mut ctx = Ctx {
+        w: model_w.max(1) as f64,
+        h: model_h.max(1) as f64,
+        style: style_name(args.get("style")).unwrap_or_else(|| "sketch".into()),
+        step_n: 0,
+        pointers: 0,
+    };
+    let base = json_list(args.get("items").unwrap_or(&Value::Null), "items")?;
+    let steps = json_list(args.get("steps").unwrap_or(&Value::Null), "steps")?;
+    if steps.len() > MAX_STEPS {
+        return Err(format!("at most {MAX_STEPS} steps in one walkthrough"));
     }
-    Ok(out)
+    // (start of the group, its items, its caption)
+    let mut groups: Vec<(f64, Vec<Value>, String)> = Vec::new();
+    if !base.is_empty() {
+        groups.push((0.0, base, String::new()));
+    }
+    let gap = num(args.get("step_ms")).unwrap_or(STEP_MS).clamp(300.0, 20_000.0);
+    let mut start: Option<f64> = None;
+    for (i, step) in steps.iter().enumerate() {
+        let (items, caption, delay) = match step {
+            Value::Array(_) | Value::String(_) => (json_list(step, "a step's items")?, String::new(), None),
+            Value::Object(map) if map.contains_key("items") || !map.contains_key("type") => (
+                json_list(step.get("items").unwrap_or(&Value::Null), "a step's items")?,
+                step.get("caption").or_else(|| step.get("text")).and_then(Value::as_str).map(|t| clip_text(t, CAPTION_MAX)).unwrap_or_default(),
+                num(step.get("delay_ms")),
+            ),
+            // A step that is a single item (it has a "type").
+            Value::Object(_) => (vec![step.clone()], String::new(), None),
+            _ => return Err(format!("step {} must be an object with \"items\" and/or \"caption\"", i + 1)),
+        };
+        if items.is_empty() && caption.is_empty() {
+            return Err(format!("step {} is empty: give it \"items\", a \"caption\", or both", i + 1));
+        }
+        let at = match start {
+            None => delay.unwrap_or(0.0),
+            Some(prev) => prev + delay.unwrap_or(gap),
+        }
+        .max(0.0);
+        if at > MAX_TIMELINE_MS {
+            return Err(format!("the walkthrough is too long: its last step must start within {} s", MAX_TIMELINE_MS / 1000.0));
+        }
+        start = Some(at);
+        groups.push((at, items, caption));
+    }
+    let total: usize = groups.iter().map(|g| g.1.len()).sum();
+    if total > MAX_ITEMS {
+        return Err(format!("at most {MAX_ITEMS} overlay items at once (steps included); this call has {total}"));
+    }
+    let mut plan = OverlayPlan {
+        append: flag(args.get("append")),
+        steps: steps.len(),
+        caption: args
+            .get("caption")
+            .or_else(|| args.get("text"))
+            .and_then(Value::as_str)
+            .map(|t| clip_text(t, CAPTION_MAX))
+            .unwrap_or_default(),
+        ..OverlayPlan::default()
+    };
+    let mut n = 0;
+    let mut reveal: f64 = 0.0;
+    for (at, items, caption) in groups {
+        let mut spotlights = 0;
+        for (i, item) in items.iter().enumerate() {
+            n += 1;
+            let (mut value, delay) = normalize_item(item, n, &mut ctx)?;
+            if value["type"] == "spotlight" {
+                spotlights += 1;
+                if spotlights > 1 {
+                    return Err("at most one spotlight at a time (one per step in a walkthrough)".into());
+                }
+            }
+            let delay = (at + delay.unwrap_or((i as f64 * STAGGER_MS).min(1600.0))).min(MAX_TIMELINE_MS).round();
+            let arrive = delay + value.get("moveMs").and_then(Value::as_f64).unwrap_or(0.0);
+            reveal = reveal.max(arrive);
+            value["delayMs"] = json!(delay as u64);
+            plan.items.push(value);
+        }
+        if !caption.is_empty() {
+            reveal = reveal.max(at);
+            plan.captions.push(json!({"delayMs": at.round() as u64, "text": caption}));
+        }
+    }
+    plan.reveal_ms = reveal.round() as u64;
+    Ok(plan)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1767,31 +2103,36 @@ impl ComputerHost {
             return Ok(Outcome::fail("Pilot cannot draw on the screen on this desktop (Wayland). Describe it in the chat instead."));
         }
         let geom = self.geometry(cancel).await?;
-        let items = normalize_overlay(args.get("items").unwrap_or(&Value::Null), geom.model_w, geom.model_h)?;
-        let caption = args
-            .get("caption")
-            .or_else(|| args.get("text"))
-            .and_then(Value::as_str)
-            .map(|t| clip_text(t, 500))
-            .unwrap_or_default();
-        if items.is_empty() && caption.is_empty() {
-            return Ok(Outcome::fail("overlay_show needs items, a caption, or both"));
+        let plan = plan_overlay(args, geom.model_w, geom.model_h)?;
+        if plan.items.is_empty() && plan.caption.is_empty() && plan.captions.is_empty() {
+            return Ok(Outcome::fail("overlay_show needs items, steps, a caption, or a mix"));
         }
-        let duration = num(args.get("duration_ms")).map(|d| d.clamp(0.0, 600_000.0) as u64).unwrap_or(0);
-        self.set_status(if caption.is_empty() { "Pointing something out" } else { "Showing you something" });
-        let count = items.len();
+        // duration_ms counts from when the last step has appeared.
+        let duration = num(args.get("duration_ms"))
+            .map(|d| d.clamp(0.0, 600_000.0) as u64)
+            .filter(|d| *d > 0)
+            .map(|d| d + plan.reveal_ms)
+            .unwrap_or(0);
+        let captioned = !plan.caption.is_empty() || !plan.captions.is_empty();
+        self.set_status(if captioned { "Showing you something" } else { "Pointing something out" });
+        let count = plan.items.len();
         self.emit(json!({
-            "kind": "overlay", "items": items, "caption": caption, "durationMs": duration,
-            "display": geom.display.json(0, 1),
+            "kind": "overlay", "items": plan.items, "caption": plan.caption, "captions": plan.captions,
+            "append": plan.append, "durationMs": duration, "display": geom.display.json(0, 1),
         }));
-        Ok(Outcome {
-            text: format!(
-                "Shown on the screen: {count} annotation(s){}. They stay until overlay_clear, the next overlay_show, or the end of the turn.",
-                if caption.is_empty() { String::new() } else { " and a caption".into() }
-            ),
-            ok: true,
-            shot: None,
-        })
+        let mut text = format!("Shown on the screen: {count} annotation(s)");
+        if plan.steps > 0 {
+            text.push_str(&format!(" in {} steps", plan.steps));
+        }
+        if plan.reveal_ms >= 1000 {
+            text.push_str(&format!(", revealed over about {} s", plan.reveal_ms.div_ceil(1000)));
+        }
+        if captioned {
+            text.push_str(" with captions");
+        }
+        text.push_str(if plan.append { ", added to what was there" } else { "" });
+        text.push_str(". They stay until overlay_clear, the next overlay_show (append:true adds instead), or the end of the turn.");
+        Ok(Outcome { text, ok: true, shot: None })
     }
 
     async fn act(&self, name: &str, args: &Value, label: &str, cancel: &CancellationToken) -> Result<Outcome, Stop> {
@@ -2507,7 +2848,8 @@ Computer control is ON for this chat: you can see the user's screen and use the 
 - computer_scroll: <x>700</x> <y>500</y> <dy>5</dy>  (lines; negative scrolls up; dx scrolls sideways)
 - computer_move: <x>…</x> <y>…</y> (hover), computer_drag: <x1>…</x1> <y1>…</y1> <x2>…</x2> <y2>…</y2>
 - computer_wait: <ms>1500</ms> (let something load, then look again), computer_zoom: <x>…</x> <y>…</y> <width>…</width> <height>…</height> (read small text)
-- overlay_show: <items>[{"type":"circle","x":640,"y":412,"label":"Click here"},{"type":"arrow","from":[500,300],"to":[630,405]},{"type":"box","x":100,"y":80,"width":300,"height":40},{"type":"text","x":120,"y":140,"text":"Step 2"}]</items> <caption>Short text shown on the screen</caption>; overlay_clear removes it. Use these to teach or point things out instead of clicking, and for short on-screen replies.
+- overlay_show draws on the screen like a pen, in screenshot pixels: <items>[{"type":"circle","x":640,"y":412,"label":"Save"},{"type":"arrow","from":[500,300],"to":[630,405]},{"type":"highlight","x":100,"y":80,"width":300,"height":24},{"type":"step","x":90,"y":92,"label":"Type the name"}]</items> <caption>Short text on the screen</caption>. Also box, text, underline (from/to), pen (points), check, cross, spotlight (dims the rest), pointer (a laser dot gliding along points). Walkthroughs: <steps>[{"items":[...],"caption":"1. Open File"},{"items":[...],"caption":"2. Click Save"}]</steps> reveals them one by one; <append>true</append> adds to what is shown; overlay_clear wipes it.
+- Teaching: when the user asks how to do something or to be shown ("how do I...", "where is...", "show me..."), look, then draw it (steps, circles, arrows, a caption) and explain in the chat; do not do it for them unless they ask. While doing a task, a quick circle or pointer on what you are about to change helps the user follow.
 - computer_confirm: <action>Send the email to Ana with the report attached</action>
 Rules:
 - Always give click/type a short <label> naming the target; the user sees it as "Clicking Save…".
@@ -2528,6 +2870,18 @@ pub fn native_schemas() -> Vec<Value> {
             "parameters": {"type": "object", "properties": properties, "required": required}
         }})
     };
+    let pt = |d: &str| json!({"type": "array", "description": d, "items": {"type": "number"}});
+    let points = |d: &str| json!({"type": "array", "description": d, "items": {"type": "array", "items": {"type": "number"}}});
+    let item = json!({"type": "object", "properties": {
+        "type": s("circle, box, arrow, text, highlight, underline, pen, check, cross, step, spotlight or pointer"),
+        "x": n("X (left edge for box, highlight and rect spotlight)"), "y": n("Y (top edge for box, highlight and rect spotlight)"),
+        "width": n("Width"), "height": n("Height"), "radius": n("Circle or spotlight radius"), "size": n("Check or cross size"),
+        "from": pt("[x, y] start of an arrow, underline or highlight"), "to": pt("[x, y] end"),
+        "points": points("[[x, y], ...] for pen and pointer"), "curve": n("Arrow bend, -1..1"),
+        "text": s("Text of a text note"), "label": s("Short label shown next to it"), "n": n("Step number (optional)"),
+        "color": s("accent (Serika purple, default), red, green, yellow, blue, orange, pink or white"),
+        "delay_ms": n("Wait before drawing this one"), "duration_ms": n("Pointer: time to glide along its points")
+    }, "required": ["type"]});
     vec![
         tool("computer_screenshot", "See the user's screen now. Coordinates in every computer tool are pixels in the latest screenshot.", json!({"display": n("Switch to display N (1-based)")}), &[]),
         tool("computer_zoom", "Look closer at a region of the latest screenshot (small text).", json!({"x": n("Left"), "y": n("Top"), "width": n("Width"), "height": n("Height")}), &["x", "y", "width", "height"]),
@@ -2539,13 +2893,16 @@ pub fn native_schemas() -> Vec<Value> {
         tool("computer_scroll", "Scroll at a point. dy in lines, positive is down.", json!({"x": n("X"), "y": n("Y"), "dy": n("Lines down (negative up)"), "dx": n("Lines right (negative left)")}), &[]),
         tool("computer_wait", "Wait, then take a new screenshot.", json!({"ms": n("Milliseconds, up to 15000")}), &[]),
         tool("computer_confirm", "Ask the user to review a consequential step (sending, submitting, buying, permanently deleting) before doing it.", json!({"action": s("One line saying exactly what will happen")}), &["action"]),
-        tool("overlay_show", "Draw on the user's screen: circles, arrows, boxes, text, and a caption. For teaching and pointing things out.", json!({
-            "items": {"type": "array", "description": "Annotations in screenshot pixels", "items": {"type": "object", "properties": {
-                "type": s("circle, arrow, box or text"), "x": n("X"), "y": n("Y"), "radius": n("Circle radius"),
-                "width": n("Box width"), "height": n("Box height"), "from": {"type": "array", "items": {"type": "number"}},
-                "to": {"type": "array", "items": {"type": "number"}}, "text": s("Text"), "label": s("Label"), "color": s("accent, red, green, yellow, blue, white")
-            }, "required": ["type"]}},
-            "caption": s("Short text shown on the screen")
+        tool("overlay_show", "Draw on the user's screen like a person with a pen, to teach and point things out; strokes animate in, hand-drawn. Coordinates are screenshot pixels. When the user asks how to do something or to be shown, draw it (steps, circles, arrows, a caption) instead of doing it. Item types: circle (x, y, radius; or width/height for an ellipse), box (x, y, width, height), arrow (from, to; curve -1..1 bends it), text (x, y, text), highlight (translucent marker over x, y, width, height, or from/to), underline (from, to), pen (freehand points), check and cross (x, y, size), step (numbered badge at x, y with a short label; numbers count up by themselves), spotlight (dims everything but a rect x, y, width, height or a circle x, y, radius; one per step), pointer (a laser dot gliding along points, duration_ms). Use steps for a walkthrough revealed one by one, append:true to add to what is shown.", json!({
+            "items": {"type": "array", "description": "Annotations, drawn one after another", "items": item.clone()},
+            "steps": {"type": "array", "description": "A walkthrough: each step's items and caption appear after the previous step (step_ms apart, or the step's delay_ms); earlier steps stay", "items": {"type": "object", "properties": {
+                "items": {"type": "array", "items": item}, "caption": s("Caption shown from this step on"), "delay_ms": n("Wait after the previous step")
+            }}},
+            "caption": s("Short text shown on the screen at once"),
+            "append": {"type": "boolean", "description": "Add to the annotations already shown instead of replacing them"},
+            "step_ms": n("Time between steps (default 2200)"),
+            "duration_ms": n("Remove everything this long after the last step appears (default: stays until overlay_clear or the end of the turn)"),
+            "style": s("sketch (hand-drawn, default) or clean")
         }), &[]),
         tool("overlay_clear", "Remove Pilot's annotations from the screen.", json!({}), &[]),
     ]
@@ -3995,8 +4352,131 @@ mod tests {
         assert!(normalize_overlay(&json!([{"type": "circle"}]), 10, 10).is_err());
         assert!(normalize_overlay(&json!([{"type": "box", "x": 1, "y": 1, "width": 0, "height": 5}]), 10, 10).is_err());
         assert!(normalize_overlay(&json!([{"type": "text", "x": 1, "y": 1}]), 10, 10).is_err());
-        let many: Vec<Value> = (0..20).map(|_| json!({"type": "circle", "x": 1, "y": 1})).collect();
+        let many: Vec<Value> = (0..41).map(|_| json!({"type": "circle", "x": 1, "y": 1})).collect();
         assert!(normalize_overlay(&Value::Array(many), 10, 10).is_err());
+    }
+
+    #[test]
+    fn overlay_new_item_types_are_checked_and_normalized() {
+        let ok = |item: Value| normalize_overlay(&json!([item]), 1000, 500).unwrap().remove(0);
+        // Pen: points as pairs, objects, or a flat list; long strokes are thinned out.
+        let pen = ok(json!({"type": "pen", "points": [[0, 0], [500, 250], [1000, 500]], "closed": "true"}));
+        assert_eq!(pen["type"], "pen");
+        assert_eq!(pen["points"][1], json!([0.5, 0.5]));
+        assert_eq!(pen["closed"], true);
+        assert_eq!(pen["style"], "sketch");
+        assert_eq!(ok(json!({"type": "path", "points": [{"x": 0, "y": 0}, {"x": 10, "y": 10}]}))["points"].as_array().unwrap().len(), 2);
+        assert_eq!(ok(json!({"type": "freehand", "points": [0, 0, 10, 10, 20, 20]}))["points"].as_array().unwrap().len(), 3);
+        let long: Vec<Value> = (0..1000).map(|i| json!([i, i % 50])).collect();
+        let thinned = ok(json!({"type": "pen", "points": long}));
+        let thinned = thinned["points"].as_array().unwrap();
+        assert_eq!(thinned.len(), MAX_POINTS);
+        assert_eq!(thinned[0], json!([0.0, 0.0]));
+        assert_eq!(thinned[MAX_POINTS - 1][0], 0.999);
+        // Highlight: a rect or a line is the marker; a bare point stays the old circle.
+        let marker = ok(json!({"type": "highlight", "x": 100, "y": 100, "width": 300, "height": 25}));
+        assert_eq!((marker["type"].as_str(), marker["color"].as_str()), (Some("marker"), Some("yellow")));
+        assert_eq!((marker["x"].as_f64(), marker["w"].as_f64(), marker["h"].as_f64()), (Some(0.1), Some(0.3), Some(0.05)));
+        let swipe = ok(json!({"type": "marker", "from": [400, 110], "to": [100, 110], "thickness": 20}));
+        assert_eq!((swipe["x"].as_f64(), swipe["y"].as_f64(), swipe["w"].as_f64()), (Some(0.1), Some(0.2), Some(0.3)));
+        assert_eq!(ok(json!({"type": "highlight", "x": 10, "y": 10}))["type"], "circle");
+        // Underline: from/to, or x, y and a width.
+        let under = ok(json!({"type": "underline", "x": 100, "y": 250, "width": 400}));
+        assert_eq!((under["x1"].as_f64(), under["x2"].as_f64(), under["y2"].as_f64()), (Some(0.1), Some(0.5), Some(0.5)));
+        // Spotlight: a rect or a circle.
+        let spot = ok(json!({"type": "spotlight", "x": 900, "y": 400, "width": 400, "height": 400}));
+        assert_eq!(spot["shape"], "rect");
+        // Kept on the screen: the rect is cut at the edges.
+        assert!((spot["w"].as_f64().unwrap() - 0.1).abs() < 1e-9 && (spot["h"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+        assert_eq!(ok(json!({"type": "spotlight", "x": 500, "y": 250, "radius": 100}))["r"], 0.1);
+        // Steps count up by themselves unless numbered.
+        let steps = normalize_overlay(
+            &json!([{"type": "step", "x": 1, "y": 1}, {"type": "step", "x": 2, "y": 2, "label": "Save"}, {"type": "step", "x": 3, "y": 3, "n": 7}, {"type": "step", "x": 4, "y": 4}]),
+            100, 100,
+        )
+        .unwrap();
+        let numbers: Vec<i64> = steps.iter().map(|s| s["n"].as_i64().unwrap()).collect();
+        assert_eq!(numbers, vec![1, 2, 7, 8]);
+        assert_eq!(steps[1]["label"], "Save");
+        // Check and cross default to green and red; size is a fraction of the width.
+        let check = ok(json!({"type": "check", "x": 10, "y": 10, "size": 50}));
+        assert_eq!((check["color"].as_str(), check["s"].as_f64()), (Some("green"), Some(0.05)));
+        assert_eq!(ok(json!({"type": "cross", "x": 10, "y": 10, "color": "blue"}))["color"], "blue");
+        assert_eq!(ok(json!({"type": "x", "x": 10, "y": 10}))["color"], "red");
+        // Pointer: one point or a path; moving time defaults by length.
+        let pointer = ok(json!({"type": "pointer", "points": [[0, 0], [100, 0], [200, 0]]}));
+        assert_eq!((pointer["type"].as_str(), pointer["moveMs"].as_f64()), (Some("pointer"), Some(1400.0)));
+        assert_eq!(ok(json!({"type": "laser", "x": 5, "y": 5}))["points"], json!([[0.005, 0.01]]));
+        // Ellipse circles, curved arrows, the clean style, purple as the accent.
+        let ellipse = ok(json!({"type": "circle", "x": 500, "y": 250, "width": 200, "height": 60, "style": "clean", "color": "purple"}));
+        assert_eq!((ellipse["rx"].as_f64(), ellipse["ry"].as_f64()), (Some(0.1), Some(0.03)));
+        assert_eq!((ellipse["style"].as_str(), ellipse["color"].as_str()), (Some("clean"), Some("accent")));
+        assert_eq!(ok(json!({"type": "arrow", "from": [0, 0], "to": [10, 10], "curve": 5}))["curve"], 1.0);
+        // Long labels are cut short.
+        assert!(ok(json!({"type": "circle", "x": 1, "y": 1, "label": "x".repeat(500)}))["label"].as_str().unwrap().chars().count() <= LABEL_MAX + 1);
+        // Clear errors.
+        let err = |item: Value| normalize_overlay(&json!([item]), 100, 100).unwrap_err();
+        assert!(err(json!({"type": "pen", "points": [[1, 1]]})).contains("at least 2 points"));
+        assert!(err(json!({"type": "pen"})).contains("\"points\""));
+        assert!(err(json!({"type": "pen", "points": [1, 2, 3]})).contains("\"points\""));
+        assert!(err(json!({"type": "highlight", "from": [1, 1]})).contains("\"x2\""));
+        assert!(err(json!({"type": "marker", "x": 1, "y": 1})).contains("width"));
+        assert!(err(json!({"type": "underline", "x": 1, "y": 1})).contains("width"));
+        assert!(err(json!({"type": "spotlight", "x": 1, "y": 1, "width": -4, "height": 3})).contains("positive"));
+        assert!(err(json!({"type": "step"})).contains("\"x\""));
+        assert!(err(json!({"type": "pointer", "points": []})).contains("at least 1 point"));
+        assert!(err(json!({"type": "star", "x": 1, "y": 1})).contains("spotlight"));
+        // At most one spotlight at a time.
+        let two = json!([{"type": "spotlight", "x": 1, "y": 1}, {"type": "spotlight", "x": 5, "y": 5}]);
+        assert!(normalize_overlay(&two, 100, 100).unwrap_err().contains("one spotlight"));
+        let pointers: Vec<Value> = (0..MAX_POINTERS + 1).map(|_| json!({"type": "pointer", "x": 1, "y": 1})).collect();
+        assert!(normalize_overlay(&Value::Array(pointers), 100, 100).is_err());
+    }
+
+    #[test]
+    fn overlay_walkthroughs_reveal_steps_in_turn() {
+        let args = json!({
+            "caption": "Here is how",
+            "items": [{"type": "box", "x": 0, "y": 0, "width": 10, "height": 10}, {"type": "circle", "x": 5, "y": 5}],
+            "steps": [
+                {"items": [{"type": "step", "x": 10, "y": 10}, {"type": "spotlight", "x": 10, "y": 10}], "caption": "1. Open the menu"},
+                {"items": [{"type": "step", "x": 20, "y": 20}, {"type": "spotlight", "x": 20, "y": 20, "delay_ms": 50}], "caption": "2. Click Save"},
+                {"caption": "3. Done", "delay_ms": 1000},
+                [{"type": "check", "x": 30, "y": 30}],
+                {"type": "pointer", "points": [[0, 0], [50, 50]], "duration_ms": 900}
+            ],
+            "append": "true"
+        });
+        let plan = plan_overlay(&args, 100, 100).unwrap();
+        assert!(plan.append);
+        assert_eq!(plan.steps, 5);
+        assert_eq!(plan.caption, "Here is how");
+        let delays: Vec<u64> = plan.items.iter().map(|i| i["delayMs"].as_u64().unwrap()).collect();
+        // Base items in turn, then each step STEP_MS after the one before (or its own delay).
+        assert_eq!(delays, vec![0, 160, 0, 160, 2200, 2250, 5400, 7600]);
+        // Step numbers keep counting across steps.
+        assert_eq!(plan.items[4]["n"], 2);
+        let captions: Vec<(u64, &str)> =
+            plan.captions.iter().map(|c| (c["delayMs"].as_u64().unwrap(), c["text"].as_str().unwrap())).collect();
+        assert_eq!(captions, vec![(0, "1. Open the menu"), (2200, "2. Click Save"), (3200, "3. Done")]);
+        // The pointer arrives 900 ms after it starts.
+        assert_eq!(plan.reveal_ms, 8500);
+        // A custom gap, a JSON-string steps list (tag-format calls), and no append.
+        let plan = plan_overlay(&json!({"steps": "[{\"items\":[{\"type\":\"circle\",\"x\":1,\"y\":1}]},{\"caption\":\"next\"}]", "step_ms": 500}), 10, 10).unwrap();
+        assert!(!plan.append);
+        assert_eq!(plan.captions[0]["delayMs"], 500);
+        // Errors: empty steps, too many steps, too many items in all, too long.
+        assert!(plan_overlay(&json!({"steps": [{}]}), 10, 10).unwrap_err().contains("step 1 is empty"));
+        let many: Vec<Value> = (0..MAX_STEPS + 1).map(|_| json!({"caption": "x"})).collect();
+        assert!(plan_overlay(&json!({"steps": many}), 10, 10).unwrap_err().contains("steps"));
+        let item = json!({"type": "circle", "x": 1, "y": 1});
+        let steps: Vec<Value> = (0..2).map(|_| json!({"items": vec![item.clone(); 21]})).collect();
+        assert!(plan_overlay(&json!({"steps": steps}), 10, 10).unwrap_err().contains("at most 40"));
+        let slow = json!({"steps": [{"caption": "a"}, {"caption": "b", "delay_ms": 20000}], "step_ms": 20000});
+        assert!(plan_overlay(&slow, 10, 10).is_ok());
+        let slow: Vec<Value> = (0..8).map(|_| json!({"caption": "a", "delay_ms": 20000})).collect();
+        assert!(plan_overlay(&json!({"steps": slow}), 10, 10).unwrap_err().contains("too long"));
+        assert!(plan_overlay(&json!({"items": "not json"}), 10, 10).unwrap_err().contains("JSON array"));
     }
 
     #[test]

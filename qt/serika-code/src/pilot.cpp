@@ -53,6 +53,11 @@ PilotController::PilotController(IpcClient *ipc, QObject *parent) : QObject(pare
     connect(qApp, &QGuiApplication::screenAdded, this, &PilotController::screenChanged);
 
     m_shotPrefix = qEnvironmentVariable("SERIKA_PILOT_SHOTS");
+    bool timed = false;
+    const double shotTime = qEnvironmentVariable("SERIKA_PILOT_TIME").toDouble(&timed);
+    if (timed && shotTime >= 0)
+        m_shotTime = shotTime;
+    m_shotFrames = qEnvironmentVariable("SERIKA_PILOT_FRAMES");
     const QString scene = qEnvironmentVariable("SERIKA_PILOT_DEMO");
     if (!scene.isEmpty() || !m_shotPrefix.isEmpty())
         loadDemo(scene.isEmpty() ? QStringLiteral("teach") : scene);
@@ -111,14 +116,14 @@ void PilotController::onEvent(const QVariantMap &event) {
         emit targetChanged();
     } else if (kind == QLatin1String("overlay")) {
         setDisplay(event.value(QStringLiteral("display")).toMap());
-        m_items = event.value(QStringLiteral("items")).toList();
-        m_caption = str(event, "caption");
+        const bool append = event.value(QStringLiteral("append")).toBool();
         const int ms = event.value(QStringLiteral("durationMs")).toInt();
         if (ms > 0)
             m_overlayTimer.start(ms);
-        else
+        else if (!append)
             m_overlayTimer.stop();
-        emit overlayChanged();
+        showInk(event.value(QStringLiteral("items")).toList(), str(event, "caption"),
+                event.value(QStringLiteral("captions")).toList(), append, QDateTime::currentMSecsSinceEpoch());
     } else if (kind == QLatin1String("overlayClear")) {
         clearOverlay();
     } else if (kind == QLatin1String("display")) {
@@ -199,10 +204,48 @@ void PilotController::setDisplay(const QVariantMap &display) {
 
 void PilotController::clearOverlay() {
     m_overlayTimer.stop();
-    if (m_items.isEmpty() && m_caption.isEmpty())
+    if (m_items.isEmpty() && m_caption.isEmpty() && m_captions.isEmpty())
         return;
     m_items.clear();
     m_caption.clear();
+    m_captions.clear();
+    emit overlayChanged();
+}
+
+void PilotController::showInk(const QVariantList &items, const QString &caption, const QVariantList &captions, bool append,
+                              qint64 base) {
+    if (!append) {
+        m_items.clear();
+        m_captions.clear();
+        m_caption.clear();
+    }
+    // Each item starts drawing at t0 (its delay from now). The overlay draws everything from
+    // the clock, so items already drawn stay put when more are appended.
+    for (const QVariant &value : items) {
+        QVariantMap item = value.toMap();
+        item.insert(QStringLiteral("t0"), double(base + item.value(QStringLiteral("delayMs")).toLongLong()));
+        item.insert(QStringLiteral("serial"), ++m_inkSerial);
+        m_items.append(item);
+    }
+    // Appends can pile up: keep the newest.
+    constexpr int maxInk = 120;
+    while (m_items.size() > maxInk)
+        m_items.removeFirst();
+    if (!caption.isEmpty())
+        m_captions.append(QVariantMap{{QStringLiteral("t0"), double(base)}, {QStringLiteral("text"), caption}});
+    for (const QVariant &value : captions) {
+        const QVariantMap entry = value.toMap();
+        const QString text = entry.value(QStringLiteral("text")).toString();
+        if (!text.isEmpty())
+            m_captions.append(QVariantMap{{QStringLiteral("t0"), double(base + entry.value(QStringLiteral("delayMs")).toLongLong())},
+                                          {QStringLiteral("text"), text}});
+    }
+    while (m_captions.size() > 40)
+        m_captions.removeFirst();
+    if (!caption.isEmpty())
+        m_caption = caption;
+    else if (m_caption.isEmpty() && !m_captions.isEmpty())
+        m_caption = m_captions.first().toMap().value(QStringLiteral("text")).toString();
     emit overlayChanged();
 }
 
@@ -364,24 +407,85 @@ void PilotController::loadDemo(const QString &scene) {
                       {QStringLiteral("overlay"), true}};
     m_state = state;
     m_status = scene == QLatin1String("paused") ? QString()
-               : scene == QLatin1String("teach") ? QStringLiteral("Showing you something")
+               : scene == QLatin1String("teach") || scene == QLatin1String("classic") || scene == QLatin1String("draw")
+                       || scene == QLatin1String("spotlight")
+                   ? QStringLiteral("Showing you something")
                : QStringLiteral("Clicking “Save”…");
     if (scene == QLatin1String("click")) {
         m_target = {{QStringLiteral("x"), 0.625}, {QStringLiteral("y"), 0.34}, {QStringLiteral("action"), QStringLiteral("click")},
                     {QStringLiteral("label"), QStringLiteral("Save")}, {QStringLiteral("serial"), ++m_targetSerial}};
     }
-    if (scene == QLatin1String("teach")) {
-        m_items = {
+    // Drawing scenes (teach, classic, draw, spotlight) start a moment after the window opens.
+    m_demoBase = QDateTime::currentMSecsSinceEpoch() + 700;
+    const auto pt = [](double x, double y) { return QVariant(QVariantList{x, y}); };
+    if (scene == QLatin1String("teach") || scene == QLatin1String("classic")) {
+        const QString style = scene == QLatin1String("classic") ? QStringLiteral("clean") : QStringLiteral("sketch");
+        const QVariantList items = {
             QVariantMap{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("x"), 0.625}, {QStringLiteral("y"), 0.34},
-                        {QStringLiteral("r"), 0.028}, {QStringLiteral("label"), QStringLiteral("Save")}, {QStringLiteral("color"), QStringLiteral("accent")}},
+                        {QStringLiteral("r"), 0.028}, {QStringLiteral("label"), QStringLiteral("Save")}, {QStringLiteral("color"), QStringLiteral("accent")},
+                        {QStringLiteral("style"), style}, {QStringLiteral("delayMs"), 0}},
             QVariantMap{{QStringLiteral("type"), QStringLiteral("arrow")}, {QStringLiteral("x1"), 0.42}, {QStringLiteral("y1"), 0.56},
-                        {QStringLiteral("x2"), 0.6}, {QStringLiteral("y2"), 0.37}, {QStringLiteral("label"), QString()}, {QStringLiteral("color"), QStringLiteral("accent")}},
+                        {QStringLiteral("x2"), 0.6}, {QStringLiteral("y2"), 0.37}, {QStringLiteral("label"), QString()}, {QStringLiteral("color"), QStringLiteral("accent")},
+                        {QStringLiteral("style"), style}, {QStringLiteral("delayMs"), 160}},
             QVariantMap{{QStringLiteral("type"), QStringLiteral("box")}, {QStringLiteral("x"), 0.24}, {QStringLiteral("y"), 0.25},
-                        {QStringLiteral("w"), 0.28}, {QStringLiteral("h"), 0.06}, {QStringLiteral("label"), QStringLiteral("File name")}, {QStringLiteral("color"), QStringLiteral("yellow")}},
+                        {QStringLiteral("w"), 0.28}, {QStringLiteral("h"), 0.06}, {QStringLiteral("label"), QStringLiteral("File name")}, {QStringLiteral("color"), QStringLiteral("yellow")},
+                        {QStringLiteral("style"), style}, {QStringLiteral("delayMs"), 320}},
             QVariantMap{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("x"), 0.26}, {QStringLiteral("y"), 0.6},
-                        {QStringLiteral("text"), QStringLiteral("Step 2: save it")}, {QStringLiteral("color"), QStringLiteral("white")}},
+                        {QStringLiteral("text"), QStringLiteral("Step 2: save it")}, {QStringLiteral("color"), QStringLiteral("white")}, {QStringLiteral("delayMs"), 480}},
         };
-        m_caption = QStringLiteral("Type the new name, then click Save to keep it. I'll wait for you.");
+        showInk(items, QStringLiteral("Type the new name, then click Save to keep it. I'll wait for you."), {}, false, m_demoBase);
+    }
+    if (scene == QLatin1String("draw")) {
+        // A walkthrough over the made-up document (see saveShot): rename, save, then review.
+        const auto ink = [](std::initializer_list<std::pair<const QString, QVariant>> values) { return QVariant(QVariantMap(values)); };
+        const QVariantList items = {
+            // Step 1: the file name.
+            ink({{QStringLiteral("type"), QStringLiteral("step")}, {QStringLiteral("x"), 0.222}, {QStringLiteral("y"), 0.28}, {QStringLiteral("n"), 1},
+                 {QStringLiteral("color"), QStringLiteral("accent")}, {QStringLiteral("delayMs"), 0}}),
+            ink({{QStringLiteral("type"), QStringLiteral("marker")}, {QStringLiteral("x"), 0.252}, {QStringLiteral("y"), 0.262}, {QStringLiteral("w"), 0.135},
+                 {QStringLiteral("h"), 0.036}, {QStringLiteral("color"), QStringLiteral("yellow")}, {QStringLiteral("delayMs"), 200}}),
+            // Step 2: the Save button.
+            ink({{QStringLiteral("type"), QStringLiteral("step")}, {QStringLiteral("x"), 0.70}, {QStringLiteral("y"), 0.30}, {QStringLiteral("n"), 2},
+                 {QStringLiteral("label"), QStringLiteral("Save it")}, {QStringLiteral("color"), QStringLiteral("accent")}, {QStringLiteral("delayMs"), 2000}}),
+            ink({{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("x"), 0.625}, {QStringLiteral("y"), 0.34}, {QStringLiteral("r"), 0.05},
+                 {QStringLiteral("rx"), 0.05}, {QStringLiteral("ry"), 0.025}, {QStringLiteral("color"), QStringLiteral("accent")}, {QStringLiteral("delayMs"), 2200}}),
+            // Step 3: review the text.
+            ink({{QStringLiteral("type"), QStringLiteral("underline")}, {QStringLiteral("x1"), 0.212}, {QStringLiteral("y1"), 0.442}, {QStringLiteral("x2"), 0.72},
+                 {QStringLiteral("y2"), 0.442}, {QStringLiteral("color"), QStringLiteral("accent")}, {QStringLiteral("delayMs"), 4000}}),
+            ink({{QStringLiteral("type"), QStringLiteral("check")}, {QStringLiteral("x"), 0.75}, {QStringLiteral("y"), 0.424}, {QStringLiteral("s"), 0.02},
+                 {QStringLiteral("color"), QStringLiteral("green")}, {QStringLiteral("delayMs"), 4500}}),
+            ink({{QStringLiteral("type"), QStringLiteral("cross")}, {QStringLiteral("x"), 0.545}, {QStringLiteral("y"), 0.496}, {QStringLiteral("s"), 0.018},
+                 {QStringLiteral("color"), QStringLiteral("red")}, {QStringLiteral("delayMs"), 4800}}),
+            ink({{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("x"), 0.60}, {QStringLiteral("y"), 0.56},
+                 {QStringLiteral("text"), QStringLiteral("Typo in this line")}, {QStringLiteral("color"), QStringLiteral("accent")}, {QStringLiteral("delayMs"), 5100}}),
+            ink({{QStringLiteral("type"), QStringLiteral("arrow")}, {QStringLiteral("x1"), 0.61}, {QStringLiteral("y1"), 0.555}, {QStringLiteral("x2"), 0.558},
+                 {QStringLiteral("y2"), 0.506}, {QStringLiteral("curve"), 0.5}, {QStringLiteral("color"), QStringLiteral("accent")}, {QStringLiteral("delayMs"), 5300}}),
+            ink({{QStringLiteral("type"), QStringLiteral("pen")},
+                 {QStringLiteral("points"), QVariantList{pt(0.204, 0.522), pt(0.197, 0.53), pt(0.197, 0.572), pt(0.19, 0.585), pt(0.197, 0.598),
+                                                         pt(0.197, 0.64), pt(0.204, 0.648)}},
+                 {QStringLiteral("thickness"), 4}, {QStringLiteral("color"), QStringLiteral("orange")}, {QStringLiteral("delayMs"), 5700}}),
+            // Step 4: point at a line without clicking.
+            ink({{QStringLiteral("type"), QStringLiteral("pointer")},
+                 {QStringLiteral("points"), QVariantList{pt(0.24, 0.671), pt(0.47, 0.676), pt(0.70, 0.671)}}, {QStringLiteral("moveMs"), 1600},
+                 {QStringLiteral("label"), QStringLiteral("This one")}, {QStringLiteral("color"), QStringLiteral("accent")}, {QStringLiteral("delayMs"), 6800}}),
+        };
+        const QVariantList captions = {
+            QVariantMap{{QStringLiteral("delayMs"), 0}, {QStringLiteral("text"), QStringLiteral("1. Click the file name and type the new one")}},
+            QVariantMap{{QStringLiteral("delayMs"), 2000}, {QStringLiteral("text"), QStringLiteral("2. Then press Save")}},
+            QVariantMap{{QStringLiteral("delayMs"), 4000}, {QStringLiteral("text"), QStringLiteral("3. Before you send it, fix the crossed-out line")}},
+            QVariantMap{{QStringLiteral("delayMs"), 6800}, {QStringLiteral("text"), QStringLiteral("And this is the line I mean")}},
+        };
+        showInk(items, QString(), captions, false, m_demoBase);
+    }
+    if (scene == QLatin1String("spotlight")) {
+        const QVariantList items = {
+            QVariantMap{{QStringLiteral("type"), QStringLiteral("spotlight")}, {QStringLiteral("shape"), QStringLiteral("rect")}, {QStringLiteral("x"), 0.578},
+                        {QStringLiteral("y"), 0.298}, {QStringLiteral("w"), 0.094}, {QStringLiteral("h"), 0.084}, {QStringLiteral("label"), QStringLiteral("Press this one")},
+                        {QStringLiteral("color"), QStringLiteral("accent")}, {QStringLiteral("delayMs"), 0}},
+            QVariantMap{{QStringLiteral("type"), QStringLiteral("pointer")}, {QStringLiteral("points"), QVariantList{pt(0.42, 0.55), pt(0.52, 0.43), pt(0.596, 0.36)}},
+                        {QStringLiteral("moveMs"), 1100}, {QStringLiteral("label"), QString()}, {QStringLiteral("color"), QStringLiteral("accent")}, {QStringLiteral("delayMs"), 500}},
+        };
+        showInk(items, QStringLiteral("Everything else can wait: just this button."), {}, false, m_demoBase);
     }
     if (scene == QLatin1String("confirm")) {
         m_approvals = {QVariantMap{{QStringLiteral("id"), QStringLiteral("demo")}, {QStringLiteral("title"), tr("Pilot wants to go ahead")},

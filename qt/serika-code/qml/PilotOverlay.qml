@@ -2,7 +2,8 @@ import QtQuick
 
 // Serika Pilot's overlay: a transparent, always-on-top window over the display Pilot controls.
 // Clicks go straight through it. It shows a soft glowing edge while Pilot is active, a ring
-// where Pilot is about to click, the annotations the model draws (overlay_show), and captions.
+// where Pilot is about to click, the annotations the model draws (overlay_show, see PilotInk),
+// and captions (a walkthrough's change as its steps appear).
 // It is kept out of screen captures (pilot.prepareWindow), or hidden for each capture where the
 // system cannot do that, so the model never sees it.
 Window {
@@ -20,22 +21,78 @@ Window {
 
     readonly property bool working: pilot.active && !pilot.paused
     readonly property bool wanted: pilot.overlaySupported
-                                   && (pilot.active || pilot.paused || pilot.items.length > 0 || pilot.caption.length > 0)
+                                   && (pilot.active || pilot.paused || overlay.ink.length > 0 || overlay.captionList.length > 0)
     visible: wanted
     onVisibleChanged: if (visible) pilot.prepareWindow(overlay, true)
+
+    // ---- The drawing clock ------------------------------------------------------------------
+    // Annotations draw themselves from `now` and each item's start time (t0, epoch ms). The
+    // clock only ticks while something is still drawing; the screenshot harness sets it.
+    readonly property bool frozen: pilot.shotPrefix.length > 0
+    property double now: Date.now()
+    property double busyUntil: 0
+    // What is drawn: kept through the fade-out after the backend clears it.
+    property var ink: []
+    property var captionList: []
+    property real inkOpacity: 1
+    readonly property var latest: latestOf(ink, now)
+    readonly property string currentCaption: {
+        let text = "", at = -Infinity
+        for (const c of captionList)
+            if (c.t0 <= now && c.t0 >= at) { at = c.t0; text = c.text }
+        return text
+    }
+
+    // The caption keeps its text while it fades out.
+    property string shownCaption: ""
+    onCurrentCaptionChanged: if (currentCaption.length > 0) shownCaption = currentCaption
+
+    function frozenNow() { return pilot.demoBase + (pilot.shotTime >= 0 ? pilot.shotTime : 600000) }
+    function latestOf(list, t) {
+        let spot = -1, pointer = -1, spotAt = -Infinity, pointerAt = -Infinity
+        for (const item of list) {
+            if (item.t0 > t) continue
+            if (item.type === "spotlight" && item.t0 >= spotAt) { spotAt = item.t0; spot = item.serial }
+            if (item.type === "pointer" && item.t0 >= pointerAt) { pointerAt = item.t0; pointer = item.serial }
+        }
+        return { spot: spot, pointer: pointer }
+    }
+    function syncInk() {
+        const items = pilot.items, captions = pilot.captions
+        if (items.length === 0 && captions.length === 0) {
+            if ((ink.length > 0 || captionList.length > 0) && !fadeOut.running) fadeOut.start()
+            return
+        }
+        fadeOut.stop()
+        inkOpacity = 1
+        ink = items
+        captionList = captions
+        now = frozen ? frozenNow() : Date.now()
+        let until = 0
+        for (const item of items)
+            until = Math.max(until, item.t0 + (item.type === "pointer" ? (item.moveMs || 0) + 2800 : 1900))
+        for (const c of captions)
+            until = Math.max(until, c.t0 + 50)
+        busyUntil = until
+    }
+    Connections {
+        target: pilot
+        function onOverlayChanged() { overlay.syncInk() }
+    }
+    Component.onCompleted: syncInk()
+    FrameAnimation {
+        running: overlay.visible && !overlay.frozen && overlay.now < overlay.busyUntil
+        onTriggered: overlay.now = Date.now()
+    }
+    SequentialAnimation {
+        id: fadeOut
+        NumberAnimation { target: overlay; property: "inkOpacity"; to: 0; duration: 380; easing.type: Easing.InCubic }
+        ScriptAction { script: { overlay.ink = []; overlay.captionList = []; overlay.inkOpacity = 1 } }
+    }
 
     readonly property color accent: Theme.accent
     readonly property color accent2: "#ec4899"
     readonly property color edge: pilot.paused ? "#f59e0b" : accent
-
-    function tone(name) {
-        if (name === "red") return "#f43f5e"
-        if (name === "green") return "#22c55e"
-        if (name === "yellow") return "#facc15"
-        if (name === "blue") return "#3b82f6"
-        if (name === "white") return "#ffffff"
-        return Qt.lighter(overlay.accent, 1.15)
-    }
 
     Item {
         id: stage
@@ -103,144 +160,19 @@ Window {
             }
         }
 
-        // ---- Annotations (overlay_show) -----------------------------------------------------
-        Repeater {
-            model: pilot.items
-            delegate: Item {
-                id: mark
-                required property var modelData
-                readonly property string kind: modelData.type || ""
-                readonly property color tint: overlay.tone(modelData.color)
-                anchors.fill: parent
-                opacity: 0
-                Component.onCompleted: opacity = 1
-                Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
-
-                // Circle: a ring with a soft fill that breathes.
-                Rectangle {
-                    id: circle
-                    visible: mark.kind === "circle"
-                    readonly property real r: Math.max(10, (mark.modelData.r || 0.02) * overlay.width)
-                    x: (mark.modelData.x || 0) * overlay.width - r
-                    y: (mark.modelData.y || 0) * overlay.height - r
-                    width: r * 2
-                    height: r * 2
-                    radius: r
-                    color: Qt.rgba(mark.tint.r, mark.tint.g, mark.tint.b, 0.14)
-                    border.width: 4
-                    border.color: mark.tint
-                    SequentialAnimation on scale {
-                        running: circle.visible && overlay.visible
-                        loops: Animation.Infinite
-                        NumberAnimation { to: 1.1; duration: 700; easing.type: Easing.InOutSine }
-                        NumberAnimation { to: 1.0; duration: 700; easing.type: Easing.InOutSine }
-                    }
-                }
-                Chip {
-                    visible: mark.kind === "circle" && text.length > 0
-                    text: mark.modelData.label || ""
-                    tint: mark.tint
-                    x: circle.x + circle.width / 2 - width / 2
-                    y: circle.y + circle.height + 10
-                }
-
-                // Box.
-                Rectangle {
-                    id: box
-                    visible: mark.kind === "box"
-                    x: (mark.modelData.x || 0) * overlay.width
-                    y: (mark.modelData.y || 0) * overlay.height
-                    width: (mark.modelData.w || 0) * overlay.width
-                    height: (mark.modelData.h || 0) * overlay.height
-                    radius: 8
-                    color: Qt.rgba(mark.tint.r, mark.tint.g, mark.tint.b, 0.08)
-                    border.width: 3
-                    border.color: mark.tint
-                }
-                Chip {
-                    visible: mark.kind === "box" && text.length > 0
-                    text: mark.modelData.label || ""
-                    tint: mark.tint
-                    x: box.x
-                    y: box.y - height - 8
-                }
-
-                // Arrow: a shaft and a head, pointing from (x1, y1) to (x2, y2).
-                Item {
-                    id: arrow
-                    visible: mark.kind === "arrow"
-                    readonly property real ax: (mark.modelData.x1 || 0) * overlay.width
-                    readonly property real ay: (mark.modelData.y1 || 0) * overlay.height
-                    readonly property real bx: (mark.modelData.x2 || 0) * overlay.width
-                    readonly property real by: (mark.modelData.y2 || 0) * overlay.height
-                    readonly property real length: Math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
-                    x: ax
-                    y: ay - 14
-                    width: Math.max(1, length)
-                    height: 28
-                    transformOrigin: Item.Left
-                    rotation: Math.atan2(by - ay, bx - ax) * 180 / Math.PI
-                    Rectangle {
-                        anchors.verticalCenter: parent.verticalCenter
-                        x: 0
-                        width: Math.max(0, arrow.length - 18)
-                        height: 5
-                        radius: 2.5
-                        color: mark.tint
-                    }
-                    Canvas {
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 26
-                        height: 26
-                        property color fill: mark.tint
-                        onFillChanged: requestPaint()
-                        onPaint: {
-                            const ctx = getContext("2d")
-                            ctx.reset()
-                            ctx.fillStyle = fill
-                            ctx.beginPath()
-                            ctx.moveTo(width, height / 2)
-                            ctx.lineTo(0, 0)
-                            ctx.lineTo(6, height / 2)
-                            ctx.lineTo(0, height)
-                            ctx.closePath()
-                            ctx.fill()
-                        }
-                    }
-                }
-                Chip {
-                    visible: mark.kind === "arrow" && text.length > 0
-                    text: mark.modelData.label || ""
-                    tint: mark.tint
-                    x: arrow.ax - width / 2
-                    y: arrow.ay + 12
-                }
-
-                // Text note.
-                Rectangle {
-                    visible: mark.kind === "text"
-                    x: (mark.modelData.x || 0) * overlay.width
-                    y: (mark.modelData.y || 0) * overlay.height
-                    width: Math.min(note.implicitWidth + 28, overlay.width * 0.4)
-                    height: note.implicitHeight + 18
-                    radius: 12
-                    color: "#ee141418"
-                    border.width: 1
-                    border.color: Qt.rgba(mark.tint.r, mark.tint.g, mark.tint.b, 0.6)
-                    Text {
-                        id: note
-                        anchors.fill: parent
-                        anchors.margins: 9
-                        anchors.leftMargin: 14
-                        anchors.rightMargin: 14
-                        text: mark.modelData.text || ""
-                        wrapMode: Text.WordWrap
-                        color: mark.tint
-                        font.family: Theme.sans
-                        font.pixelSize: 17
-                        font.weight: Font.DemiBold
-                    }
+        // ---- Annotations (overlay_show): PilotInk draws each one -----------------------------
+        Item {
+            id: inkLayer
+            anchors.fill: parent
+            opacity: overlay.inkOpacity
+            Repeater {
+                model: overlay.ink
+                delegate: PilotInk {
+                    stageW: overlay.width
+                    stageH: overlay.height
+                    now: overlay.now
+                    activeSpot: overlay.latest.spot
+                    activePointer: overlay.latest.pointer
                 }
             }
         }
@@ -280,7 +212,7 @@ Window {
                 border.width: 2
                 border.color: "white"
             }
-            Chip {
+            PilotChip {
                 text: ring.t.label || ""
                 visible: text.length > 0
                 tint: Qt.lighter(overlay.accent, 1.2)
@@ -313,7 +245,9 @@ Window {
         // ---- Caption: Pilot's short reply on the screen -------------------------------------
         Rectangle {
             id: captionBox
-            visible: pilot.caption.length > 0
+            visible: opacity > 0
+            opacity: overlay.currentCaption.length > 0 ? overlay.inkOpacity : 0
+            Behavior on opacity { enabled: !overlay.frozen; NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 72
@@ -338,33 +272,13 @@ Window {
                 anchors.right: parent.right
                 anchors.rightMargin: 22
                 anchors.verticalCenter: parent.verticalCenter
-                text: pilot.caption
+                text: overlay.shownCaption
                 wrapMode: Text.WordWrap
                 color: "white"
                 font.family: Theme.sans
                 font.pixelSize: 18
                 lineHeight: 1.15
             }
-        }
-    }
-
-    // A small label next to a ring, box or arrow.
-    component Chip: Rectangle {
-        property alias text: chipText.text
-        property color tint: overlay.accent
-        width: chipText.implicitWidth + 20
-        height: chipText.implicitHeight + 10
-        radius: height / 2
-        color: "#f0141418"
-        border.width: 1
-        border.color: Qt.rgba(tint.r, tint.g, tint.b, 0.7)
-        Text {
-            id: chipText
-            anchors.centerIn: parent
-            color: "white"
-            font.family: Theme.sans
-            font.pixelSize: 14
-            font.weight: Font.DemiBold
         }
     }
 }

@@ -46,11 +46,21 @@ Item {
     }
 
     // Screenshot harness: SERIKA_PILOT_SHOTS=<prefix> with SERIKA_PILOT_DEMO=<scene> saves the
-    // overlay and the pill over a made-up desktop, then quits.
+    // overlay and the pill over a made-up desktop, then quits. The overlay is drawn at
+    // SERIKA_PILOT_TIME ms into the scene (default: all drawn); SERIKA_PILOT_FRAMES="<end>,<step>"
+    // also saves <prefix>-f0000.png, -f0001.png… for an animation.
     Timer {
         running: pilot.shotPrefix.length > 0
         interval: 2600
         onTriggered: {
+            const frames = pilot.shotFrames.split(",").map(Number)
+            if (frames.length === 2 && frames[0] > 0 && frames[1] > 0) {
+                for (let t = 0, i = 0; t <= frames[0]; t += frames[1], ++i) {
+                    overlay.now = pilot.demoBase + t
+                    pilot.saveShot(overlay, pilot.shotPrefix + "-f" + String(i).padStart(4, "0") + ".png", true)
+                }
+            }
+            overlay.now = overlay.frozenNow()
             pilot.saveShot(overlay, pilot.shotPrefix + "-overlay.png", true)
             pilot.saveShot(pill, pilot.shotPrefix + "-pill.png", true)
             Qt.quit()

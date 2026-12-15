@@ -4,6 +4,20 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Serika Pilot draws on your screen like a person with a pen.** Circles, arrows, boxes and
+  underlines now draw themselves in with a hand-drawn marker look (the old precise look stays
+  as `style: "clean"`), in Serika purple by default, and fade away when cleared. New marks: a
+  freehand pen, a translucent highlighter, underlines, a spotlight that dims everything else,
+  numbered step badges, check and cross marks, and a laser pointer that glides between points.
+  Walkthroughs reveal step 1, then 2, then 3, each with its own caption, and new drawings can
+  be added to what is already shown. Ask "how do I…" or "show me…" with Pilot on and it points
+  the way on your screen instead of doing it for you. Works for Claude Code and Codex too.
+
+### Changed
+- In Pilot's drawings, `highlight` with a rectangle or a line is now the highlighter; with only
+  a point it is still a circle. One call can hold up to 40 marks (was 16).
+
 ## [0.2.5] - 2026-12-15
 
 ### Changed
