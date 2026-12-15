@@ -1,0 +1,3200 @@
+//! Serika Pilot: the agent sees the screen and drives the mouse and keyboard.
+//!
+//! The same tools reach every model: Serika models call them through `tools.rs`, and Claude
+//! Code and Codex (bring your own subscription) call them over Serika's MCP server
+//! (`mcp_server.rs`). Both paths go through [`ComputerHost::call`], so consent, permission
+//! modes, approvals and the stop rules are the same everywhere.
+//!
+//! How it works:
+//! - A chat turns Pilot on; the run then *arms* the host ([`ComputerHost::arm`]). Only one
+//!   chat can control the computer at a time, and the arm ends with the run.
+//! - The first tool call asks "Allow Serika to control your computer?". Nothing is captured
+//!   or pressed before the user says yes.
+//! - Every action returns a fresh, downscaled screenshot of the controlled display. Frames
+//!   stay in memory: they are encoded to JPEG, handed to the model, and dropped. Nothing is
+//!   written to disk.
+//! - The user always wins. A watcher sees input that Pilot did not make: moving the mouse or
+//!   typing pauses Pilot ("You took over"), Esc pressed twice or the start shortcut stops it.
+//! - The desktop app draws the glow, click rings, annotations and the control pill from the
+//!   events this host sends ([`ComputerHost::set_listener`]).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::events::ApprovalHub;
+use crate::permissions::{gate, ActionKind, Gate, PermissionMode};
+
+/// Longest side of the screenshot the model sees.
+pub const MAX_SIDE: u32 = 1440;
+/// Esc, then Esc again within this window, stops Pilot.
+pub const ESC_WINDOW: Duration = Duration::from_millis(800);
+/// How long `computer_confirm` keeps its Allow button disabled, so it is read, not reflexed.
+pub const CONFIRM_DELAY_MS: u64 = 3000;
+/// The longest an action waits for the user to hand control back.
+const RESUME_WAIT: Duration = Duration::from_secs(90);
+const JPEG_QUALITY: u8 = 72;
+
+/// Tools of this family, in the order they are documented.
+pub const TOOL_NAMES: &[&str] = &[
+    "computer_screenshot",
+    "computer_zoom",
+    "computer_click",
+    "computer_move",
+    "computer_drag",
+    "computer_type",
+    "computer_key",
+    "computer_scroll",
+    "computer_wait",
+    "computer_confirm",
+    "overlay_show",
+    "overlay_clear",
+];
+
+pub fn is_tool(name: &str) -> bool {
+    TOOL_NAMES.contains(&name)
+}
+
+/// What a tool does to the computer, for permission modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    /// Looks at the screen or draws on the overlay. Read-only mode allows it.
+    View,
+    /// Moves the mouse, clicks, types. Read-only mode never allows it.
+    Act,
+    /// Asks the user to review a consequential step.
+    Confirm,
+}
+
+pub fn tool_kind(name: &str) -> ToolKind {
+    match name {
+        "computer_click" | "computer_move" | "computer_drag" | "computer_type" | "computer_key" | "computer_scroll" => {
+            ToolKind::Act
+        }
+        "computer_confirm" => ToolKind::Confirm,
+        _ => ToolKind::View,
+    }
+}
+
+/// The permission gate for a Pilot tool in a mode. Consent is asked separately, once.
+pub fn pilot_gate(mode: PermissionMode, kind: ToolKind) -> Gate {
+    match kind {
+        ToolKind::View => gate(mode, ActionKind::ComputerView),
+        ToolKind::Act => gate(mode, ActionKind::ComputerControl),
+        // Reviewing a step is always allowed to ask; read-only never gets this far.
+        ToolKind::Confirm => match mode {
+            PermissionMode::ReadOnly => Gate::Deny,
+            _ => Gate::Prompt { destructive: true },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------------------------
+
+/// A display, in the coordinate space input uses: physical pixels on Windows and X11, points
+/// on macOS. `image_*` is the size a capture of it comes back at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Display {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub primary: bool,
+}
+
+impl Display {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.width as i32 && y < self.y + self.height as i32
+    }
+
+    fn json(&self, index: usize, count: usize) -> Value {
+        json!({
+            "name": self.name, "x": self.x, "y": self.y, "width": self.width, "height": self.height,
+            "scale": self.scale, "primary": self.primary, "index": index + 1, "count": count,
+        })
+    }
+}
+
+/// The size of the model's screenshot: the longest side at most `max_side`, aspect kept.
+pub fn model_size(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let longest = width.max(height).max(1);
+    if longest <= max_side {
+        return (width.max(1), height.max(1));
+    }
+    let scale = max_side as f64 / longest as f64;
+    let w = ((width as f64 * scale).round() as u32).clamp(1, max_side);
+    let h = ((height as f64 * scale).round() as u32).clamp(1, max_side);
+    (w, h)
+}
+
+/// How the last screenshot maps onto the display.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Geom {
+    pub display: Display,
+    pub model_w: u32,
+    pub model_h: u32,
+}
+
+impl Geom {
+    /// A point in the model's screenshot to a point in input space. The centre of the model
+    /// pixel maps to the centre of the area it covers, and the result stays on the display.
+    pub fn to_input(&self, mx: f64, my: f64) -> (i32, i32) {
+        let fx = ((mx + 0.5) / self.model_w as f64).clamp(0.0, 1.0);
+        let fy = ((my + 0.5) / self.model_h as f64).clamp(0.0, 1.0);
+        let x = self.display.x as f64 + fx * self.display.width as f64;
+        let y = self.display.y as f64 + fy * self.display.height as f64;
+        let max_x = self.display.x + self.display.width as i32 - 1;
+        let max_y = self.display.y + self.display.height as i32 - 1;
+        ((x.floor() as i32).clamp(self.display.x, max_x), (y.floor() as i32).clamp(self.display.y, max_y))
+    }
+
+    /// A point in input space to the model's screenshot.
+    pub fn to_model(&self, x: i32, y: i32) -> (i64, i64) {
+        let fx = (x - self.display.x) as f64 / self.display.width.max(1) as f64;
+        let fy = (y - self.display.y) as f64 / self.display.height.max(1) as f64;
+        ((fx * self.model_w as f64).floor() as i64, (fy * self.model_h as f64).floor() as i64)
+    }
+
+    /// A point in the model's screenshot as fractions of the display, for the overlay.
+    pub fn fraction(&self, mx: f64, my: f64) -> (f64, f64) {
+        ((mx / self.model_w as f64).clamp(0.0, 1.0), (my / self.model_h as f64).clamp(0.0, 1.0))
+    }
+
+    pub fn in_bounds(&self, mx: f64, my: f64) -> bool {
+        mx >= 0.0 && my >= 0.0 && mx < self.model_w as f64 && my < self.model_h as f64
+    }
+}
+
+/// Shrink an RGBA image to `dw`×`dh` by averaging the source pixels each target pixel covers,
+/// and drop alpha. Text stays legible, unlike nearest-neighbour sampling.
+pub fn downscale_rgb(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw.max(1) as usize, dh.max(1) as usize);
+    if sw == dw && sh == dh {
+        let mut out = Vec::with_capacity(sw * sh * 3);
+        for px in rgba.chunks_exact(4) {
+            out.extend_from_slice(&px[..3]);
+        }
+        return out;
+    }
+    let span = |i: usize, src: usize, dst: usize| -> (usize, usize) {
+        let a = i * src / dst;
+        let b = ((i + 1) * src / dst).max(a + 1).min(src);
+        (a, b)
+    };
+    // Horizontal pass into u32 sums per row, then vertical.
+    let mut rows = vec![0u32; sh * dw * 3];
+    let mut counts_x = vec![0u32; dw];
+    for (ox, count) in counts_x.iter_mut().enumerate() {
+        let (a, b) = span(ox, sw, dw);
+        *count = (b - a) as u32;
+    }
+    for y in 0..sh {
+        let src = &rgba[y * sw * 4..(y + 1) * sw * 4];
+        let dst = &mut rows[y * dw * 3..(y + 1) * dw * 3];
+        for ox in 0..dw {
+            let (a, b) = span(ox, sw, dw);
+            let (mut r, mut g, mut bl) = (0u32, 0u32, 0u32);
+            for px in src[a * 4..b * 4].chunks_exact(4) {
+                r += px[0] as u32;
+                g += px[1] as u32;
+                bl += px[2] as u32;
+            }
+            dst[ox * 3] = r;
+            dst[ox * 3 + 1] = g;
+            dst[ox * 3 + 2] = bl;
+        }
+    }
+    let mut out = vec![0u8; dw * dh * 3];
+    for oy in 0..dh {
+        let (a, b) = span(oy, sh, dh);
+        let n_y = (b - a) as u32;
+        for ox in 0..dw {
+            let n = n_y * counts_x[ox];
+            for c in 0..3 {
+                let mut sum = 0u32;
+                for y in a..b {
+                    sum += rows[y * dw * 3 + ox * 3 + c];
+                }
+                out[(oy * dw + ox) * 3 + c] = ((sum + n / 2) / n.max(1)) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn crop_rgba(rgba: &[u8], w: u32, x: u32, y: u32, cw: u32, ch: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((cw * ch * 4) as usize);
+    for row in y..y + ch {
+        let start = ((row * w + x) * 4) as usize;
+        out.extend_from_slice(&rgba[start..start + (cw * 4) as usize]);
+    }
+    out
+}
+
+fn encode_jpeg(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(rgb.len() / 8);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+    encoder
+        .encode(rgb, w, h, image::ExtendedColorType::Rgb8)
+        .map_err(|err| format!("could not encode the screenshot: {err}"))?;
+    Ok(out)
+}
+
+/// One screenshot as the model gets it.
+#[derive(Clone)]
+pub struct Shot {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Shot {
+    pub fn base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(&self.jpeg)
+    }
+}
+
+impl std::fmt::Debug for Shot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Shot({}x{}, {} bytes)", self.width, self.height, self.jpeg.len())
+    }
+}
+
+/// Points of an animated move from `from` to `to`, eased in and out, one per ~8 ms, at
+/// `speed` (1.0 is the default pace). The last point is always `to`.
+pub fn move_path(from: (i32, i32), to: (i32, i32), speed: f64) -> (Vec<(i32, i32)>, Duration) {
+    let dx = (to.0 - from.0) as f64;
+    let dy = (to.1 - from.1) as f64;
+    let distance = (dx * dx + dy * dy).sqrt();
+    if distance < 1.0 {
+        return (vec![to], Duration::ZERO);
+    }
+    let pixels_per_second = 1800.0 * speed.clamp(0.2, 4.0);
+    let seconds = (distance / pixels_per_second).clamp(0.06, 1.2);
+    let steps = ((seconds * 1000.0 / 8.0).round() as usize).max(2);
+    let mut points = Vec::with_capacity(steps);
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let e = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 };
+        let p = ((from.0 as f64 + dx * e).round() as i32, (from.1 as f64 + dy * e).round() as i32);
+        if points.last() != Some(&p) {
+            points.push(p);
+        }
+    }
+    if points.last() != Some(&to) {
+        points.push(to);
+    }
+    (points, Duration::from_secs_f64(seconds))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modifier {
+    Ctrl,
+    Shift,
+    Alt,
+    /// Windows key on Windows and Linux, Command on macOS.
+    Meta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyName {
+    Char(char),
+    Enter,
+    Tab,
+    Escape,
+    Backspace,
+    Delete,
+    Space,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Up,
+    Down,
+    Left,
+    Right,
+    Insert,
+    CapsLock,
+    PrintScreen,
+    F(u8),
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    PlayPause,
+    /// Only modifiers, such as a lone "win" to open the Start menu.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCombo {
+    pub modifiers: Vec<Modifier>,
+    pub key: KeyName,
+}
+
+/// "ctrl+s", "Cmd+Shift+T", "alt+f4", "enter", "win", "ctrl+alt+delete".
+pub fn parse_combo(text: &str) -> Result<KeyCombo, String> {
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return Err("missing key, for example \"ctrl+s\" or \"enter\"".into());
+    }
+    // "+" on its own is the plus key; "ctrl++" is ctrl and plus.
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in cleaned.chars() {
+        if ch == '+' && !current.is_empty() {
+            parts.push(std::mem::take(&mut current));
+        } else if ch == '+' {
+            current.push('+');
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    let mut modifiers = Vec::new();
+    let mut key = KeyName::None;
+    for (i, raw) in parts.iter().enumerate() {
+        let part = raw.trim();
+        let lower = part.to_ascii_lowercase();
+        let modifier = match lower.as_str() {
+            "ctrl" | "control" | "ctl" => Some(Modifier::Ctrl),
+            "shift" => Some(Modifier::Shift),
+            "alt" | "option" | "opt" => Some(Modifier::Alt),
+            "cmd" | "command" | "meta" | "super" | "win" | "windows" | "logo" => Some(Modifier::Meta),
+            _ => None,
+        };
+        if let Some(m) = modifier {
+            if !modifiers.contains(&m) {
+                modifiers.push(m);
+            }
+            continue;
+        }
+        if i + 1 != parts.len() {
+            return Err(format!("\"{part}\" is not a modifier; put the main key last, as in ctrl+shift+t"));
+        }
+        key = match lower.as_str() {
+            "enter" | "return" => KeyName::Enter,
+            "tab" => KeyName::Tab,
+            "esc" | "escape" => KeyName::Escape,
+            "backspace" | "back" => KeyName::Backspace,
+            "delete" | "del" => KeyName::Delete,
+            "space" | "spacebar" => KeyName::Space,
+            "home" => KeyName::Home,
+            "end" => KeyName::End,
+            "pageup" | "page_up" | "pgup" => KeyName::PageUp,
+            "pagedown" | "page_down" | "pgdn" => KeyName::PageDown,
+            "up" | "arrowup" | "up_arrow" => KeyName::Up,
+            "down" | "arrowdown" | "down_arrow" => KeyName::Down,
+            "left" | "arrowleft" | "left_arrow" => KeyName::Left,
+            "right" | "arrowright" | "right_arrow" => KeyName::Right,
+            "insert" | "ins" => KeyName::Insert,
+            "capslock" | "caps_lock" => KeyName::CapsLock,
+            "printscreen" | "print" | "prtsc" => KeyName::PrintScreen,
+            "volumeup" => KeyName::VolumeUp,
+            "volumedown" => KeyName::VolumeDown,
+            "volumemute" | "mute" => KeyName::VolumeMute,
+            "playpause" | "play" | "pause" => KeyName::PlayPause,
+            "plus" => KeyName::Char('+'),
+            "minus" => KeyName::Char('-'),
+            _ => {
+                if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
+                    if (1..=20).contains(&n) {
+                        KeyName::F(n)
+                    } else {
+                        return Err(format!("F{n} is not a key Pilot can press"));
+                    }
+                } else {
+                    let mut chars = part.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => KeyName::Char(c.to_ascii_lowercase()),
+                        _ => return Err(format!("unknown key \"{part}\"")),
+                    }
+                }
+            }
+        };
+    }
+    if key == KeyName::None && modifiers.is_empty() {
+        return Err("missing key".into());
+    }
+    Ok(KeyCombo { modifiers, key })
+}
+
+impl KeyCombo {
+    pub fn label(&self) -> String {
+        let mut parts: Vec<String> = self
+            .modifiers
+            .iter()
+            .map(|m| {
+                match m {
+                    Modifier::Ctrl => "Ctrl",
+                    Modifier::Shift => "Shift",
+                    Modifier::Alt => if cfg!(target_os = "macos") { "Option" } else { "Alt" },
+                    Modifier::Meta => if cfg!(target_os = "macos") { "Cmd" } else { "Win" },
+                }
+                .to_string()
+            })
+            .collect();
+        let key = match &self.key {
+            KeyName::Char(c) => c.to_uppercase().to_string(),
+            KeyName::F(n) => format!("F{n}"),
+            KeyName::None => String::new(),
+            other => format!("{other:?}"),
+        };
+        if !key.is_empty() {
+            parts.push(key);
+        }
+        parts.join("+")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Watcher: the user always wins
+// ---------------------------------------------------------------------------------------------
+
+/// A key as the watcher cares about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchKey {
+    Escape,
+    Ctrl,
+    Shift,
+    Alt,
+    Meta,
+    /// The P of the start shortcut (Ctrl/Cmd+Shift+P).
+    P,
+    Other,
+}
+
+/// Input seen on the computer. `injected` is true for input Pilot (or another program)
+/// synthesized, when the platform can tell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputEvent {
+    MouseMove { x: i32, y: i32, injected: bool },
+    MouseButton { injected: bool },
+    Wheel { injected: bool },
+    KeyDown { key: WatchKey, injected: bool },
+    KeyUp { key: WatchKey, injected: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Nothing,
+    /// The user moved the mouse or typed: pause and hand control back.
+    Takeover,
+    /// First Esc: say that a second one stops.
+    EscOnce,
+    /// Esc twice.
+    StopEsc,
+    /// The start shortcut.
+    StopShortcut,
+}
+
+/// Decides what the user's input means. Pure, so it can be tested with made-up events.
+#[derive(Debug, Default)]
+pub struct Watcher {
+    last_esc: Option<Instant>,
+    last_user_pos: Option<(i32, i32)>,
+    ctrl: bool,
+    shift: bool,
+    meta: bool,
+}
+
+/// Pilot's own cursor positions land within this many pixels of where it put the cursor.
+const OWN_TOLERANCE: i32 = 2;
+/// A user move smaller than this (a desk bump) is not a takeover.
+const JITTER: i32 = 3;
+
+impl Watcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Where the cursor is now, as a baseline (after Pilot moved it, or after a resume).
+    pub fn rebase(&mut self, pos: Option<(i32, i32)>) {
+        self.last_user_pos = pos;
+    }
+
+    pub fn feed(&mut self, event: InputEvent, now: Instant, expected: Option<(i32, i32)>) -> Verdict {
+        match event {
+            InputEvent::MouseMove { injected: true, .. }
+            | InputEvent::MouseButton { injected: true }
+            | InputEvent::Wheel { injected: true } => Verdict::Nothing,
+            InputEvent::MouseMove { x, y, injected: false } => {
+                if let Some((ex, ey)) = expected {
+                    if (x - ex).abs() <= OWN_TOLERANCE && (y - ey).abs() <= OWN_TOLERANCE {
+                        self.last_user_pos = Some((x, y));
+                        return Verdict::Nothing;
+                    }
+                }
+                let base = self.last_user_pos.or(expected);
+                match base {
+                    Some((bx, by)) if (x - bx).abs() < JITTER && (y - by).abs() < JITTER => Verdict::Nothing,
+                    _ => {
+                        self.last_user_pos = Some((x, y));
+                        Verdict::Takeover
+                    }
+                }
+            }
+            InputEvent::MouseButton { injected: false } | InputEvent::Wheel { injected: false } => Verdict::Takeover,
+            InputEvent::KeyUp { key, injected: false } => {
+                match key {
+                    WatchKey::Ctrl => self.ctrl = false,
+                    WatchKey::Shift => self.shift = false,
+                    WatchKey::Meta => self.meta = false,
+                    _ => {}
+                }
+                Verdict::Nothing
+            }
+            InputEvent::KeyUp { injected: true, .. } | InputEvent::KeyDown { injected: true, .. } => Verdict::Nothing,
+            InputEvent::KeyDown { key, injected: false } => match key {
+                WatchKey::Ctrl => {
+                    self.ctrl = true;
+                    Verdict::Nothing
+                }
+                WatchKey::Shift => {
+                    self.shift = true;
+                    Verdict::Nothing
+                }
+                WatchKey::Meta => {
+                    self.meta = true;
+                    Verdict::Nothing
+                }
+                // Alt alone opens menus but types nothing; it waits for the next key.
+                WatchKey::Alt => Verdict::Nothing,
+                WatchKey::Escape => match self.last_esc {
+                    Some(at) if now.duration_since(at) <= ESC_WINDOW => {
+                        self.last_esc = None;
+                        Verdict::StopEsc
+                    }
+                    _ => {
+                        self.last_esc = Some(now);
+                        Verdict::EscOnce
+                    }
+                },
+                WatchKey::P if (self.ctrl || self.meta) && self.shift => Verdict::StopShortcut,
+                WatchKey::P | WatchKey::Other => Verdict::Takeover,
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Overlay items
+// ---------------------------------------------------------------------------------------------
+
+const MAX_ITEMS: usize = 16;
+const COLORS: &[&str] = &["accent", "red", "green", "yellow", "blue", "white"];
+
+fn num(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+    .filter(|v| v.is_finite())
+}
+
+fn pair(value: Option<&Value>) -> Option<(f64, f64)> {
+    let items = value?.as_array()?;
+    Some((num(items.first())?, num(items.get(1))?))
+}
+
+fn clip_text(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_string();
+    }
+    trimmed.chars().take(max).collect::<String>() + "…"
+}
+
+/// Check overlay items written in screenshot pixels and turn them into display fractions.
+pub fn normalize_overlay(items: &Value, model_w: u32, model_h: u32) -> Result<Vec<Value>, String> {
+    let list = match items {
+        Value::Array(list) => list.clone(),
+        Value::Null => Vec::new(),
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(list)) => list,
+            _ => return Err("items must be a JSON array".into()),
+        },
+        other @ Value::Object(_) => vec![other.clone()],
+        _ => return Err("items must be a JSON array".into()),
+    };
+    if list.len() > MAX_ITEMS {
+        return Err(format!("at most {MAX_ITEMS} overlay items at once"));
+    }
+    let (w, h) = (model_w.max(1) as f64, model_h.max(1) as f64);
+    let fx = |x: f64| (x / w).clamp(0.0, 1.0);
+    let fy = |y: f64| (y / h).clamp(0.0, 1.0);
+    let mut out = Vec::with_capacity(list.len());
+    for (i, item) in list.iter().enumerate() {
+        let n = i + 1;
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let color = item
+            .get("color")
+            .and_then(Value::as_str)
+            .map(|c| c.to_ascii_lowercase())
+            .filter(|c| COLORS.contains(&c.as_str()))
+            .unwrap_or_else(|| "accent".into());
+        let label = item.get("label").and_then(Value::as_str).map(|t| clip_text(t, 120)).unwrap_or_default();
+        let point = |kx: &str, ky: &str| -> Result<(f64, f64), String> {
+            match (num(item.get(kx)), num(item.get(ky))) {
+                (Some(x), Some(y)) => Ok((x, y)),
+                _ => Err(format!("item {n} ({kind}) needs numeric \"{kx}\" and \"{ky}\"")),
+            }
+        };
+        let value = match kind.as_str() {
+            "circle" | "ring" | "highlight" => {
+                let (x, y) = point("x", "y")?;
+                let r = num(item.get("radius")).or_else(|| num(item.get("r"))).unwrap_or(28.0).clamp(6.0, (w.max(h) / 2.0).max(6.0));
+                json!({"type": "circle", "x": fx(x), "y": fy(y), "r": r / w, "label": label, "color": color})
+            }
+            "box" | "rect" | "rectangle" => {
+                let (x, y) = point("x", "y")?;
+                let bw = num(item.get("width")).or_else(|| num(item.get("w")));
+                let bh = num(item.get("height")).or_else(|| num(item.get("h")));
+                let (Some(bw), Some(bh)) = (bw, bh) else {
+                    return Err(format!("item {n} (box) needs \"width\" and \"height\""));
+                };
+                if bw <= 0.0 || bh <= 0.0 {
+                    return Err(format!("item {n} (box) needs a positive width and height"));
+                }
+                json!({"type": "box", "x": fx(x), "y": fy(y), "w": (bw / w).min(1.0), "h": (bh / h).min(1.0), "label": label, "color": color})
+            }
+            "arrow" | "line" => {
+                let from = pair(item.get("from")).map(Ok).unwrap_or_else(|| point("x1", "y1"))?;
+                let to = pair(item.get("to")).map(Ok).unwrap_or_else(|| point("x2", "y2"))?;
+                json!({"type": "arrow", "x1": fx(from.0), "y1": fy(from.1), "x2": fx(to.0), "y2": fy(to.1), "label": label, "color": color})
+            }
+            "text" | "label" | "note" => {
+                let (x, y) = point("x", "y")?;
+                let text = item.get("text").and_then(Value::as_str).map(|t| clip_text(t, 300)).unwrap_or_default();
+                if text.is_empty() {
+                    return Err(format!("item {n} (text) needs \"text\""));
+                }
+                json!({"type": "text", "x": fx(x), "y": fy(y), "text": text, "color": color})
+            }
+            "" => return Err(format!("item {n} needs a \"type\": circle, box, arrow, or text")),
+            other => return Err(format!("item {n}: unknown type \"{other}\" (use circle, box, arrow, or text)")),
+        };
+        out.push(value);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The host
+// ---------------------------------------------------------------------------------------------
+
+/// Receives the events the desktop draws from (glow, rings, annotations, the pill).
+pub type Listener = Arc<dyn Fn(Value) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Consent {
+    Unknown,
+    Granted,
+    Denied,
+}
+
+struct Arm {
+    id: u64,
+    mode: PermissionMode,
+    cancel: CancellationToken,
+    label: String,
+    consent: Consent,
+    paused: Option<String>,
+    /// Pilot pressed or moved something in this arm; only then can the user "take over".
+    acted: bool,
+    /// Approvals on screen: the user's mouse is expected then, so it is not a takeover.
+    asking: u32,
+    status: String,
+    stopped: Option<String>,
+}
+
+struct State {
+    arm: Option<Arm>,
+    speed: f64,
+    /// The desktop managed to keep its overlay out of screenshots.
+    excluded: bool,
+    geom: Option<Geom>,
+    /// The display the model chose, by name.
+    display: Option<String>,
+    /// The latest screenshot, for the Serika agent loop to attach.
+    frame: Option<Shot>,
+    notes: Vec<String>,
+}
+
+struct Inner {
+    state: Mutex<State>,
+    listener: Mutex<Option<Listener>>,
+    resume: tokio::sync::Notify,
+    /// Pilot is sending input right now (polling watchers ignore the cursor meanwhile).
+    injecting: AtomicBool,
+    /// Where Pilot last put the cursor.
+    expected: Mutex<Option<(i32, i32)>>,
+    watch: Mutex<Option<sys::WatchHandle>>,
+    next_arm: AtomicU64,
+}
+
+/// Shared by the runtime, the agent loop, the MCP server and the desktop bridge.
+#[derive(Clone)]
+pub struct ComputerHost {
+    inner: Arc<Inner>,
+}
+
+impl Default for ComputerHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Ends the arm when the run that holds it ends.
+pub struct ArmGuard {
+    host: ComputerHost,
+    id: u64,
+}
+
+impl Drop for ArmGuard {
+    fn drop(&mut self) {
+        self.host.disarm(self.id);
+    }
+}
+
+/// What a tool call produced.
+#[derive(Debug)]
+pub struct Outcome {
+    pub text: String,
+    pub ok: bool,
+    pub shot: Option<Shot>,
+}
+
+impl Outcome {
+    fn fail(text: impl Into<String>) -> Self {
+        Self { text: text.into(), ok: false, shot: None }
+    }
+}
+
+enum Stop {
+    Cancelled,
+    Message(String),
+}
+
+impl From<String> for Stop {
+    fn from(value: String) -> Self {
+        Stop::Message(value)
+    }
+}
+
+impl ComputerHost {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                state: Mutex::new(State {
+                    arm: None,
+                    speed: 1.0,
+                    excluded: false,
+                    geom: None,
+                    display: None,
+                    frame: None,
+                    notes: Vec::new(),
+                }),
+                listener: Mutex::new(None),
+                resume: tokio::sync::Notify::new(),
+                injecting: AtomicBool::new(false),
+                expected: Mutex::new(None),
+                watch: Mutex::new(None),
+                next_arm: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    pub fn set_listener(&self, listener: Listener) {
+        *self.inner.listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn emit(&self, value: Value) {
+        emit_to(&self.inner, value);
+    }
+
+    /// True while a chat with Pilot turned on is running.
+    pub fn is_armed(&self) -> bool {
+        self.state().arm.is_some()
+    }
+
+    /// The desktop could (or could not) keep its overlay out of screen captures.
+    pub fn set_excluded(&self, excluded: bool) {
+        self.state().excluded = excluded;
+    }
+
+    /// Mouse speed, 1.0 is the default pace.
+    pub fn set_speed(&self, speed: f64) {
+        self.state().speed = speed.clamp(0.25, 3.0);
+        self.emit_state();
+    }
+
+    /// A message from the user while Pilot works; the next tool result carries it.
+    pub fn add_note(&self, text: &str) {
+        let text = clip_text(text, 1000);
+        if !text.is_empty() {
+            self.state().notes.push(text);
+        }
+    }
+
+    /// The latest screenshot, once. The Serika agent loop attaches it to the tool results.
+    pub fn take_frame(&self) -> Option<Shot> {
+        self.state().frame.take()
+    }
+
+    /// Let a chat's run control the computer until the guard is dropped.
+    pub fn arm(&self, mode: PermissionMode, cancel: CancellationToken, label: &str) -> Result<ArmGuard, String> {
+        let id = self.inner.next_arm.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut state = self.state();
+            if let Some(arm) = &state.arm {
+                if !arm.cancel.is_cancelled() {
+                    return Err("Serika Pilot is already controlling the computer for another chat. Stop it there first.".into());
+                }
+            }
+            state.arm = Some(Arm {
+                id,
+                mode,
+                cancel,
+                label: clip_text(label.lines().next().unwrap_or(""), 80),
+                consent: Consent::Unknown,
+                paused: None,
+                acted: false,
+                asking: 0,
+                status: String::new(),
+                stopped: None,
+            });
+            state.geom = None;
+            state.display = None;
+            state.frame = None;
+            state.notes.clear();
+        }
+        self.emit_state();
+        Ok(ArmGuard { host: self.clone(), id })
+    }
+
+    fn disarm(&self, id: u64) {
+        {
+            let mut state = self.state();
+            if state.arm.as_ref().map(|a| a.id) != Some(id) {
+                return;
+            }
+            state.arm = None;
+            state.geom = None;
+            state.frame = None;
+            state.notes.clear();
+        }
+        self.stop_watch();
+        self.inner.resume.notify_waiters();
+        self.emit(json!({"kind": "overlayClear"}));
+        self.emit_state();
+    }
+
+    /// Stop Pilot: the Stop button, Esc twice, or the start shortcut. Ends the chat's run.
+    pub fn stop(&self, reason: &str) -> bool {
+        let cancel = {
+            let mut state = self.state();
+            let Some(arm) = state.arm.as_mut() else { return false };
+            arm.stopped = Some(reason.to_string());
+            arm.paused = None;
+            arm.cancel.clone()
+        };
+        cancel.cancel();
+        self.inner.resume.notify_waiters();
+        self.stop_watch();
+        self.emit(json!({"kind": "stopped", "reason": reason}));
+        self.emit(json!({"kind": "overlayClear"}));
+        self.emit_state();
+        true
+    }
+
+    /// Pause Pilot because the user took over. Actions wait until [`Self::resume`].
+    pub fn pause(&self, reason: &str) {
+        {
+            let mut state = self.state();
+            let Some(arm) = state.arm.as_mut() else { return };
+            if arm.paused.is_some() || arm.stopped.is_some() {
+                return;
+            }
+            arm.paused = Some(reason.to_string());
+        }
+        self.emit(json!({"kind": "paused", "reason": reason}));
+        self.emit_state();
+    }
+
+    /// Hand control back to Pilot after a takeover.
+    pub fn resume(&self) {
+        {
+            let mut state = self.state();
+            let Some(arm) = state.arm.as_mut() else { return };
+            arm.paused = None;
+        }
+        let pos = sys::cursor();
+        *self.inner.expected.lock().unwrap_or_else(|e| e.into_inner()) = pos;
+        if let Some(watch) = self.inner.watch.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            watch.rebase(pos);
+        }
+        self.inner.resume.notify_waiters();
+        self.emit_state();
+    }
+
+    pub fn shutdown(&self) {
+        let id = self.state().arm.as_ref().map(|a| a.id);
+        if let Some(id) = id {
+            self.stop("Serika is closing");
+            self.disarm(id);
+        }
+    }
+
+    /// Everything the desktop shows in the pill and around the screen.
+    pub fn snapshot(&self) -> Value {
+        snapshot_of(&self.inner)
+    }
+
+    fn emit_state(&self) {
+        let mut value = self.snapshot();
+        value["kind"] = json!("state");
+        self.emit(value);
+    }
+
+    fn set_status(&self, status: &str) {
+        {
+            let mut state = self.state();
+            let Some(arm) = state.arm.as_mut() else { return };
+            if arm.status == status {
+                return;
+            }
+            arm.status = status.to_string();
+        }
+        self.emit(json!({"kind": "status", "status": status}));
+    }
+
+    fn start_watch(&self) {
+        let mut slot = self.inner.watch.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let pos = sys::cursor();
+            *self.inner.expected.lock().unwrap_or_else(|e| e.into_inner()) = pos;
+            *slot = sys::start_watch(self.inner.clone(), pos);
+        }
+    }
+
+    fn stop_watch(&self) {
+        let handle = self.inner.watch.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            handle.stop();
+        }
+    }
+
+    /// Run one Pilot tool. `cancel` is the caller's run token; MCP calls pass None and use the
+    /// arm's own.
+    pub async fn call(
+        &self,
+        name: &str,
+        args: &Value,
+        approvals: &ApprovalHub,
+        cancel: Option<&CancellationToken>,
+        yes: bool,
+    ) -> Outcome {
+        if !is_tool(name) {
+            return Outcome::fail(format!("unknown tool \"{name}\""));
+        }
+        let (mode, arm_cancel) = {
+            let state = self.state();
+            match &state.arm {
+                None => {
+                    return Outcome::fail(
+                        "Computer control is off for this chat. The user can turn on \"Control computer\" in Serika's message box.",
+                    )
+                }
+                Some(arm) if arm.stopped.is_some() => {
+                    return Outcome::fail(format!(
+                        "Serika Pilot was stopped by the user ({}). Do not control the computer again in this turn.",
+                        arm.stopped.clone().unwrap_or_default()
+                    ))
+                }
+                Some(arm) if arm.consent == Consent::Denied => {
+                    return Outcome::fail("The user did not allow Serika to control the computer. Do not try again in this turn.")
+                }
+                Some(arm) => (arm.mode, arm.cancel.clone()),
+            }
+        };
+        let cancel = cancel.cloned().unwrap_or(arm_cancel);
+        let kind = tool_kind(name);
+        if let Gate::Deny = pilot_gate(mode, kind) {
+            return Outcome::fail(format!(
+                "blocked by the {mode} permission mode: Pilot can look at the screen and draw on it here, but not click or type"
+            ));
+        }
+        if let Some(problem) = sys::platform_problem(kind == ToolKind::Act || kind == ToolKind::Confirm) {
+            return Outcome::fail(problem);
+        }
+        match self.ensure_consent(approvals, &cancel).await {
+            Ok(()) => {}
+            Err(Stop::Cancelled) => return Outcome::fail("cancelled"),
+            Err(Stop::Message(text)) => return Outcome::fail(text),
+        }
+        let result = self.dispatch(name, args, kind, mode, approvals, &cancel, yes).await;
+        let mut outcome = match result {
+            Ok(outcome) => outcome,
+            Err(Stop::Cancelled) => {
+                let reason = self.state().arm.as_ref().and_then(|a| a.stopped.clone());
+                match reason {
+                    Some(reason) => Outcome::fail(format!(
+                        "Serika Pilot was stopped by the user ({reason}). Stop controlling the computer and end your turn."
+                    )),
+                    None => Outcome::fail("cancelled"),
+                }
+            }
+            Err(Stop::Message(text)) => Outcome::fail(text),
+        };
+        // What the user typed into the pill meanwhile.
+        let notes = std::mem::take(&mut self.state().notes);
+        for note in notes {
+            outcome.text.push_str(&format!("\n\nThe user just told you (follow it): \"{note}\""));
+        }
+        if let Some(shot) = &outcome.shot {
+            self.state().frame = Some(shot.clone());
+        }
+        if self.is_armed() {
+            self.set_status("Thinking…");
+        }
+        outcome
+    }
+
+    async fn ensure_consent(&self, approvals: &ApprovalHub, cancel: &CancellationToken) -> Result<(), Stop> {
+        let (consent, label) = {
+            let state = self.state();
+            let arm = state.arm.as_ref().ok_or(Stop::Cancelled)?;
+            (arm.consent, arm.label.clone())
+        };
+        match consent {
+            Consent::Granted => return Ok(()),
+            Consent::Denied => {
+                return Err(Stop::Message("The user did not allow Serika to control the computer.".into()))
+            }
+            Consent::Unknown => {}
+        }
+        let detail = if label.is_empty() {
+            "Serika Pilot will see your screen and use your mouse and keyboard while this chat runs. Move the mouse to take over; press Esc twice to stop.".to_string()
+        } else {
+            format!("For “{label}”, Serika Pilot will see your screen and use your mouse and keyboard while this chat runs. Move the mouse to take over; press Esc twice to stop.")
+        };
+        let allowed = self.ask(approvals, cancel, "Allow Serika to control your computer?", &detail, true, 0, "consent").await?;
+        {
+            let mut state = self.state();
+            if let Some(arm) = state.arm.as_mut() {
+                arm.consent = if allowed { Consent::Granted } else { Consent::Denied };
+            }
+        }
+        if !allowed {
+            self.emit_state();
+            return Err(Stop::Message("The user did not allow Serika to control the computer. Do not try again in this turn.".into()));
+        }
+        sys::prepare();
+        self.start_watch();
+        self.emit_state();
+        // The app moves its own window out of the way first, so the first screenshot shows
+        // what the user was looking at, not Serika.
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(Stop::Cancelled),
+            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+        }
+        Ok(())
+    }
+
+    /// Show an approval in the Pilot pill and wait for the answer.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask(
+        &self,
+        approvals: &ApprovalHub,
+        cancel: &CancellationToken,
+        title: &str,
+        detail: &str,
+        destructive: bool,
+        delay_ms: u64,
+        purpose: &str,
+    ) -> Result<bool, Stop> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        if let Some(arm) = self.state().arm.as_mut() {
+            arm.asking += 1;
+        }
+        let rx = approvals.request(id.clone());
+        self.emit(json!({
+            "kind": "approval", "id": id, "title": title, "detail": detail,
+            "destructive": destructive, "delayMs": delay_ms, "purpose": purpose,
+        }));
+        let answer = tokio::select! {
+            _ = cancel.cancelled() => {
+                approvals.resolve(&id, false);
+                None
+            }
+            answer = rx => Some(answer.unwrap_or(false)),
+        };
+        self.emit(json!({"kind": "approvalDone", "id": id}));
+        if let Some(arm) = self.state().arm.as_mut() {
+            arm.asking = arm.asking.saturating_sub(1);
+        }
+        // The user's hand was on the mouse; that is where the cursor is now.
+        let pos = sys::cursor();
+        *self.inner.expected.lock().unwrap_or_else(|e| e.into_inner()) = pos;
+        if let Some(watch) = self.inner.watch.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            watch.rebase(pos);
+        }
+        answer.ok_or(Stop::Cancelled)
+    }
+
+    /// Wait while the user has control. Errors when stopped, or when it takes too long.
+    async fn wait_resumed(&self, cancel: &CancellationToken) -> Result<(), Stop> {
+        let deadline = tokio::time::Instant::now() + RESUME_WAIT;
+        loop {
+            let paused = {
+                let state = self.state();
+                match &state.arm {
+                    None => return Err(Stop::Cancelled),
+                    Some(arm) => arm.paused.clone(),
+                }
+            };
+            if paused.is_none() {
+                return Ok(());
+            }
+            self.set_status("Waiting for you to hand back control…");
+            let notified = self.inner.resume.notified();
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(Stop::Cancelled),
+                _ = notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(Stop::Message("The user took over the computer and has not handed control back. Stop here and tell the user what is left to do; they can press Resume in the Pilot bar or send a new message.".into()));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch(
+        &self,
+        name: &str,
+        args: &Value,
+        kind: ToolKind,
+        mode: PermissionMode,
+        approvals: &ApprovalHub,
+        cancel: &CancellationToken,
+        yes: bool,
+    ) -> Result<Outcome, Stop> {
+        let label = args.get("label").and_then(Value::as_str).map(|t| clip_text(t, 60)).unwrap_or_default();
+        if kind == ToolKind::Act {
+            self.wait_resumed(cancel).await?;
+            if let Gate::Prompt { .. } = pilot_gate(mode, kind) {
+                if !yes {
+                    let what = describe_action(name, args, &label);
+                    let allowed = self.ask(approvals, cancel, &format!("Let Pilot {what}?"), &what, false, 0, "action").await?;
+                    if !allowed {
+                        return Ok(Outcome::fail("the user denied this action"));
+                    }
+                }
+            }
+        }
+        match name {
+            "computer_screenshot" => {
+                if let Some(n) = num(args.get("display")) {
+                    self.pick_display(n as usize)?;
+                }
+                self.set_status("Looking at the screen");
+                let shot = self.capture(cancel).await?;
+                Ok(self.with_shot("Here is the screen.", shot))
+            }
+            "computer_zoom" => self.zoom(args, cancel).await,
+            "computer_wait" => {
+                let ms = num(args.get("ms")).or_else(|| num(args.get("seconds")).map(|s| s * 1000.0)).unwrap_or(1000.0);
+                let ms = ms.clamp(0.0, 15_000.0) as u64;
+                self.set_status("Waiting");
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(Stop::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                }
+                let shot = self.capture(cancel).await?;
+                Ok(self.with_shot(&format!("Waited {ms} ms."), shot))
+            }
+            "overlay_show" => self.overlay_show(args, cancel).await,
+            "overlay_clear" => {
+                self.emit(json!({"kind": "overlayClear"}));
+                Ok(Outcome { text: "Cleared the annotations.".into(), ok: true, shot: None })
+            }
+            "computer_confirm" => {
+                let action = args
+                    .get("action")
+                    .or_else(|| args.get("text"))
+                    .or_else(|| args.get("description"))
+                    .and_then(Value::as_str)
+                    .map(|t| clip_text(t, 400))
+                    .unwrap_or_default();
+                if action.is_empty() {
+                    return Ok(Outcome::fail("computer_confirm needs \"action\": one line saying what you are about to do"));
+                }
+                self.set_status("Waiting for your review");
+                let allowed = self
+                    .ask(approvals, cancel, "Pilot wants to go ahead", &action, true, CONFIRM_DELAY_MS, "confirm")
+                    .await?;
+                if allowed {
+                    Ok(Outcome { text: format!("The user approved: {action}. Go ahead with exactly that."), ok: true, shot: None })
+                } else {
+                    Ok(Outcome::fail(format!(
+                        "The user did NOT approve: {action}. Do not do it. Ask in the chat what they want instead."
+                    )))
+                }
+            }
+            _ => self.act(name, args, &label, cancel).await,
+        }
+    }
+
+    fn pick_display(&self, number: usize) -> Result<(), Stop> {
+        let displays = sys::displays()?;
+        let display = displays
+            .get(number.saturating_sub(1))
+            .ok_or_else(|| format!("there is no display {number}; this computer has {}", displays.len()))?;
+        let mut state = self.state();
+        state.display = Some(display.name.clone());
+        state.geom = None;
+        Ok(())
+    }
+
+    /// The display Pilot works on: the one the model picked, else the one under the cursor
+    /// when Pilot started, else the primary one.
+    fn current_display(&self) -> Result<(Display, usize, usize), Stop> {
+        let displays = sys::displays()?;
+        if displays.is_empty() {
+            return Err(Stop::Message("no display found to capture".into()));
+        }
+        let wanted = self.state().display.clone();
+        let index = wanted
+            .and_then(|name| displays.iter().position(|d| d.name == name))
+            .or_else(|| sys::cursor().and_then(|(x, y)| displays.iter().position(|d| d.contains(x, y))))
+            .or_else(|| displays.iter().position(|d| d.primary))
+            .unwrap_or(0);
+        self.state().display = Some(displays[index].name.clone());
+        Ok((displays[index].clone(), index, displays.len()))
+    }
+
+    async fn capture_raw(&self, cancel: &CancellationToken) -> Result<(Display, usize, usize, u32, u32, Vec<u8>), Stop> {
+        let (display, index, count) = self.current_display()?;
+        let excluded = self.state().excluded;
+        if !excluded {
+            // The overlay could not be excluded from captures: hide it for the moment.
+            self.emit(json!({"kind": "hide"}));
+            tokio::time::sleep(Duration::from_millis(90)).await;
+        }
+        let target = display.clone();
+        let raw = tokio::task::spawn_blocking(move || sys::capture(&target)).await;
+        if !excluded {
+            self.emit(json!({"kind": "show"}));
+        }
+        if cancel.is_cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        let (w, h, rgba) = raw.map_err(|err| err.to_string())??;
+        if rgba.len() < (w as usize) * (h as usize) * 4 {
+            return Err(Stop::Message("the screen capture came back incomplete".into()));
+        }
+        Ok((display, index, count, w, h, rgba))
+    }
+
+    async fn capture(&self, cancel: &CancellationToken) -> Result<(Shot, String), Stop> {
+        let (display, index, count, w, h, rgba) = self.capture_raw(cancel).await?;
+        let (mw, mh) = model_size(w, h, MAX_SIDE);
+        let shot = tokio::task::spawn_blocking(move || -> Result<Shot, String> {
+            let rgb = downscale_rgb(&rgba, w, h, mw, mh);
+            Ok(Shot { jpeg: encode_jpeg(&rgb, mw, mh)?, width: mw, height: mh })
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+        let geom = Geom { display: display.clone(), model_w: mw, model_h: mh };
+        let cursor = sys::cursor()
+            .filter(|(x, y)| display.contains(*x, *y))
+            .map(|(x, y)| {
+                let (mx, my) = geom.to_model(x, y);
+                format!(" Mouse pointer at ({mx}, {my}).")
+            })
+            .unwrap_or_default();
+        let window = sys::foreground_title().map(|t| format!(" Active window: \"{}\".", clip_text(&t, 120))).unwrap_or_default();
+        let multi = if count > 1 {
+            format!(" Display {} of {count} (computer_screenshot with \"display\" switches).", index + 1)
+        } else {
+            String::new()
+        };
+        let info = format!(
+            "Screenshot {mw}x{mh}: x and y in every computer tool are pixels in this image.{multi}{cursor}{window}"
+        );
+        self.state().geom = Some(geom);
+        self.emit(json!({"kind": "display", "display": display.json(index, count)}));
+        Ok((shot, info))
+    }
+
+    fn with_shot(&self, lead: &str, shot: (Shot, String)) -> Outcome {
+        let (shot, info) = shot;
+        Outcome { text: format!("{lead} {info}"), ok: true, shot: Some(shot) }
+    }
+
+    async fn zoom(&self, args: &Value, cancel: &CancellationToken) -> Result<Outcome, Stop> {
+        let geom = self.geometry(cancel).await?;
+        let (Some(x), Some(y), Some(w), Some(h)) =
+            (num(args.get("x")), num(args.get("y")), num(args.get("width")), num(args.get("height")))
+        else {
+            return Ok(Outcome::fail("computer_zoom needs x, y, width and height (a region of the latest screenshot)"));
+        };
+        if w < 4.0 || h < 4.0 {
+            return Ok(Outcome::fail("the zoom region must be at least 4x4"));
+        }
+        self.set_status("Taking a closer look");
+        let (_display, _i, _n, sw, sh, rgba) = self.capture_raw(cancel).await?;
+        let sx = |v: f64| ((v / geom.model_w as f64) * sw as f64).clamp(0.0, sw as f64);
+        let sy = |v: f64| ((v / geom.model_h as f64) * sh as f64).clamp(0.0, sh as f64);
+        let (x0, y0, x1, y1) = (sx(x) as u32, sy(y) as u32, sx(x + w).ceil() as u32, sy(y + h).ceil() as u32);
+        let (cw, ch) = (x1.saturating_sub(x0).max(1).min(sw - x0), y1.saturating_sub(y0).max(1).min(sh - y0));
+        let shot = tokio::task::spawn_blocking(move || -> Result<Shot, String> {
+            let crop = crop_rgba(&rgba, sw, x0, y0, cw, ch);
+            let (zw, zh) = model_size(cw, ch, MAX_SIDE);
+            let rgb = downscale_rgb(&crop, cw, ch, zw, zh);
+            Ok(Shot { jpeg: encode_jpeg(&rgb, zw, zh)?, width: zw, height: zh })
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+        Ok(Outcome {
+            text: format!(
+                "Zoomed in on ({x:.0}, {y:.0}) {w:.0}x{h:.0} of the screenshot, shown at {}x{}. Coordinates for actions are still pixels in the full screenshot.",
+                shot.width, shot.height
+            ),
+            ok: true,
+            shot: Some(shot),
+        })
+    }
+
+    async fn geometry(&self, cancel: &CancellationToken) -> Result<Geom, Stop> {
+        if let Some(geom) = self.state().geom.clone() {
+            return Ok(geom);
+        }
+        self.capture(cancel).await?;
+        self.state().geom.clone().ok_or_else(|| Stop::Message("no screenshot yet".into()))
+    }
+
+    async fn overlay_show(&self, args: &Value, cancel: &CancellationToken) -> Result<Outcome, Stop> {
+        if !sys::overlay_supported() {
+            return Ok(Outcome::fail("Pilot cannot draw on the screen on this desktop (Wayland). Describe it in the chat instead."));
+        }
+        let geom = self.geometry(cancel).await?;
+        let items = normalize_overlay(args.get("items").unwrap_or(&Value::Null), geom.model_w, geom.model_h)?;
+        let caption = args
+            .get("caption")
+            .or_else(|| args.get("text"))
+            .and_then(Value::as_str)
+            .map(|t| clip_text(t, 500))
+            .unwrap_or_default();
+        if items.is_empty() && caption.is_empty() {
+            return Ok(Outcome::fail("overlay_show needs items, a caption, or both"));
+        }
+        let duration = num(args.get("duration_ms")).map(|d| d.clamp(0.0, 600_000.0) as u64).unwrap_or(0);
+        self.set_status(if caption.is_empty() { "Pointing something out" } else { "Showing you something" });
+        let count = items.len();
+        self.emit(json!({
+            "kind": "overlay", "items": items, "caption": caption, "durationMs": duration,
+            "display": geom.display.json(0, 1),
+        }));
+        Ok(Outcome {
+            text: format!(
+                "Shown on the screen: {count} annotation(s){}. They stay until overlay_clear, the next overlay_show, or the end of the turn.",
+                if caption.is_empty() { String::new() } else { " and a caption".into() }
+            ),
+            ok: true,
+            shot: None,
+        })
+    }
+
+    async fn act(&self, name: &str, args: &Value, label: &str, cancel: &CancellationToken) -> Result<Outcome, Stop> {
+        let geom = self.geometry(cancel).await?;
+        let speed = self.state().speed;
+        let point = |kx: &str, ky: &str| -> Result<Option<(f64, f64)>, String> {
+            match (num(args.get(kx)), num(args.get(ky))) {
+                (Some(x), Some(y)) => {
+                    if !geom.in_bounds(x, y) {
+                        return Err(format!(
+                            "({x:.0}, {y:.0}) is outside the {}x{} screenshot",
+                            geom.model_w, geom.model_h
+                        ));
+                    }
+                    Ok(Some((x, y)))
+                }
+                (None, None) => Ok(None),
+                _ => Err(format!("{kx} and {ky} go together")),
+            }
+        };
+        let quote = |label: &str| if label.is_empty() { String::new() } else { format!(" “{label}”") };
+        let plan: Action = match name {
+            "computer_click" => {
+                let (x, y) = point("x", "y")?.ok_or_else(|| "computer_click needs x and y".to_string())?;
+                let button = match args.get("button").and_then(Value::as_str).unwrap_or("left").to_ascii_lowercase().as_str() {
+                    "right" => Button::Right,
+                    "middle" => Button::Middle,
+                    _ => Button::Left,
+                };
+                let count = num(args.get("count")).unwrap_or(1.0).clamp(1.0, 3.0) as u32;
+                let verb = match (button, count) {
+                    (Button::Right, _) => "Right-clicking",
+                    (_, 2) => "Double-clicking",
+                    (_, 3) => "Triple-clicking",
+                    _ => "Clicking",
+                };
+                self.set_status(&format!("{verb}{}…", quote(label)));
+                let (fx, fy) = geom.fraction(x, y);
+                self.emit(json!({"kind": "target", "x": fx, "y": fy, "action": "click", "label": label}));
+                Action::Click { to: geom.to_input(x, y), button, count }
+            }
+            "computer_move" => {
+                let (x, y) = point("x", "y")?.ok_or_else(|| "computer_move needs x and y".to_string())?;
+                self.set_status(&format!("Pointing at{}", if label.is_empty() { " the screen".into() } else { quote(label) }));
+                let (fx, fy) = geom.fraction(x, y);
+                self.emit(json!({"kind": "target", "x": fx, "y": fy, "action": "move", "label": label}));
+                Action::Move { to: geom.to_input(x, y) }
+            }
+            "computer_drag" => {
+                let from = point("x1", "y1")?
+                    .or(pair(args.get("from")))
+                    .ok_or_else(|| "computer_drag needs x1, y1, x2, y2".to_string())?;
+                let to = point("x2", "y2")?
+                    .or(pair(args.get("to")))
+                    .ok_or_else(|| "computer_drag needs x1, y1, x2, y2".to_string())?;
+                self.set_status(&format!("Dragging{}…", quote(label)));
+                let (fx, fy) = geom.fraction(from.0, from.1);
+                self.emit(json!({"kind": "target", "x": fx, "y": fy, "action": "drag", "label": label}));
+                Action::Drag { from: geom.to_input(from.0, from.1), to: geom.to_input(to.0, to.1) }
+            }
+            "computer_type" => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    return Ok(Outcome::fail("computer_type needs \"text\""));
+                }
+                if text.chars().count() > 5000 {
+                    return Ok(Outcome::fail("type at most 5000 characters at a time"));
+                }
+                let at = point("x", "y")?;
+                self.set_status(&format!("Typing{}…", quote(label)));
+                Action::Type { text: text.to_string(), click_first: at.map(|(x, y)| geom.to_input(x, y)) }
+            }
+            "computer_key" => {
+                let keys = args
+                    .get("keys")
+                    .or_else(|| args.get("key"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let combo = parse_combo(keys)?;
+                let repeat = num(args.get("repeat")).unwrap_or(1.0).clamp(1.0, 30.0) as u32;
+                self.set_status(&format!("Pressing {}", combo.label()));
+                Action::Key { combo, repeat }
+            }
+            "computer_scroll" => {
+                let at = point("x", "y")?;
+                let dy = num(args.get("dy")).or_else(|| num(args.get("amount"))).unwrap_or(0.0);
+                let dx = num(args.get("dx")).unwrap_or(0.0);
+                let dy = match args.get("direction").and_then(Value::as_str) {
+                    Some("up") => -dy.abs().max(if dy == 0.0 { 5.0 } else { 0.0 }),
+                    Some("down") => dy.abs().max(if dy == 0.0 { 5.0 } else { 0.0 }),
+                    _ => dy,
+                };
+                if dx == 0.0 && dy == 0.0 {
+                    return Ok(Outcome::fail("computer_scroll needs dy (lines, positive is down) or dx"));
+                }
+                self.set_status("Scrolling");
+                if let Some((x, y)) = at {
+                    let (fx, fy) = geom.fraction(x, y);
+                    self.emit(json!({"kind": "target", "x": fx, "y": fy, "action": "scroll", "label": label}));
+                }
+                Action::Scroll {
+                    at: at.map(|(x, y)| geom.to_input(x, y)),
+                    dx: dx.clamp(-50.0, 50.0) as i32,
+                    dy: dy.clamp(-50.0, 50.0) as i32,
+                }
+            }
+            other => return Ok(Outcome::fail(format!("unknown tool \"{other}\""))),
+        };
+        if let Some(arm) = self.state().arm.as_mut() {
+            arm.acted = true;
+        }
+        let summary = plan.summary(&geom);
+        let inner = self.inner.clone();
+        let token = cancel.clone();
+        let result = tokio::task::spawn_blocking(move || perform(&inner, plan, speed, &token))
+            .await
+            .map_err(|err| err.to_string())?;
+        if cancel.is_cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        match result {
+            Ok(()) => {}
+            Err(ActError::Interrupted) => {
+                let reason = self.state().arm.as_ref().and_then(|a| a.paused.clone()).unwrap_or_else(|| "You took over".into());
+                // The screen as the user left it, so the model knows where things stand.
+                let shot = self.capture(cancel).await.ok();
+                let text = format!(
+                    "Interrupted: {reason} (the user moved the mouse or typed). The action may be incomplete. Pilot is paused; later actions wait until the user hands control back."
+                );
+                return Ok(match shot {
+                    Some((shot, info)) => Outcome { text: format!("{text} {info}"), ok: false, shot: Some(shot) },
+                    None => Outcome::fail(text),
+                });
+            }
+            Err(ActError::Failed(message)) => return Ok(Outcome::fail(message)),
+        }
+        // Let the screen react before looking at it.
+        let settle = match name {
+            "computer_click" | "computer_key" | "computer_type" => 450,
+            "computer_scroll" | "computer_drag" => 350,
+            _ => 150,
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(Stop::Cancelled),
+            _ = tokio::time::sleep(Duration::from_millis(settle)) => {}
+        }
+        let shot = self.capture(cancel).await?;
+        Ok(self.with_shot(&format!("{summary}."), shot))
+    }
+}
+
+#[cfg(test)]
+impl ComputerHost {
+    /// Tests skip the consent prompt and start the watcher as a granted consent does.
+    pub(crate) fn grant_for_test(&self, display: Option<String>) {
+        {
+            let mut state = self.state();
+            state.arm.as_mut().expect("armed").consent = Consent::Granted;
+            state.display = display;
+        }
+        sys::prepare();
+        self.start_watch();
+    }
+}
+
+fn describe_action(name: &str, args: &Value, label: &str) -> String {
+    let at = match (num(args.get("x")), num(args.get("y"))) {
+        (Some(x), Some(y)) => format!(" at ({x:.0}, {y:.0})"),
+        _ => String::new(),
+    };
+    let target = if label.is_empty() { at } else { format!(" “{label}”") };
+    match name {
+        "computer_click" => format!("click{target}"),
+        "computer_move" => format!("move the mouse{target}"),
+        "computer_drag" => "drag with the mouse".into(),
+        "computer_type" => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            format!("type “{}”", clip_text(text, 80))
+        }
+        "computer_key" => format!("press {}", args.get("keys").or_else(|| args.get("key")).and_then(Value::as_str).unwrap_or("a key")),
+        "computer_scroll" => format!("scroll{target}"),
+        _ => name.to_string(),
+    }
+}
+
+fn emit_to(inner: &Inner, value: Value) {
+    let listener = inner.listener.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(listener) = listener {
+        listener(value);
+    }
+}
+
+fn snapshot_of(inner: &Inner) -> Value {
+    let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let issues = sys::issues();
+    match &state.arm {
+        None => json!({
+            "armed": false, "active": false, "paused": false, "speed": state.speed,
+            "issues": issues, "overlay": sys::overlay_supported(),
+        }),
+        Some(arm) => json!({
+            "armed": true,
+            "active": arm.consent == Consent::Granted && arm.stopped.is_none(),
+            "consent": match arm.consent { Consent::Unknown => "ask", Consent::Granted => "granted", Consent::Denied => "denied" },
+            "paused": arm.paused.is_some(),
+            "pausedReason": arm.paused.clone().unwrap_or_default(),
+            "stopped": arm.stopped.clone().unwrap_or_default(),
+            "status": arm.status,
+            "label": arm.label,
+            "mode": arm.mode.as_str(),
+            "speed": state.speed,
+            "issues": issues,
+            "overlay": sys::overlay_supported(),
+            "display": state.geom.as_ref().map(|g| g.display.json(0, 1)).unwrap_or(Value::Null),
+        }),
+    }
+}
+
+/// What the watcher thread does with each input event.
+fn on_input(inner: &Arc<Inner>, watcher: &mut Watcher, event: InputEvent) {
+    let (active, paused, acted, asking) = {
+        let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &state.arm {
+            Some(arm) if arm.consent == Consent::Granted && arm.stopped.is_none() => {
+                (true, arm.paused.is_some(), arm.acted, arm.asking > 0)
+            }
+            _ => (false, false, false, false),
+        }
+    };
+    if !active || asking {
+        return;
+    }
+    let expected = *inner.expected.lock().unwrap_or_else(|e| e.into_inner());
+    let host = ComputerHost { inner: inner.clone() };
+    match watcher.feed(event, Instant::now(), expected) {
+        Verdict::Nothing => {}
+        Verdict::Takeover => {
+            if acted && !paused {
+                host.pause("You took over");
+            }
+        }
+        Verdict::EscOnce => emit_to(inner, json!({"kind": "escOnce"})),
+        Verdict::StopEsc => {
+            host.stop("you pressed Esc twice");
+        }
+        Verdict::StopShortcut => {
+            host.stop("you pressed the Pilot shortcut");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Performing input
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug)]
+enum Action {
+    Click { to: (i32, i32), button: Button, count: u32 },
+    Move { to: (i32, i32) },
+    Drag { from: (i32, i32), to: (i32, i32) },
+    Type { text: String, click_first: Option<(i32, i32)> },
+    Key { combo: KeyCombo, repeat: u32 },
+    Scroll { at: Option<(i32, i32)>, dx: i32, dy: i32 },
+}
+
+impl Action {
+    fn summary(&self, geom: &Geom) -> String {
+        let m = |p: &(i32, i32)| {
+            let (x, y) = geom.to_model(p.0, p.1);
+            format!("({x}, {y})")
+        };
+        match self {
+            Action::Click { to, button, count } => {
+                let what = match (button, count) {
+                    (Button::Right, _) => "Right-clicked",
+                    (Button::Middle, _) => "Middle-clicked",
+                    (_, 2) => "Double-clicked",
+                    (_, 3) => "Triple-clicked",
+                    _ => "Clicked",
+                };
+                format!("{what} at {}", m(to))
+            }
+            Action::Move { to } => format!("Moved the mouse to {}", m(to)),
+            Action::Drag { from, to } => format!("Dragged from {} to {}", m(from), m(to)),
+            Action::Type { text, .. } => format!("Typed {} characters", text.chars().count()),
+            Action::Key { combo, repeat } => {
+                if *repeat > 1 {
+                    format!("Pressed {} {repeat} times", combo.label())
+                } else {
+                    format!("Pressed {}", combo.label())
+                }
+            }
+            Action::Scroll { dx, dy, .. } => format!("Scrolled {dy} lines down, {dx} right"),
+        }
+    }
+}
+
+enum ActError {
+    Interrupted,
+    Failed(String),
+}
+
+impl From<String> for ActError {
+    fn from(value: String) -> Self {
+        ActError::Failed(value)
+    }
+}
+
+/// Stop mid-action when the user took over or the run ended.
+fn interrupted(inner: &Inner, cancel: &CancellationToken) -> bool {
+    if cancel.is_cancelled() {
+        return true;
+    }
+    let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.arm.as_ref().map(|a| a.paused.is_some() || a.stopped.is_some()).unwrap_or(true)
+}
+
+struct Injecting<'a>(&'a Inner);
+
+impl<'a> Injecting<'a> {
+    fn new(inner: &'a Inner) -> Self {
+        inner.injecting.store(true, Ordering::SeqCst);
+        Self(inner)
+    }
+}
+
+impl Drop for Injecting<'_> {
+    fn drop(&mut self) {
+        // Polling watchers read the cursor again only after Pilot's events have landed.
+        std::thread::sleep(Duration::from_millis(30));
+        self.0.injecting.store(false, Ordering::SeqCst);
+    }
+}
+
+fn glide(inner: &Inner, input: &mut sys::Input, to: (i32, i32), speed: f64, cancel: &CancellationToken) -> Result<(), ActError> {
+    let from = sys::cursor().unwrap_or(to);
+    let (points, duration) = move_path(from, to, speed);
+    let pause = if points.len() > 1 { duration / points.len() as u32 } else { Duration::ZERO };
+    for point in points {
+        if interrupted(inner, cancel) {
+            return Err(ActError::Interrupted);
+        }
+        *inner.expected.lock().unwrap_or_else(|e| e.into_inner()) = Some(point);
+        input.move_to(point.0, point.1)?;
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+    }
+    Ok(())
+}
+
+fn perform(inner: &Arc<Inner>, action: Action, speed: f64, cancel: &CancellationToken) -> Result<(), ActError> {
+    let _injecting = Injecting::new(inner);
+    let mut input = sys::Input::new()?;
+    let dwell = Duration::from_millis((140.0 / speed.clamp(0.25, 3.0)) as u64);
+    match action {
+        Action::Click { to, button, count } => {
+            glide(inner, &mut input, to, speed, cancel)?;
+            // The ring is visible for a moment before the press.
+            std::thread::sleep(dwell);
+            if interrupted(inner, cancel) {
+                return Err(ActError::Interrupted);
+            }
+            for i in 0..count {
+                input.click(button)?;
+                if i + 1 < count {
+                    std::thread::sleep(Duration::from_millis(70));
+                }
+            }
+        }
+        Action::Move { to } => glide(inner, &mut input, to, speed, cancel)?,
+        Action::Drag { from, to } => {
+            glide(inner, &mut input, from, speed, cancel)?;
+            std::thread::sleep(dwell);
+            input.press(Button::Left, true)?;
+            let moved = glide(inner, &mut input, to, (speed * 0.6).max(0.2), cancel);
+            std::thread::sleep(Duration::from_millis(80));
+            input.press(Button::Left, false)?;
+            moved?;
+        }
+        Action::Type { text, click_first } => {
+            if let Some(at) = click_first {
+                glide(inner, &mut input, at, speed, cancel)?;
+                std::thread::sleep(dwell);
+                input.click(Button::Left)?;
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            // In short pieces, so a takeover stops it within a few characters.
+            let chars: Vec<char> = text.chars().collect();
+            let per_chunk = Duration::from_millis((35.0 / speed.clamp(0.25, 3.0)) as u64);
+            for chunk in chars.chunks(6) {
+                if interrupted(inner, cancel) {
+                    return Err(ActError::Interrupted);
+                }
+                let piece: String = chunk.iter().collect();
+                input.text(&piece)?;
+                std::thread::sleep(per_chunk);
+            }
+        }
+        Action::Key { combo, repeat } => {
+            for _ in 0..repeat {
+                if interrupted(inner, cancel) {
+                    return Err(ActError::Interrupted);
+                }
+                input.combo(&combo)?;
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+        Action::Scroll { at, dx, dy } => {
+            if let Some(at) = at {
+                glide(inner, &mut input, at, speed, cancel)?;
+            }
+            // A line at a time, so the page moves visibly and can be interrupted.
+            let steps = dy.unsigned_abs().max(dx.unsigned_abs());
+            for i in 0..steps {
+                if interrupted(inner, cancel) {
+                    return Err(ActError::Interrupted);
+                }
+                let sy = if (i as i32) < dy.abs() { dy.signum() } else { 0 };
+                let sx = if (i as i32) < dx.abs() { dx.signum() } else { 0 };
+                input.scroll(sx, sy)?;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    if let Some(pos) = sys::cursor() {
+        *inner.expected.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instructions and schemas
+// ---------------------------------------------------------------------------------------------
+
+/// What a model with Pilot turned on is told, after the usual tool instructions.
+pub fn instructions() -> &'static str {
+    r#"## Serika Pilot: control the computer
+Computer control is ON for this chat: you can see the user's screen and use the mouse and keyboard, like a person at the desk. The user watches live (a glowing edge shows while you act) and can take over at any time.
+- Start with computer_screenshot. Every action returns a fresh screenshot of the screen as it is now. x and y are always pixels in the latest screenshot.
+- computer_click: <x>640</x> <y>412</y> <label>Save button</label>  (optional <button>right</button>, <count>2</count> for a double click)
+- computer_type: <text>hello</text>  (types into the focused field; add <x>/<y> to click the field first)
+- computer_key: <keys>ctrl+s</keys>  (enter, tab, esc, ctrl+a, alt+tab, cmd+space on macOS, win on Windows; <repeat>3</repeat>)
+- computer_scroll: <x>700</x> <y>500</y> <dy>5</dy>  (lines; negative scrolls up; dx scrolls sideways)
+- computer_move: <x>…</x> <y>…</y> (hover), computer_drag: <x1>…</x1> <y1>…</y1> <x2>…</x2> <y2>…</y2>
+- computer_wait: <ms>1500</ms> (let something load, then look again), computer_zoom: <x>…</x> <y>…</y> <width>…</width> <height>…</height> (read small text)
+- overlay_show: <items>[{"type":"circle","x":640,"y":412,"label":"Click here"},{"type":"arrow","from":[500,300],"to":[630,405]},{"type":"box","x":100,"y":80,"width":300,"height":40},{"type":"text","x":120,"y":140,"text":"Step 2"}]</items> <caption>Short text shown on the screen</caption>; overlay_clear removes it. Use these to teach or point things out instead of clicking, and for short on-screen replies.
+- computer_confirm: <action>Send the email to Ana with the report attached</action>
+Rules:
+- Always give click/type a short <label> naming the target; the user sees it as "Clicking Save…".
+- Before you send or post a message (email, chat, comment), submit a form, buy or pay for anything, change account or security settings, or permanently delete files or data, call computer_confirm with one line saying exactly what will happen, and only continue if it is approved.
+- Never type passwords, card numbers or other secrets; ask the user to type them.
+- Work in small steps and check each screenshot before the next action. If something unexpected appears (a dialog, a login page), stop and describe it.
+- If a result says the user took over or stopped Pilot, stop controlling the computer and end your turn with a short summary of where things stand.
+- When the task is done, answer in the chat as usual."#
+}
+
+/// OpenAI-style function definitions for models that call tools natively.
+pub fn native_schemas() -> Vec<Value> {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    let n = |d: &str| json!({"type": "number", "description": d});
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({"type": "function", "function": {
+            "name": name, "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required}
+        }})
+    };
+    vec![
+        tool("computer_screenshot", "See the user's screen now. Coordinates in every computer tool are pixels in the latest screenshot.", json!({"display": n("Switch to display N (1-based)")}), &[]),
+        tool("computer_zoom", "Look closer at a region of the latest screenshot (small text).", json!({"x": n("Left"), "y": n("Top"), "width": n("Width"), "height": n("Height")}), &["x", "y", "width", "height"]),
+        tool("computer_click", "Move the mouse to a point and click.", json!({"x": n("X in the screenshot"), "y": n("Y in the screenshot"), "button": s("left, right or middle"), "count": n("2 for a double click"), "label": s("What is clicked, e.g. Save button")}), &["x", "y", "label"]),
+        tool("computer_move", "Move the mouse (hover) without clicking.", json!({"x": n("X"), "y": n("Y"), "label": s("What is pointed at")}), &["x", "y"]),
+        tool("computer_drag", "Press at one point, drag to another, release.", json!({"x1": n("Start X"), "y1": n("Start Y"), "x2": n("End X"), "y2": n("End Y"), "label": s("What is dragged")}), &["x1", "y1", "x2", "y2"]),
+        tool("computer_type", "Type text into the focused field (or click x,y first).", json!({"text": s("Text to type"), "x": n("Optional field X"), "y": n("Optional field Y"), "label": s("The field")}), &["text"]),
+        tool("computer_key", "Press a key or shortcut, e.g. enter, tab, ctrl+s, alt+tab, cmd+space.", json!({"keys": s("Key combination"), "repeat": n("Times to press")}), &["keys"]),
+        tool("computer_scroll", "Scroll at a point. dy in lines, positive is down.", json!({"x": n("X"), "y": n("Y"), "dy": n("Lines down (negative up)"), "dx": n("Lines right (negative left)")}), &[]),
+        tool("computer_wait", "Wait, then take a new screenshot.", json!({"ms": n("Milliseconds, up to 15000")}), &[]),
+        tool("computer_confirm", "Ask the user to review a consequential step (sending, submitting, buying, permanently deleting) before doing it.", json!({"action": s("One line saying exactly what will happen")}), &["action"]),
+        tool("overlay_show", "Draw on the user's screen: circles, arrows, boxes, text, and a caption. For teaching and pointing things out.", json!({
+            "items": {"type": "array", "description": "Annotations in screenshot pixels", "items": {"type": "object", "properties": {
+                "type": s("circle, arrow, box or text"), "x": n("X"), "y": n("Y"), "radius": n("Circle radius"),
+                "width": n("Box width"), "height": n("Box height"), "from": {"type": "array", "items": {"type": "number"}},
+                "to": {"type": "array", "items": {"type": "number"}}, "text": s("Text"), "label": s("Label"), "color": s("accent, red, green, yellow, blue, white")
+            }, "required": ["type"]}},
+            "caption": s("Short text shown on the screen")
+        }), &[]),
+        tool("overlay_clear", "Remove Pilot's annotations from the screen.", json!({}), &[]),
+    ]
+}
+
+/// The same tools for MCP clients (Claude Code, Codex).
+pub fn mcp_tools() -> Vec<Value> {
+    native_schemas()
+        .into_iter()
+        .map(|tool| {
+            let f = &tool["function"];
+            let mut description = f["description"].as_str().unwrap_or("").to_string();
+            if f["name"] == "computer_screenshot" {
+                description.push_str(" Start here. Before sending messages, submitting forms, buying, or permanently deleting, call computer_confirm. Never type passwords.");
+            }
+            json!({"name": f["name"], "description": description, "inputSchema": f["parameters"]})
+        })
+        .collect()
+}
+
+/// For the desktop: what this computer allows (permissions, Wayland) and its displays.
+pub fn platform_report() -> Value {
+    let displays: Vec<Value> = sys::displays()
+        .map(|list| {
+            let count = list.len();
+            list.iter().enumerate().map(|(i, d)| d.json(i, count)).collect()
+        })
+        .unwrap_or_default();
+    json!({"issues": sys::issues(), "overlay": sys::overlay_supported(), "displays": displays, "platform": std::env::consts::OS})
+}
+
+/// Ask the system for the permissions Pilot needs (macOS prompts; elsewhere nothing to do).
+pub fn request_permissions() -> Value {
+    sys::request_permissions();
+    platform_report()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Platform layer
+// ---------------------------------------------------------------------------------------------
+
+mod sys {
+    use super::*;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn displays() -> Result<Vec<Display>, String> {
+        prepare();
+        let monitors = xcap::Monitor::all().map_err(|err| format!("could not list the displays: {err}"))?;
+        let mut out = Vec::new();
+        for monitor in monitors {
+            let (Ok(x), Ok(y), Ok(width), Ok(height)) = (monitor.x(), monitor.y(), monitor.width(), monitor.height()) else {
+                continue;
+            };
+            out.push(Display {
+                name: monitor.name().unwrap_or_default(),
+                x,
+                y,
+                width,
+                height,
+                scale: monitor.scale_factor().unwrap_or(1.0),
+                primary: monitor.is_primary().unwrap_or(false),
+            });
+        }
+        out.sort_by_key(|d| (d.x, d.y));
+        Ok(out)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn capture(display: &Display) -> Result<(u32, u32, Vec<u8>), String> {
+        prepare();
+        let monitors = xcap::Monitor::all().map_err(|err| format!("could not list the displays: {err}"))?;
+        let monitor = monitors
+            .into_iter()
+            .find(|m| m.name().ok().as_deref() == Some(display.name.as_str()) && m.x().ok() == Some(display.x))
+            .ok_or_else(|| "the display Pilot was using is gone".to_string())?;
+        let image = monitor.capture_image().map_err(|err| capture_error(&err.to_string()))?;
+        let (w, h) = (image.width(), image.height());
+        Ok((w, h, image.into_raw()))
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn capture_error(err: &str) -> String {
+        if cfg!(target_os = "macos") {
+            format!("could not capture the screen ({err}). macOS needs Screen Recording permission: System Settings → Privacy & Security → Screen Recording → turn on Serika Code, then restart Serika.")
+        } else {
+            format!("could not capture the screen: {err}")
+        }
+    }
+
+    /// Input through enigo; on Windows the cursor moves with SetCursorPos, which is exact on
+    /// every display (enigo's absolute moves only cover the primary one).
+    pub struct Input {
+        enigo: enigo::Enigo,
+    }
+
+    impl Input {
+        pub fn new() -> Result<Self, String> {
+            if let Some(problem) = platform_problem(true) {
+                return Err(problem);
+            }
+            let settings = enigo::Settings {
+                open_prompt_to_get_permissions: false,
+                release_keys_when_dropped: true,
+                ..Default::default()
+            };
+            let enigo = enigo::Enigo::new(&settings).map_err(|err| format!("could not start mouse and keyboard input: {err}"))?;
+            Ok(Self { enigo })
+        }
+
+        pub fn move_to(&mut self, x: i32, y: i32) -> Result<(), String> {
+            #[cfg(windows)]
+            {
+                let _ = &self.enigo;
+                // SAFETY: plain Win32 call with integer arguments.
+                if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) } == 0 {
+                    return Err("could not move the mouse".into());
+                }
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                use enigo::Mouse;
+                self.enigo
+                    .move_mouse(x, y, enigo::Coordinate::Abs)
+                    .map_err(|err| format!("could not move the mouse: {err}"))
+            }
+        }
+
+        fn button(button: Button) -> enigo::Button {
+            match button {
+                Button::Left => enigo::Button::Left,
+                Button::Right => enigo::Button::Right,
+                Button::Middle => enigo::Button::Middle,
+            }
+        }
+
+        pub fn click(&mut self, button: Button) -> Result<(), String> {
+            use enigo::Mouse;
+            self.enigo
+                .button(Self::button(button), enigo::Direction::Click)
+                .map_err(|err| format!("could not click: {err}"))
+        }
+
+        pub fn press(&mut self, button: Button, down: bool) -> Result<(), String> {
+            use enigo::Mouse;
+            let direction = if down { enigo::Direction::Press } else { enigo::Direction::Release };
+            self.enigo.button(Self::button(button), direction).map_err(|err| format!("mouse button: {err}"))
+        }
+
+        pub fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), String> {
+            use enigo::Mouse;
+            if dy != 0 {
+                self.enigo.scroll(dy, enigo::Axis::Vertical).map_err(|err| format!("could not scroll: {err}"))?;
+            }
+            if dx != 0 {
+                self.enigo.scroll(dx, enigo::Axis::Horizontal).map_err(|err| format!("could not scroll: {err}"))?;
+            }
+            Ok(())
+        }
+
+        pub fn text(&mut self, text: &str) -> Result<(), String> {
+            use enigo::Keyboard;
+            self.enigo.text(text).map_err(|err| format!("could not type: {err}"))
+        }
+
+        pub fn combo(&mut self, combo: &KeyCombo) -> Result<(), String> {
+            use enigo::{Direction, Key, Keyboard};
+            let modifiers: Vec<Key> = combo
+                .modifiers
+                .iter()
+                .map(|m| match m {
+                    Modifier::Ctrl => Key::Control,
+                    Modifier::Shift => Key::Shift,
+                    Modifier::Alt => Key::Alt,
+                    Modifier::Meta => Key::Meta,
+                })
+                .collect();
+            let key = key_of(&combo.key)?;
+            let mut pressed = Vec::new();
+            let mut result = Ok(());
+            for m in &modifiers {
+                if let Err(err) = self.enigo.key(*m, Direction::Press) {
+                    result = Err(format!("could not press a key: {err}"));
+                    break;
+                }
+                pressed.push(*m);
+            }
+            if result.is_ok() {
+                if let Some(key) = key {
+                    result = self.enigo.key(key, Direction::Click).map_err(|err| format!("could not press a key: {err}"));
+                }
+            }
+            for m in pressed.iter().rev() {
+                let _ = self.enigo.key(*m, Direction::Release);
+            }
+            result
+        }
+    }
+
+    fn key_of(key: &KeyName) -> Result<Option<enigo::Key>, String> {
+        use enigo::Key;
+        Ok(Some(match key {
+            KeyName::None => return Ok(None),
+            KeyName::Char(c) => Key::Unicode(*c),
+            KeyName::Enter => Key::Return,
+            KeyName::Tab => Key::Tab,
+            KeyName::Escape => Key::Escape,
+            KeyName::Backspace => Key::Backspace,
+            KeyName::Delete => Key::Delete,
+            KeyName::Space => Key::Space,
+            KeyName::Home => Key::Home,
+            KeyName::End => Key::End,
+            KeyName::PageUp => Key::PageUp,
+            KeyName::PageDown => Key::PageDown,
+            KeyName::Up => Key::UpArrow,
+            KeyName::Down => Key::DownArrow,
+            KeyName::Left => Key::LeftArrow,
+            KeyName::Right => Key::RightArrow,
+            KeyName::CapsLock => Key::CapsLock,
+            KeyName::VolumeUp => Key::VolumeUp,
+            KeyName::VolumeDown => Key::VolumeDown,
+            KeyName::VolumeMute => Key::VolumeMute,
+            KeyName::PlayPause => Key::MediaPlayPause,
+            #[cfg(not(target_os = "macos"))]
+            KeyName::Insert => Key::Insert,
+            #[cfg(not(target_os = "macos"))]
+            KeyName::PrintScreen => Key::PrintScr,
+            #[cfg(target_os = "macos")]
+            KeyName::Insert | KeyName::PrintScreen => return Err("that key does not exist on a Mac keyboard".into()),
+            KeyName::F(n) => match n {
+                1 => Key::F1,
+                2 => Key::F2,
+                3 => Key::F3,
+                4 => Key::F4,
+                5 => Key::F5,
+                6 => Key::F6,
+                7 => Key::F7,
+                8 => Key::F8,
+                9 => Key::F9,
+                10 => Key::F10,
+                11 => Key::F11,
+                12 => Key::F12,
+                13 => Key::F13,
+                14 => Key::F14,
+                15 => Key::F15,
+                16 => Key::F16,
+                17 => Key::F17,
+                18 => Key::F18,
+                19 => Key::F19,
+                _ => Key::F20,
+            },
+        }))
+    }
+
+    // ----- Windows -----------------------------------------------------------------------------
+
+    #[cfg(windows)]
+    pub fn prepare() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            // Physical pixels everywhere: capture, cursor and hooks then agree on every display,
+            // whatever its scaling. Fails harmlessly when the process already chose.
+            // SAFETY: called once, before this process makes any window.
+            unsafe {
+                windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                    windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                );
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    pub fn cursor() -> Option<(i32, i32)> {
+        prepare();
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        // SAFETY: writes into the local POINT.
+        let ok = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) };
+        (ok != 0).then_some((point.x, point.y))
+    }
+
+    #[cfg(windows)]
+    pub fn foreground_title() -> Option<String> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+        // SAFETY: the buffer outlives the call and its length is passed.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut buffer = [0u16; 512];
+            let n = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+            (n > 0).then(|| String::from_utf16_lossy(&buffer[..n as usize]))
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn issues() -> Vec<Value> {
+        Vec::new()
+    }
+
+    #[cfg(windows)]
+    pub fn platform_problem(_acting: bool) -> Option<String> {
+        None
+    }
+
+    #[cfg(windows)]
+    pub fn overlay_supported() -> bool {
+        true
+    }
+
+    #[cfg(windows)]
+    pub fn request_permissions() {}
+
+    // ----- macOS -------------------------------------------------------------------------------
+
+    #[cfg(target_os = "macos")]
+    mod mac {
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub struct CGPoint {
+            pub x: f64,
+            pub y: f64,
+        }
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            pub fn CGEventCreate(source: *const c_void) -> *mut c_void;
+            pub fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+            pub fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+            pub fn CGPreflightScreenCaptureAccess() -> bool;
+            pub fn CGRequestScreenCaptureAccess() -> bool;
+        }
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            pub fn CFRelease(cf: *const c_void);
+        }
+
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            pub fn AXIsProcessTrusted() -> u8;
+        }
+
+        /// kCGEventSourceStateHIDSystemState
+        pub const HID_STATE: i32 = 1;
+        pub const KEY_ESCAPE: u16 = 53;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn prepare() {}
+
+    #[cfg(target_os = "macos")]
+    pub fn cursor() -> Option<(i32, i32)> {
+        // SAFETY: CGEventCreate(NULL) returns an owned event that is released here.
+        unsafe {
+            let event = mac::CGEventCreate(std::ptr::null());
+            if event.is_null() {
+                return None;
+            }
+            let point = mac::CGEventGetLocation(event);
+            mac::CFRelease(event as *const _);
+            Some((point.x.round() as i32, point.y.round() as i32))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn foreground_title() -> Option<String> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn accessibility_ok() -> bool {
+        // SAFETY: no arguments.
+        unsafe { mac::AXIsProcessTrusted() != 0 }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn screen_recording_ok() -> bool {
+        // SAFETY: no arguments; does not prompt.
+        unsafe { mac::CGPreflightScreenCaptureAccess() }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn issues() -> Vec<Value> {
+        let mut out = Vec::new();
+        if !screen_recording_ok() {
+            out.push(json!({"id": "screen", "text": "Screen Recording is off for Serika Code", "fix": "System Settings → Privacy & Security → Screen Recording → turn on Serika Code, then restart Serika.", "url": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"}));
+        }
+        if !accessibility_ok() {
+            out.push(json!({"id": "accessibility", "text": "Accessibility is off for Serika Code", "fix": "System Settings → Privacy & Security → Accessibility → turn on Serika Code.", "url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"}));
+        }
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn platform_problem(acting: bool) -> Option<String> {
+        if !screen_recording_ok() {
+            return Some("macOS has not given Serika Code permission to see the screen. Ask the user to open System Settings → Privacy & Security → Screen Recording, turn on Serika Code, and restart Serika.".into());
+        }
+        if acting && !accessibility_ok() {
+            return Some("macOS has not given Serika Code permission to use the mouse and keyboard. Ask the user to open System Settings → Privacy & Security → Accessibility and turn on Serika Code.".into());
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn overlay_supported() -> bool {
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn request_permissions() {
+        // SAFETY: shows the system prompt once; no arguments.
+        unsafe {
+            if !mac::CGPreflightScreenCaptureAccess() {
+                mac::CGRequestScreenCaptureAccess();
+            }
+        }
+        if !accessibility_ok() {
+            // enigo asks for Accessibility when it starts with the prompt allowed.
+            let settings = enigo::Settings { open_prompt_to_get_permissions: true, ..Default::default() };
+            let _ = enigo::Enigo::new(&settings);
+        }
+    }
+
+    // ----- Linux and the BSDs (X11; Wayland is reported) -----------------------------------------
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn wayland() -> bool {
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE").map(|v| v.eq_ignore_ascii_case("wayland")).unwrap_or(false)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const WAYLAND_INPUT: &str = "Serika Pilot cannot use the mouse and keyboard on a Wayland desktop yet. Ask the user to log in with an X11 session (for example \"Ubuntu on Xorg\") to let Pilot act. Pilot can still look at the screen when grim is installed.";
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn prepare() {}
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn displays() -> Result<Vec<Display>, String> {
+        if wayland() {
+            // grim captures every output as one image; Pilot treats it as one display. Input
+            // and the overlay are unavailable there, so its rectangle is only nominal.
+            return Ok(vec![Display { name: "wayland".into(), x: 0, y: 0, width: 1920, height: 1080, scale: 1.0, primary: true }]);
+        }
+        x11::displays()
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn capture(display: &Display) -> Result<(u32, u32, Vec<u8>), String> {
+        if wayland() {
+            return grim_capture();
+        }
+        x11::capture(display)
+    }
+
+    /// `grim -t ppm -` writes the screen to stdout; nothing touches the disk.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn grim_capture() -> Result<(u32, u32, Vec<u8>), String> {
+        let output = std::process::Command::new("grim")
+            .args(["-t", "ppm", "-"])
+            .output()
+            .map_err(|_| "Pilot cannot capture this Wayland desktop: install grim (wlroots desktops such as Sway), or log in with an X11 session.".to_string())?;
+        if !output.status.success() {
+            return Err("grim could not capture the screen on this Wayland desktop (GNOME and KDE do not allow it); log in with an X11 session instead.".into());
+        }
+        parse_ppm(&output.stdout)
+    }
+
+    /// A binary PPM (P6, 8-bit) to RGBA.
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+    pub fn parse_ppm(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+        let mut fields = Vec::new();
+        let mut i = 0;
+        while fields.len() < 4 && i < data.len() {
+            while i < data.len() && data[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < data.len() && data[i] == b'#' {
+                while i < data.len() && data[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            let start = i;
+            while i < data.len() && !data[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            fields.push(String::from_utf8_lossy(&data[start..i]).to_string());
+        }
+        if fields.len() < 4 || fields[0] != "P6" || fields[3] != "255" {
+            return Err("unexpected image from grim".into());
+        }
+        let w: u32 = fields[1].parse().map_err(|_| "bad width")?;
+        let h: u32 = fields[2].parse().map_err(|_| "bad height")?;
+        let pixels = data.get(i + 1..).ok_or("short image")?;
+        if pixels.len() < (w * h * 3) as usize {
+            return Err("short image from grim".into());
+        }
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for px in pixels[..(w * h * 3) as usize].chunks_exact(3) {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        Ok((w, h, rgba))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn cursor() -> Option<(i32, i32)> {
+        if wayland() {
+            return None;
+        }
+        x11::cursor()
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn foreground_title() -> Option<String> {
+        None
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn issues() -> Vec<Value> {
+        if wayland() {
+            vec![json!({"id": "wayland", "text": "Pilot cannot click or type on Wayland yet", "fix": "Log in with an X11 session (for example \"Ubuntu on Xorg\") to let Pilot act. On Wayland it can only look at the screen, and only where grim works.", "url": ""})]
+        } else if std::env::var_os("DISPLAY").is_none() {
+            vec![json!({"id": "display", "text": "No graphical display found", "fix": "Pilot needs an X11 desktop session.", "url": ""})]
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn platform_problem(acting: bool) -> Option<String> {
+        if wayland() {
+            return acting.then(|| WAYLAND_INPUT.to_string());
+        }
+        if std::env::var_os("DISPLAY").is_none() {
+            return Some("There is no X11 display for Pilot to control.".into());
+        }
+        None
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn overlay_supported() -> bool {
+        !wayland()
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn request_permissions() {}
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    mod x11 {
+        use super::Display;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::randr::ConnectionExt as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+
+        fn connect() -> Result<(x11rb::rust_connection::RustConnection, usize), String> {
+            x11rb::connect(None).map_err(|err| format!("could not reach the X11 display: {err}"))
+        }
+
+        pub fn displays() -> Result<Vec<Display>, String> {
+            let (conn, screen) = connect()?;
+            let root = conn.setup().roots[screen].root;
+            let (rw, rh) = (conn.setup().roots[screen].width_in_pixels, conn.setup().roots[screen].height_in_pixels);
+            let monitors = conn
+                .randr_get_monitors(root, true)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| reply.monitors)
+                .unwrap_or_default();
+            let mut out = Vec::new();
+            for m in monitors {
+                let name = conn
+                    .get_atom_name(m.name)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| String::from_utf8_lossy(&r.name).to_string())
+                    .unwrap_or_else(|| format!("monitor-{}", out.len() + 1));
+                out.push(Display { name, x: m.x as i32, y: m.y as i32, width: m.width as u32, height: m.height as u32, scale: 1.0, primary: m.primary });
+            }
+            if out.is_empty() {
+                out.push(Display { name: "screen".into(), x: 0, y: 0, width: rw as u32, height: rh as u32, scale: 1.0, primary: true });
+            }
+            out.sort_by_key(|d| (d.x, d.y));
+            Ok(out)
+        }
+
+        pub fn capture(display: &Display) -> Result<(u32, u32, Vec<u8>), String> {
+            let (conn, screen) = connect()?;
+            let root = conn.setup().roots[screen].root;
+            let reply = conn
+                .get_image(ImageFormat::Z_PIXMAP, root, display.x as i16, display.y as i16, display.width as u16, display.height as u16, !0)
+                .map_err(|err| format!("could not capture the screen: {err}"))?
+                .reply()
+                .map_err(|err| format!("could not capture the screen: {err}"))?;
+            let (w, h) = (display.width, display.height);
+            if reply.data.len() < (w * h * 4) as usize {
+                return Err("this X11 display uses a pixel format Pilot does not read (it needs 24-bit color)".into());
+            }
+            // 32 bits per pixel, BGRX in memory.
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for px in reply.data[..(w * h * 4) as usize].chunks_exact(4) {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+            Ok((w, h, rgba))
+        }
+
+        pub fn cursor() -> Option<(i32, i32)> {
+            let (conn, screen) = connect().ok()?;
+            let root = conn.setup().roots[screen].root;
+            let reply = conn.query_pointer(root).ok()?.reply().ok()?;
+            Some((reply.root_x as i32, reply.root_y as i32))
+        }
+
+        /// Whether Escape (keycode 9 on evdev keyboards) is down.
+        pub fn escape_down(conn: &x11rb::rust_connection::RustConnection) -> bool {
+            conn.query_keymap().ok().and_then(|c| c.reply().ok()).map(|r| r.keys[1] & 0b10 != 0).unwrap_or(false)
+        }
+
+        pub fn open() -> Option<(x11rb::rust_connection::RustConnection, u32)> {
+            let (conn, screen) = connect().ok()?;
+            let root = conn.setup().roots[screen].root;
+            Some((conn, root))
+        }
+
+        pub fn pointer(conn: &x11rb::rust_connection::RustConnection, root: u32) -> Option<(i32, i32)> {
+            let reply = conn.query_pointer(root).ok()?.reply().ok()?;
+            Some((reply.root_x as i32, reply.root_y as i32))
+        }
+    }
+
+    // ----- Watchers ----------------------------------------------------------------------------
+
+    /// A running watcher thread.
+    pub struct WatchHandle {
+        stop: Arc<AtomicBool>,
+        rebase: Arc<Mutex<Option<Option<(i32, i32)>>>>,
+        #[cfg(windows)]
+        hook_thread: u32,
+        threads: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl WatchHandle {
+        pub fn rebase(&self, pos: Option<(i32, i32)>) {
+            *self.rebase.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+        }
+
+        pub fn stop(self) {
+            self.stop.store(true, Ordering::SeqCst);
+            #[cfg(windows)]
+            {
+                // SAFETY: posting WM_QUIT to the hook thread's queue ends its message loop.
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        self.hook_thread,
+                        windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                        0,
+                        0,
+                    );
+                }
+            }
+            // Stop can come from the watcher's own thread (Esc twice), which cannot join itself.
+            // The threads end on their own within ~100 ms; reap them elsewhere.
+            let threads = self.threads;
+            std::thread::spawn(move || {
+                for thread in threads {
+                    let _ = thread.join();
+                }
+            });
+        }
+    }
+
+    /// Feeds events to the watcher logic on its own thread.
+    fn spawn_processor(
+        inner: Arc<Inner>,
+        rx: std::sync::mpsc::Receiver<InputEvent>,
+        stop: Arc<AtomicBool>,
+        rebase: Arc<Mutex<Option<Option<(i32, i32)>>>>,
+        start: Option<(i32, i32)>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut watcher = Watcher::new();
+            watcher.rebase(start);
+            while !stop.load(Ordering::SeqCst) {
+                if let Some(pos) = rebase.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    watcher.rebase(pos);
+                }
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(event) => on_input(&inner, &mut watcher, event),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    mod hooks {
+        use super::super::{InputEvent, WatchKey};
+        use std::sync::mpsc::Sender;
+        use std::sync::Mutex;
+        use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+        /// The current watcher's channel, tagged with its generation so an old hook thread that
+        /// ends late does not unplug a newer watcher.
+        pub static SINK: Mutex<Option<(u64, Sender<InputEvent>)>> = Mutex::new(None);
+
+        fn send(event: InputEvent) {
+            if let Some((_, tx)) = SINK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = tx.send(event);
+            }
+        }
+
+        pub unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if code >= 0 && lparam != 0 {
+                // SAFETY: for WH_MOUSE_LL, lparam points at an MSLLHOOKSTRUCT.
+                let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+                let injected = info.flags & LLMHF_INJECTED != 0;
+                let event = match wparam as u32 {
+                    WM_MOUSEMOVE => Some(InputEvent::MouseMove { x: info.pt.x, y: info.pt.y, injected }),
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                        Some(InputEvent::MouseButton { injected })
+                    }
+                    WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some(InputEvent::Wheel { injected }),
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    send(event);
+                }
+            }
+            // SAFETY: passes the event on unchanged.
+            unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+        }
+
+        pub unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if code >= 0 && lparam != 0 {
+                // SAFETY: for WH_KEYBOARD_LL, lparam points at a KBDLLHOOKSTRUCT.
+                let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+                let injected = info.flags & LLKHF_INJECTED != 0;
+                let key = match info.vkCode as u16 {
+                    VK_ESCAPE => WatchKey::Escape,
+                    VK_CONTROL | VK_LCONTROL | VK_RCONTROL => WatchKey::Ctrl,
+                    VK_SHIFT | VK_LSHIFT | VK_RSHIFT => WatchKey::Shift,
+                    VK_MENU | VK_LMENU | VK_RMENU => WatchKey::Alt,
+                    VK_LWIN | VK_RWIN => WatchKey::Meta,
+                    0x50 => WatchKey::P,
+                    _ => WatchKey::Other,
+                };
+                match wparam as u32 {
+                    WM_KEYDOWN | WM_SYSKEYDOWN => send(InputEvent::KeyDown { key, injected }),
+                    WM_KEYUP | WM_SYSKEYUP => send(InputEvent::KeyUp { key, injected }),
+                    _ => {}
+                }
+            }
+            // SAFETY: passes the event on unchanged.
+            unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+        }
+    }
+
+    /// Windows: low-level hooks tell Pilot's injected input from the user's.
+    #[cfg(windows)]
+    pub fn start_watch(inner: Arc<Inner>, start: Option<(i32, i32)>) -> Option<WatchHandle> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+        static GENERATION: AtomicU64 = AtomicU64::new(1);
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        *hooks::SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, tx));
+        let stop = Arc::new(AtomicBool::new(false));
+        let rebase = Arc::new(Mutex::new(None));
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let hook_thread = std::thread::spawn(move || {
+            // SAFETY: hooks are installed and removed on this thread, which pumps messages
+            // (low-level hooks are called through its message loop).
+            unsafe {
+                prepare();
+                let module = GetModuleHandleW(std::ptr::null());
+                let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(hooks::mouse), module, 0);
+                let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hooks::keyboard), module, 0);
+                let _ = tid_tx.send(GetCurrentThreadId());
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if !mouse.is_null() {
+                    UnhookWindowsHookEx(mouse);
+                }
+                if !keyboard.is_null() {
+                    UnhookWindowsHookEx(keyboard);
+                }
+            }
+            let mut sink = hooks::SINK.lock().unwrap_or_else(|e| e.into_inner());
+            if sink.as_ref().map(|(g, _)| *g) == Some(generation) {
+                *sink = None;
+            }
+        });
+        let tid = tid_rx.recv_timeout(Duration::from_secs(2)).ok()?;
+        let processor = spawn_processor(inner, rx, stop.clone(), rebase.clone(), start);
+        Some(WatchHandle { stop, rebase, hook_thread: tid, threads: vec![hook_thread, processor] })
+    }
+
+    /// macOS and X11: poll the cursor and Escape. Moves while Pilot injects are ignored, so
+    /// only the user's own moves count.
+    #[cfg(not(windows))]
+    pub fn start_watch(inner: Arc<Inner>, start: Option<(i32, i32)>) -> Option<WatchHandle> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let rebase = Arc::new(Mutex::new(None));
+        let poll_stop = stop.clone();
+        let poll_inner = inner.clone();
+        let poller = std::thread::spawn(move || {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let x = x11::open();
+            let mut last = start;
+            let mut esc_was_down = false;
+            while !poll_stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(25));
+                if poll_inner.injecting.load(Ordering::SeqCst) {
+                    last = None;
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                let (pos, esc) = (
+                    cursor(),
+                    // SAFETY: reads key state; no arguments to manage.
+                    unsafe { mac::CGEventSourceKeyState(mac::HID_STATE, mac::KEY_ESCAPE) },
+                );
+                #[cfg(all(unix, not(target_os = "macos")))]
+                let (pos, esc) = match &x {
+                    Some((conn, root)) => (x11::pointer(conn, *root), x11::escape_down(conn)),
+                    None => (None, false),
+                };
+                if let Some(pos) = pos {
+                    if last.is_some() && last != Some(pos) {
+                        let _ = tx.send(InputEvent::MouseMove { x: pos.0, y: pos.1, injected: false });
+                    }
+                    last = Some(pos);
+                }
+                if esc && !esc_was_down {
+                    let _ = tx.send(InputEvent::KeyDown { key: WatchKey::Escape, injected: false });
+                }
+                esc_was_down = esc;
+            }
+        });
+        let processor = spawn_processor(inner, rx, stop.clone(), rebase.clone(), start);
+        Some(WatchHandle { stop, rebase, threads: vec![poller, processor] })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn display(x: i32, y: i32, w: u32, h: u32) -> Display {
+        Display { name: "d".into(), x, y, width: w, height: h, scale: 1.0, primary: true }
+    }
+
+    #[test]
+    fn model_size_keeps_aspect_and_caps_the_longest_side() {
+        assert_eq!(model_size(3840, 2160, 1440), (1440, 810));
+        assert_eq!(model_size(2560, 1600, 1440), (1440, 900));
+        assert_eq!(model_size(1080, 1920, 1440), (810, 1440));
+        assert_eq!(model_size(1280, 720, 1440), (1280, 720));
+        assert_eq!(model_size(0, 0, 1440), (1, 1));
+    }
+
+    #[test]
+    fn coordinates_map_back_exactly_with_dpi_scaling() {
+        // A 150% 4K display to the right of the primary one: physical pixels in input space.
+        let geom = Geom { display: display(1920, 0, 3840, 2160), model_w: 1440, model_h: 810 };
+        assert_eq!(geom.to_input(0.0, 0.0), (1921, 1));
+        assert_eq!(geom.to_input(720.0, 405.0), (1920 + 1921, 1081));
+        assert_eq!(geom.to_input(1439.0, 809.0), (1920 + 3838, 2158));
+        // Never off the display, even for the far edge.
+        assert_eq!(geom.to_input(5000.0, 5000.0), (1920 + 3839, 2159));
+        // Round trip lands on the same model pixel.
+        for (mx, my) in [(0.0, 0.0), (100.0, 200.0), (1439.0, 809.0), (733.0, 17.0)] {
+            let (x, y) = geom.to_input(mx, my);
+            assert_eq!(geom.to_model(x, y), (mx as i64, my as i64));
+        }
+        // macOS: points, a Retina capture twice the size; mapping only uses the point rect.
+        let mac = Geom { display: display(0, 0, 1512, 982), model_w: 1440, model_h: 935 };
+        let (x, y) = mac.to_input(1440.0 / 2.0, 935.0 / 2.0);
+        assert!((x - 756).abs() <= 1 && (y - 491).abs() <= 1);
+        // Negative origins (a display left of the primary).
+        let left = Geom { display: display(-1280, -200, 1280, 1024), model_w: 1280, model_h: 1024 };
+        assert_eq!(left.to_input(0.0, 0.0), (-1280, -200));
+        assert_eq!(left.to_input(1279.0, 1023.0), (-1, 823));
+        assert_eq!(left.fraction(640.0, 512.0), (0.5, 0.5));
+    }
+
+    #[test]
+    fn downscale_averages_areas() {
+        // 4x2 white/black stripes down to 2x1: each output pixel is the mean of a 2x2 block.
+        let mut rgba = Vec::new();
+        for _y in 0..2 {
+            for x in 0..4 {
+                let v = if x % 2 == 0 { 255 } else { 0 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let out = downscale_rgb(&rgba, 4, 2, 2, 1);
+        assert_eq!(out, vec![128, 128, 128, 128, 128, 128]);
+        // Same size just drops alpha.
+        assert_eq!(downscale_rgb(&[1, 2, 3, 4], 1, 1, 1, 1), vec![1, 2, 3]);
+        // Odd ratios cover every source pixel without panicking.
+        let big = vec![200u8; 7 * 5 * 4];
+        let small = downscale_rgb(&big, 7, 5, 3, 2);
+        assert_eq!(small.len(), 3 * 2 * 3);
+        assert!(small.iter().all(|v| *v == 200));
+    }
+
+    #[test]
+    fn jpeg_frames_encode_in_memory() {
+        let rgb = vec![90u8; 64 * 48 * 3];
+        let jpeg = encode_jpeg(&rgb, 64, 48).unwrap();
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        let shot = Shot { jpeg, width: 64, height: 48 };
+        assert!(!shot.base64().is_empty());
+    }
+
+    #[test]
+    fn move_path_ends_on_target_and_respects_speed() {
+        let (points, slow) = move_path((0, 0), (900, 0), 0.5);
+        assert_eq!(points.last(), Some(&(900, 0)));
+        let (_, fast) = move_path((0, 0), (900, 0), 2.0);
+        assert!(slow > fast);
+        assert!(points.windows(2).all(|w| w[0].0 <= w[1].0));
+        let (still, d) = move_path((5, 5), (5, 5), 1.0);
+        assert_eq!(still, vec![(5, 5)]);
+        assert_eq!(d, Duration::ZERO);
+        let (_, long) = move_path((0, 0), (100_000, 0), 1.0);
+        assert!(long <= Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn parses_key_combos() {
+        assert_eq!(parse_combo("ctrl+s").unwrap(), KeyCombo { modifiers: vec![Modifier::Ctrl], key: KeyName::Char('s') });
+        assert_eq!(
+            parse_combo("Cmd+Shift+T").unwrap(),
+            KeyCombo { modifiers: vec![Modifier::Meta, Modifier::Shift], key: KeyName::Char('t') }
+        );
+        assert_eq!(parse_combo("enter").unwrap().key, KeyName::Enter);
+        assert_eq!(parse_combo("alt+f4").unwrap().key, KeyName::F(4));
+        assert_eq!(parse_combo("win").unwrap(), KeyCombo { modifiers: vec![Modifier::Meta], key: KeyName::None });
+        assert_eq!(parse_combo("ctrl++").unwrap().key, KeyName::Char('+'));
+        assert_eq!(parse_combo("PageDown").unwrap().key, KeyName::PageDown);
+        assert!(parse_combo("").is_err());
+        assert!(parse_combo("s+ctrl").is_err());
+        assert!(parse_combo("ctrl+banana").is_err());
+        assert!(parse_combo("f99").is_err());
+        assert_eq!(parse_combo("ctrl+shift+esc").unwrap().label(), "Ctrl+Shift+Escape");
+    }
+
+    #[test]
+    fn esc_twice_within_the_window_stops() {
+        let mut w = Watcher::new();
+        let t0 = Instant::now();
+        let esc = InputEvent::KeyDown { key: WatchKey::Escape, injected: false };
+        assert_eq!(w.feed(esc, t0, None), Verdict::EscOnce);
+        assert_eq!(w.feed(esc, t0 + Duration::from_millis(500), None), Verdict::StopEsc);
+        // Too slow: the second press starts over.
+        let mut w = Watcher::new();
+        assert_eq!(w.feed(esc, t0, None), Verdict::EscOnce);
+        assert_eq!(w.feed(esc, t0 + Duration::from_millis(900), None), Verdict::EscOnce);
+        assert_eq!(w.feed(esc, t0 + Duration::from_millis(1500), None), Verdict::StopEsc);
+        // Pilot's own Escape does not count.
+        let mut w = Watcher::new();
+        let injected = InputEvent::KeyDown { key: WatchKey::Escape, injected: true };
+        assert_eq!(w.feed(injected, t0, None), Verdict::Nothing);
+        assert_eq!(w.feed(injected, t0 + Duration::from_millis(100), None), Verdict::Nothing);
+    }
+
+    #[test]
+    fn user_input_takes_over_but_pilots_own_does_not() {
+        let t = Instant::now();
+        let mut w = Watcher::new();
+        w.rebase(Some((100, 100)));
+        // Injected moves never count.
+        assert_eq!(w.feed(InputEvent::MouseMove { x: 500, y: 500, injected: true }, t, Some((500, 500))), Verdict::Nothing);
+        // A move to where Pilot put the cursor (SetCursorPos may not be flagged) is ours.
+        assert_eq!(w.feed(InputEvent::MouseMove { x: 501, y: 499, injected: false }, t, Some((500, 500))), Verdict::Nothing);
+        // A small bump is not a takeover.
+        assert_eq!(w.feed(InputEvent::MouseMove { x: 503, y: 500, injected: false }, t, Some((500, 500))), Verdict::Nothing);
+        // A real move is.
+        assert_eq!(w.feed(InputEvent::MouseMove { x: 560, y: 520, injected: false }, t, Some((500, 500))), Verdict::Takeover);
+        assert_eq!(w.feed(InputEvent::MouseButton { injected: false }, t, None), Verdict::Takeover);
+        assert_eq!(w.feed(InputEvent::MouseButton { injected: true }, t, None), Verdict::Nothing);
+        assert_eq!(w.feed(InputEvent::Wheel { injected: false }, t, None), Verdict::Takeover);
+        assert_eq!(w.feed(InputEvent::KeyDown { key: WatchKey::Other, injected: false }, t, None), Verdict::Takeover);
+        assert_eq!(w.feed(InputEvent::KeyDown { key: WatchKey::Other, injected: true }, t, None), Verdict::Nothing);
+        // Modifiers alone are not typing.
+        assert_eq!(w.feed(InputEvent::KeyDown { key: WatchKey::Shift, injected: false }, t, None), Verdict::Nothing);
+    }
+
+    #[test]
+    fn the_start_shortcut_stops() {
+        let t = Instant::now();
+        let mut w = Watcher::new();
+        let down = |key| InputEvent::KeyDown { key, injected: false };
+        assert_eq!(w.feed(down(WatchKey::Ctrl), t, None), Verdict::Nothing);
+        assert_eq!(w.feed(down(WatchKey::Shift), t, None), Verdict::Nothing);
+        assert_eq!(w.feed(down(WatchKey::P), t, None), Verdict::StopShortcut);
+        // After releasing, P is plain typing again.
+        w.feed(InputEvent::KeyUp { key: WatchKey::Ctrl, injected: false }, t, None);
+        w.feed(InputEvent::KeyUp { key: WatchKey::Shift, injected: false }, t, None);
+        assert_eq!(w.feed(down(WatchKey::P), t, None), Verdict::Takeover);
+        // Cmd+Shift+P on macOS.
+        let mut w = Watcher::new();
+        w.feed(down(WatchKey::Meta), t, None);
+        w.feed(down(WatchKey::Shift), t, None);
+        assert_eq!(w.feed(down(WatchKey::P), t, None), Verdict::StopShortcut);
+    }
+
+    #[test]
+    fn overlay_items_are_checked_and_normalized() {
+        let items = json!([
+            {"type": "circle", "x": 720, "y": 405, "label": "Click here"},
+            {"type": "arrow", "from": [0, 0], "to": [1440, 810], "color": "red"},
+            {"type": "box", "x": "144", "y": 81, "width": 288, "height": 81},
+            {"type": "text", "x": 10, "y": 20, "text": "Step 1", "color": "purple"}
+        ]);
+        let out = normalize_overlay(&items, 1440, 810).unwrap();
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0]["x"], 0.5);
+        assert_eq!(out[0]["y"], 0.5);
+        assert_eq!(out[0]["label"], "Click here");
+        assert_eq!(out[1]["x2"], 1.0);
+        assert_eq!(out[1]["color"], "red");
+        assert_eq!(out[2]["x"], 0.1);
+        assert_eq!(out[2]["w"], 0.2);
+        assert_eq!(out[3]["color"], "accent");
+        // Off-screen points are clamped onto it.
+        let clamped = normalize_overlay(&json!([{"type": "circle", "x": -50, "y": 9999}]), 100, 100).unwrap();
+        assert_eq!(clamped[0]["x"], 0.0);
+        assert_eq!(clamped[0]["y"], 1.0);
+        // Items written as a JSON string (tag-format calls) work too.
+        assert_eq!(normalize_overlay(&json!("[{\"type\":\"circle\",\"x\":1,\"y\":1}]"), 10, 10).unwrap().len(), 1);
+        assert!(normalize_overlay(&json!([{"type": "star", "x": 1, "y": 1}]), 10, 10).is_err());
+        assert!(normalize_overlay(&json!([{"type": "circle"}]), 10, 10).is_err());
+        assert!(normalize_overlay(&json!([{"type": "box", "x": 1, "y": 1, "width": 0, "height": 5}]), 10, 10).is_err());
+        assert!(normalize_overlay(&json!([{"type": "text", "x": 1, "y": 1}]), 10, 10).is_err());
+        let many: Vec<Value> = (0..20).map(|_| json!({"type": "circle", "x": 1, "y": 1})).collect();
+        assert!(normalize_overlay(&Value::Array(many), 10, 10).is_err());
+    }
+
+    #[test]
+    fn read_only_can_look_but_never_act() {
+        assert_eq!(pilot_gate(PermissionMode::ReadOnly, ToolKind::View), Gate::Allow);
+        assert_eq!(pilot_gate(PermissionMode::ReadOnly, ToolKind::Act), Gate::Deny);
+        assert_eq!(pilot_gate(PermissionMode::ReadOnly, ToolKind::Confirm), Gate::Deny);
+        assert!(matches!(pilot_gate(PermissionMode::Restricted, ToolKind::Act), Gate::Prompt { .. }));
+        assert_eq!(pilot_gate(PermissionMode::Standard, ToolKind::Act), Gate::Allow);
+        assert_eq!(pilot_gate(PermissionMode::Full, ToolKind::Act), Gate::Allow);
+        assert!(matches!(pilot_gate(PermissionMode::Full, ToolKind::Confirm), Gate::Prompt { destructive: true }));
+        assert_eq!(tool_kind("computer_type"), ToolKind::Act);
+        assert_eq!(tool_kind("overlay_show"), ToolKind::View);
+        assert_eq!(tool_kind("computer_confirm"), ToolKind::Confirm);
+    }
+
+    #[test]
+    fn schemas_cover_every_tool() {
+        let names: Vec<String> =
+            native_schemas().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, TOOL_NAMES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for tool in mcp_tools() {
+            assert_eq!(tool["inputSchema"]["type"], "object");
+        }
+        assert!(instructions().contains("computer_confirm"));
+    }
+
+    #[test]
+    fn ppm_frames_parse() {
+        let mut data = b"P6\n# grim\n2 1\n255\n".to_vec();
+        data.extend_from_slice(&[255, 0, 0, 0, 0, 255]);
+        let (w, h, rgba) = sys::parse_ppm(&data).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+        assert!(sys::parse_ppm(b"P3\n1 1\n255\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn tools_need_an_arm_consent_and_respect_read_only() {
+        let host = ComputerHost::new();
+        let approvals = ApprovalHub::new();
+        let off = host.call("computer_screenshot", &json!({}), &approvals, None, false).await;
+        assert!(!off.ok && off.text.contains("off for this chat"));
+
+        // Read-only: acting is blocked before anything is asked or captured.
+        let cancel = CancellationToken::new();
+        let guard = host.arm(PermissionMode::ReadOnly, cancel.clone(), "look only").unwrap();
+        let blocked = host.call("computer_click", &json!({"x": 1, "y": 1}), &approvals, None, false).await;
+        assert!(!blocked.ok && blocked.text.contains("read_only"), "{}", blocked.text);
+        // One chat at a time.
+        assert!(host.arm(PermissionMode::Full, CancellationToken::new(), "other").is_err());
+        drop(guard);
+        assert!(!host.is_armed());
+
+        // Machines without a usable screen (CI runners) refuse before asking for consent.
+        if sys::platform_problem(false).is_some() {
+            return;
+        }
+        // Consent: denying it ends Pilot for the run without capturing anything.
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = events.clone();
+        host.set_listener(Arc::new(move |v: Value| sink.lock().unwrap().push(v)));
+        let approvals = Arc::new(ApprovalHub::new());
+        let _guard = host.arm(PermissionMode::Full, CancellationToken::new(), "task").unwrap();
+        let answer = approvals.clone();
+        let watch = events.clone();
+        let responder = tokio::spawn(async move {
+            for _ in 0..200 {
+                let id = watch
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["kind"] == "approval")
+                    .and_then(|v| v["id"].as_str().map(str::to_string));
+                if let Some(id) = id {
+                    answer.resolve(&id, false);
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        });
+        let denied = host.call("computer_screenshot", &json!({}), &approvals, None, false).await;
+        assert!(responder.await.unwrap());
+        assert!(!denied.ok && denied.text.contains("did not allow"), "{}", denied.text);
+        let again = host.call("computer_screenshot", &json!({}), &approvals, None, false).await;
+        assert!(!again.ok && again.text.contains("did not allow"));
+        let approval = events.lock().unwrap().iter().find(|v| v["kind"] == "approval").cloned().unwrap();
+        assert_eq!(approval["title"], "Allow Serika to control your computer?");
+        assert_eq!(approval["destructive"], true);
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_the_run_and_blocks_further_actions() {
+        let host = ComputerHost::new();
+        let cancel = CancellationToken::new();
+        let _guard = host.arm(PermissionMode::Full, cancel.clone(), "task").unwrap();
+        assert!(host.stop("Stopped from the Pilot bar"));
+        assert!(cancel.is_cancelled());
+        let approvals = ApprovalHub::new();
+        let out = host.call("computer_click", &json!({"x": 1, "y": 1}), &approvals, None, false).await;
+        assert!(!out.ok && out.text.contains("stopped by the user"));
+        assert_eq!(host.snapshot()["active"], false);
+    }
+
+    /// Live: capture the primary display in memory, check the size against the system's
+    /// physical resolution, and time capture + downscale + JPEG. Nothing is saved.
+    /// `cargo test -p serika-runtime --lib live_capture -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_capture_primary_display() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        sys::prepare();
+        let displays = sys::displays().unwrap();
+        println!("displays: {displays:?}");
+        let primary = displays.iter().find(|d| d.primary).unwrap().clone();
+        // SAFETY: plain metrics query.
+        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        assert_eq!((primary.width as i32, primary.height as i32), (sw, sh), "display size is physical");
+        for _ in 0..3 {
+            let started = Instant::now();
+            let (w, h, rgba) = sys::capture(&primary).unwrap();
+            let captured = started.elapsed();
+            assert_eq!((w, h), (primary.width, primary.height), "capture is at native resolution");
+            let (mw, mh) = model_size(w, h, MAX_SIDE);
+            let rgb = downscale_rgb(&rgba, w, h, mw, mh);
+            let jpeg = encode_jpeg(&rgb, mw, mh).unwrap();
+            println!(
+                "capture {}x{} in {:?}, model frame {}x{} JPEG {} KB, total {:?}",
+                w, h, captured, mw, mh, jpeg.len() / 1024, started.elapsed()
+            );
+            assert!(rgba.chunks_exact(4).any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0), "not a black frame");
+        }
+        println!("cursor {:?}, foreground {:?}", sys::cursor(), sys::foreground_title());
+    }
+
+    /// Live: Pilot clicks and types in a throwaway window this test opens itself, through the
+    /// real tool path (screenshot → coordinates → click → type → key), with the takeover watcher
+    /// running. It types only when that window is in front, and puts the cursor back.
+    /// `cargo test -p serika-runtime --lib live_pilot -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore]
+    async fn live_pilot_in_a_throwaway_window() {
+        use std::io::BufRead;
+        const FORM: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class PilotDpi { [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); }'
+[PilotDpi]::SetProcessDpiAwarenessContext([IntPtr]-4) | Out-Null
+$f = New-Object Windows.Forms.Form
+$f.Text = 'Serika Pilot test'; $f.TopMost = $true; $f.StartPosition = 'Manual'
+$f.Location = New-Object Drawing.Point(160,160); $f.Size = New-Object Drawing.Size(560,240)
+$t = New-Object Windows.Forms.TextBox; $t.Location = New-Object Drawing.Point(24,24); $t.Width = 480; $f.Controls.Add($t)
+$script:clicks = 0
+$t.Add_MouseDown({ $script:clicks++ })
+$t.Add_KeyDown({ if ($_.KeyCode -eq 'Return') { [Console]::Out.WriteLine('TEXT:' + $t.Text + '|CLICKS:' + $script:clicks); [Console]::Out.Flush(); $f.Close() } })
+$f.Add_Shown({ $p = $t.PointToScreen((New-Object Drawing.Point(0,0))); [Console]::Out.WriteLine('READY:' + $p.X + ',' + $p.Y + ',' + $t.Width + ',' + $t.Height); [Console]::Out.Flush() })
+$timer = New-Object Windows.Forms.Timer; $timer.Interval = 25000; $timer.Add_Tick({ $f.Close() }); $timer.Start()
+[Windows.Forms.Application]::Run($f)
+"#;
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", FORM])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = lines.next().unwrap().unwrap();
+        let rect: Vec<i32> = ready.trim_start_matches("READY:").split(',').map(|v| v.trim().parse().unwrap()).collect();
+        let target = (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2);
+        println!("test field at {rect:?}, centre {target:?}");
+        let before = sys::cursor();
+
+        let host = ComputerHost::new();
+        let approvals = ApprovalHub::new();
+        let cancel = CancellationToken::new();
+        let _guard = host.arm(PermissionMode::Full, cancel.clone(), "live test").unwrap();
+        let primary = sys::displays().unwrap().into_iter().find(|d| d.primary).unwrap();
+        assert!(primary.contains(target.0, target.1));
+        host.grant_for_test(Some(primary.name.clone()));
+
+        let shot = host.call("computer_screenshot", &json!({}), &approvals, None, false).await;
+        assert!(shot.ok, "{}", shot.text);
+        println!("screenshot: {}", shot.text);
+        let geom = host.state().geom.clone().unwrap();
+        let (mx, my) = geom.to_model(target.0, target.1);
+        let click = host
+            .call("computer_click", &json!({"x": mx, "y": my, "label": "test field"}), &approvals, None, false)
+            .await;
+        assert!(click.ok, "{}", click.text);
+        let landed = sys::cursor().unwrap();
+        println!("clicked model ({mx}, {my}) → cursor {landed:?}, wanted {target:?}");
+        let tolerance = (primary.width as f64 / geom.model_w as f64).ceil() as i32 + 1;
+        assert!((landed.0 - target.0).abs() <= tolerance && (landed.1 - target.1).abs() <= tolerance);
+        // Never type anywhere else.
+        let front = sys::foreground_title().unwrap_or_default();
+        assert_eq!(front, "Serika Pilot test", "the test window must be in front before typing");
+        let typed = host.call("computer_type", &json!({"text": "pilot ok"}), &approvals, None, false).await;
+        assert!(typed.ok, "{}", typed.text);
+        assert_eq!(sys::foreground_title().unwrap_or_default(), "Serika Pilot test");
+        let enter = host.call("computer_key", &json!({"keys": "enter"}), &approvals, None, false).await;
+        assert!(enter.ok, "{}", enter.text);
+        let result = lines.next().unwrap().unwrap();
+        println!("window reported: {result}");
+        assert!(result.contains("TEXT:pilot ok"), "{result}");
+        assert!(!result.contains("CLICKS:0"), "{result}");
+        // Pilot's own input must not count as the user taking over.
+        assert_eq!(host.snapshot()["paused"], false, "Pilot's own input paused it");
+        let _ = child.wait();
+        if let Some((x, y)) = before {
+            // SAFETY: plain Win32 call.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) };
+        }
+    }
+
+    #[test]
+    fn notes_and_frames_are_handed_over_once() {
+        let host = ComputerHost::new();
+        host.add_note("  use the blue button  ");
+        assert_eq!(host.state().notes, vec!["use the blue button".to_string()]);
+        host.state().frame = Some(Shot { jpeg: vec![1], width: 1, height: 1 });
+        assert!(host.take_frame().is_some());
+        assert!(host.take_frame().is_none());
+    }
+}

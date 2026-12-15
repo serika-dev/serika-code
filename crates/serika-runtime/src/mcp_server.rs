@@ -182,7 +182,10 @@ fn supported() -> Vec<&'static str> {
 }
 
 const INSTRUCTIONS: &str = "Serika's browser: a real browser with JavaScript that the user watches live in the Serika Code panel. \
-Use browser_open to visit a page, then browser_snapshot for its text and numbered elements; click and type by element number.";
+Use browser_open to visit a page, then browser_snapshot for its text and numbered elements; click and type by element number. \
+When the user turns on computer control, Serika Pilot tools (computer_*, overlay_*) see the user's screen and use the mouse and keyboard: \
+start with computer_screenshot, use pixel coordinates from the latest screenshot, give clicks a label, call computer_confirm before sending, \
+submitting, buying or permanently deleting anything, never type passwords, and stop when a result says the user took over.";
 
 async fn handle(method: &str, params: &Value, runtime: &Runtime, on_frame: &FrameSink) -> Result<Value, (i64, String)> {
     let info = json!({"name": SERVER_NAME, "title": "Serika Code", "version": crate::client::VERSION});
@@ -204,7 +207,15 @@ async fn handle(method: &str, params: &Value, runtime: &Runtime, on_frame: &Fram
             "instructions": INSTRUCTIONS,
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_list() })),
+        "tools/list" => {
+            // Serika Pilot's tools appear while a chat with computer control on is running
+            // (the CLI agent starts, and lists tools, inside that run).
+            let mut tools = tool_list();
+            if runtime.computer.is_armed() {
+                tools.extend(crate::computer::mcp_tools());
+            }
+            Ok(json!({ "tools": tools }))
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -251,8 +262,29 @@ pub fn tool_names() -> Vec<String> {
         .collect()
 }
 
+/// Serika Pilot's tool names as Claude Code sees them. Serika asks the user itself (consent,
+/// reviews, permission modes), so Claude Code does not need to ask again.
+pub fn computer_tool_names() -> Vec<String> {
+    crate::computer::TOOL_NAMES.iter().map(|n| format!("mcp__{SERVER_NAME}__{n}")).collect()
+}
+
+/// A Serika Pilot call over MCP: the screenshot travels as MCP image content.
+async fn computer_call(runtime: &Runtime, name: &str, args: &Value) -> Value {
+    let outcome = runtime.computer.call(name, args, &runtime.approvals, None, false).await;
+    let mut content = vec![json!({"type": "text", "text": outcome.text})];
+    if let Some(shot) = &outcome.shot {
+        content.push(json!({"type": "image", "data": shot.base64(), "mimeType": "image/jpeg"}));
+    }
+    // The MCP client got the frame; the Serika loop must not attach it again.
+    let _ = runtime.computer.take_frame();
+    json!({"content": content, "isError": !outcome.ok})
+}
+
 async fn call_tool(runtime: &Runtime, on_frame: &FrameSink, name: &str, args: &Value) -> Value {
     let text_error = |message: String| json!({"content": [{"type": "text", "text": message}], "isError": true});
+    if crate::computer::is_tool(name) {
+        return computer_call(runtime, name, args).await;
+    }
     if !runtime.live_config().browser_enabled {
         return text_error("The browser is turned off in Serika's settings (Settings → Browser).".into());
     }
@@ -316,6 +348,101 @@ async fn call_tool(runtime: &Runtime, on_frame: &FrameSink, name: &str, args: &V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computer_tools_are_prefixed_for_claude_code() {
+        let names = computer_tool_names();
+        assert!(names.contains(&"mcp__serika__computer_screenshot".to_string()));
+        assert!(names.contains(&"mcp__serika__computer_confirm".to_string()));
+        assert_eq!(names.len(), crate::computer::TOOL_NAMES.len());
+    }
+
+    fn test_runtime(dir: &std::path::Path) -> Runtime {
+        let paths = crate::paths::AppPaths::under(dir.join("home")).unwrap();
+        Runtime::open_with(crate::RuntimeOptions {
+            paths,
+            config: crate::config::Config::default(),
+            secrets: Arc::new(crate::credentials::MemoryStore::new()),
+        })
+        .unwrap()
+    }
+
+    async fn post(endpoint: &Endpoint, body: Value) -> Value {
+        reqwest::Client::new()
+            .post(&endpoint.url)
+            .header("Authorization", format!("Bearer {}", endpoint.token))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    /// Pilot's tools are listed only while a chat with computer control on runs, and a call
+    /// without consent asks first (here it is refused, since nobody answers).
+    #[tokio::test]
+    async fn pilot_tools_appear_only_while_armed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(test_runtime(dir.path()));
+        let endpoint = start(runtime.clone(), Arc::new(|_| {})).await.unwrap();
+        let list = |v: &Value| -> Vec<String> {
+            v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        let off = post(&endpoint, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+        assert!(!list(&off).contains(&"computer_click".to_string()));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _guard = runtime.computer.arm(crate::PermissionMode::Standard, cancel.clone(), "mcp").unwrap();
+        let on = post(&endpoint, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
+        assert!(list(&on).contains(&"computer_click".to_string()));
+        assert!(list(&on).contains(&"overlay_show".to_string()));
+        // The consent prompt goes to the app; ending the run answers it with a no.
+        let approvals = runtime.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            approvals.approvals.deny_all();
+        });
+        let call = post(&endpoint, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "computer_screenshot", "arguments": {}}})).await;
+        assert_eq!(call["result"]["isError"], true);
+        // Machines without a usable screen (CI) refuse before asking.
+        if crate::computer::platform_report()["issues"].as_array().map(|i| i.is_empty()).unwrap_or(true) && cfg!(windows) {
+            assert!(call["result"]["content"][0]["text"].as_str().unwrap().contains("did not allow"));
+        }
+    }
+
+    /// Live: a Claude Code / Codex style client takes a screenshot over MCP and gets MCP image
+    /// content. Captures in memory only.
+    /// `cargo test -p serika-runtime --lib live_mcp -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_mcp_screenshot_returns_image_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(test_runtime(dir.path()));
+        let endpoint = start(runtime.clone(), Arc::new(|_| {})).await.unwrap();
+        let _guard = runtime
+            .computer
+            .arm(crate::PermissionMode::ReadOnly, tokio_util::sync::CancellationToken::new(), "mcp live")
+            .unwrap();
+        runtime.computer.grant_for_test(None);
+        let call = post(&endpoint, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "computer_screenshot", "arguments": {}}})).await;
+        let content = call["result"]["content"].as_array().unwrap();
+        println!("text: {}", content[0]["text"]);
+        assert_eq!(call["result"]["isError"], false);
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/jpeg");
+        let data = content[1]["data"].as_str().unwrap();
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data).unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
+        println!("image: {} KB JPEG", bytes.len() / 1024);
+        // Read-only: looking works, acting is refused.
+        let click = post(&endpoint, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "computer_click", "arguments": {"x": 10, "y": 10}}})).await;
+        assert_eq!(click["result"]["isError"], true);
+        println!("read-only click: {}", click["result"]["content"][0]["text"]);
+    }
 
     #[test]
     fn lists_prefixed_browser_tools() {

@@ -254,6 +254,9 @@ ApplicationWindow {
         onActivated: ipc.undo()
     }
 
+    // Serika Pilot: the overlay over the controlled screen and the floating control pill.
+    PilotLayer { host: win }
+
     TitleBar {
         z: 100
         visible: !win.nativeFrame

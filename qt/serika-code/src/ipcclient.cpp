@@ -275,6 +275,13 @@ void IpcClient::handleLine(const QByteArray &line) {
     } else if (tag == QLatin1String("suggest") || tag == QLatin1String("createFolder") || tag.startsWith(QLatin1String("clone#"))) {
         handlePickerAnswer(tag, obj);
         return;
+    } else if (tag.startsWith(QLatin1String("pilot:"))) {
+        emit pilotEvent({{QStringLiteral("kind"), QStringLiteral("reply")},
+                         {QStringLiteral("method"), tag.mid(6)},
+                         {QStringLiteral("ok"), obj.value(QStringLiteral("ok")).toBool()},
+                         {QStringLiteral("error"), obj.value(QStringLiteral("error")).toString()},
+                         {QStringLiteral("result"), obj.value(QStringLiteral("result")).toObject().toVariantMap()}});
+        return;
     }
     if (!obj.value(QStringLiteral("ok")).toBool()) {
         const QString error = obj.value(QStringLiteral("error")).toString();
@@ -781,6 +788,11 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
         emit liveChatsChanged();
         return;
     }
+    // Serika Pilot draws from these (pilot.cpp): state, rings, annotations, approvals.
+    if (event == QLatin1String("pilot")) {
+        emit pilotEvent(obj.toVariantMap());
+        return;
+    }
     // Fresh lists that arrive after a quick answer from the saved ones.
     if (event == QLatin1String("models")) {
         if (!m_demo)
@@ -1241,6 +1253,17 @@ void IpcClient::setPlanMode(bool on) {
     emit planModeChanged();
 }
 
+void IpcClient::setPilotMode(bool on) {
+    if (m_pilotMode == on)
+        return;
+    m_pilotMode = on;
+    emit pilotModeChanged();
+}
+
+void IpcClient::pilotCall(const QString &method, const QVariantMap &params) {
+    request(method, QJsonObject::fromVariantMap(params), QStringLiteral("pilot:") + method);
+}
+
 void IpcClient::login(const QString &email, const QString &password, const QString &twoFactor) {
     request(QStringLiteral("auth.login"),
             {{QStringLiteral("email"), email}, {QStringLiteral("password"), password}, {QStringLiteral("twoFactor"), twoFactor}},
@@ -1357,6 +1380,8 @@ void IpcClient::startSend(const QString &trimmed, const QVariantList &files) {
                        {QStringLiteral("permission"), permissionMode()}};
     if (m_planMode)
         params.insert(QStringLiteral("mode"), QStringLiteral("plan"));
+    if (m_pilotMode)
+        params.insert(QStringLiteral("computer"), true);
     if (!files.isEmpty()) {
         QJsonArray list;
         for (const QVariant &item : files)
@@ -1494,7 +1519,7 @@ void IpcClient::finishRun(const QString &runId) {
 
 QVariantMap IpcClient::liveChats() const {
     // session id -> "running", "waiting" (for an approval) or "done" (finished while away)
-    QVariantMap out;
+    QVariantMap out = m_demoLive;
     for (const QString &id : m_unread)
         out.insert(id, QStringLiteral("done"));
     for (const LiveRun &run : m_runs) {
@@ -2138,9 +2163,63 @@ void IpcClient::moveSession(const QString &id, const QString &project) {
 }
 
 void IpcClient::pinProject(const QString &path, bool pinned) {
+    // Shown at once; the agent's list follows.
+    const QString key = QDir::cleanPath(QString(path).replace(QLatin1Char('\\'), QLatin1Char('/'))).toLower();
+    for (int i = 0; i < m_projects.size(); ++i) {
+        QVariantMap row = m_projects[i].toMap();
+        if (QDir::cleanPath(row.value(QStringLiteral("path")).toString().replace(QLatin1Char('\\'), QLatin1Char('/'))).toLower() != key)
+            continue;
+        row.insert(QStringLiteral("pinned"), pinned);
+        row.insert(QStringLiteral("pinnedAt"), pinned ? QVariant(QDateTime::currentSecsSinceEpoch()) : QVariant());
+        m_projects[i] = row;
+        emit projectsChanged();
+        break;
+    }
     if (m_demo)
         return;
     request(QStringLiteral("projects.pin"), {{QStringLiteral("path"), path}, {QStringLiteral("pinned"), pinned}}, QStringLiteral("projects"));
+}
+
+// An empty `paths` forgets the hand-made order (the sidebar sorts folders again).
+void IpcClient::reorderProjects(const QStringList &paths, const QStringList &pinned) {
+    const auto keyOf = [](const QString &path) {
+        return QDir::cleanPath(QString(path).replace(QLatin1Char('\\'), QLatin1Char('/'))).toLower();
+    };
+    QSet<QString> pinnedKeys;
+    for (const QString &path : pinned)
+        pinnedKeys.insert(keyOf(path));
+    // Rearrange the list we have now, so the folder stays where it was dropped while the agent
+    // saves it (no jump back and forth).
+    QHash<QString, int> rank;
+    for (int i = 0; i < paths.size(); ++i)
+        rank.insert(keyOf(paths[i]), i + 1);
+    QVariantList placed;
+    QVariantList rest;
+    for (const QVariant &item : std::as_const(m_projects)) {
+        QVariantMap row = item.toMap();
+        const QString key = keyOf(row.value(QStringLiteral("path")).toString());
+        if (!rank.contains(key)) {
+            row.insert(QStringLiteral("order"), QVariant());   // left out: loses its place, like the agent does
+            rest.append(row);
+            continue;
+        }
+        row.insert(QStringLiteral("order"), rank.value(key));
+        const bool pin = pinnedKeys.contains(key);
+        if (pin != row.value(QStringLiteral("pinned")).toBool()) {
+            row.insert(QStringLiteral("pinned"), pin);
+            row.insert(QStringLiteral("pinnedAt"), pin ? QVariant(QDateTime::currentSecsSinceEpoch()) : QVariant());
+        }
+        placed.append(row);
+    }
+    std::stable_sort(placed.begin(), placed.end(), [](const QVariant &a, const QVariant &b) {
+        return a.toMap().value(QStringLiteral("order")).toInt() < b.toMap().value(QStringLiteral("order")).toInt();
+    });
+    m_projects = placed + rest;
+    emit projectsChanged();
+    if (m_demo)
+        return;
+    request(QStringLiteral("projects.reorder"), {{QStringLiteral("paths"), QJsonArray::fromStringList(paths)}, {QStringLiteral("pinned"), QJsonArray::fromStringList(pinned)}},
+            QStringLiteral("projects"));
 }
 
 void IpcClient::renameProject(const QString &path, const QString &name) {
@@ -2871,6 +2950,41 @@ void IpcClient::loadDemo() {
                   QVariantMap{{QStringLiteral("path"), s("C:/Code/storefront")}, {QStringLiteral("name"), s("storefront")}, {QStringLiteral("lastUsed"), now - 86400 * 3}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 2}, {QStringLiteral("current"), false}},
                   QVariantMap{{QStringLiteral("path"), s("C:/Code/pomodoro")}, {QStringLiteral("name"), s("pomodoro")}, {QStringLiteral("lastUsed"), now - 86400 * 12}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 1}, {QStringLiteral("current"), false}},
                   QVariantMap{{QStringLiteral("path"), s("C:/Code/old-prototype")}, {QStringLiteral("name"), s("old-prototype")}, {QStringLiteral("lastUsed"), now - 86400 * 60}, {QStringLiteral("exists"), false}, {QStringLiteral("sessionCount"), 0}, {QStringLiteral("current"), false}}};
+    // SERIKA_DEMO_SIDEBAR=1: a fuller sidebar (a pinned folder, more folders and chats, chats
+    // running and waiting) for screenshots of it.
+    if (qEnvironmentVariableIntValue("SERIKA_DEMO_SIDEBAR") == 1) {
+        const auto add = [&](const char *id, const char *title, qint64 ago, const char *project) {
+            m_sessions.append(session(id, title, ago, project));
+        };
+        add("h", "Paginate the orders endpoint", 3600 * 26, "C:/Code/acme-api");
+        add("i", "Retry webhooks with backoff", 86400 * 4, "C:/Code/acme-api");
+        add("j", "Explain the auth middleware", 86400 * 6, "C:/Code/acme-api");
+        add("k", "Write the migration for invoices table and backfill the totals column safely", 86400 * 8, "C:/Code/acme-api");
+        add("l", "Dark mode for the product page", 900, "C:/Code/storefront");
+        add("m", "Fix the broken image carousel on Safari", 3600 * 3, "C:/Code/storefront");
+        add("n", "Terraform: split the staging state", 3600 * 7, "C:/Code/infra");
+        add("o", "Upgrade Docusaurus to v4", 86400 * 2, "C:/Code/docs-site");
+        for (int i = m_sessions.size() - 8; i < m_sessions.size(); ++i) {
+            QVariantMap map = m_sessions[i].toMap();
+            map.insert(QStringLiteral("seenAt"), now);
+            m_sessions[i] = map;
+        }
+        patch(m_sessions.size() - 7, "seenAt", now - 86400 * 9);   // unread
+        m_demoLive.insert(QStringLiteral("l"), QStringLiteral("running"));
+        m_demoLive.insert(QStringLiteral("n"), QStringLiteral("waiting"));
+        const auto folder = [now](const char *path, const char *name, qint64 ago, bool pinned) {
+            return QVariantMap{{QStringLiteral("path"), s(path)}, {QStringLiteral("name"), s(name)}, {QStringLiteral("lastUsed"), now - ago},
+                               {QStringLiteral("exists"), true}, {QStringLiteral("current"), false}, {QStringLiteral("pinned"), pinned},
+                               {QStringLiteral("pinnedAt"), pinned ? QVariant(now - 86400) : QVariant()}};
+        };
+        QVariantMap storefront = m_projects[1].toMap();
+        storefront.insert(QStringLiteral("pinned"), true);
+        storefront.insert(QStringLiteral("pinnedAt"), now - 86400 * 2);
+        m_projects = {storefront, m_projects[0], folder("C:/Code/infra", "infra", 3600 * 7, false),
+                      folder("C:/Code/docs-site", "docs-site", 86400 * 2, false), m_projects[2], m_projects[3]};
+        emit sessionsChanged();
+        emit liveChatsChanged();
+    }
     emit projectsChanged();
     m_projectName = QStringLiteral("acme-api");
     m_projectPath = s("C:/Code/acme-api");

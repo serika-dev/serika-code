@@ -144,6 +144,42 @@ Rectangle {
             }
         }
 
+        // Serika Pilot is on for this chat; what the computer still needs (macOS permissions,
+        // Wayland) is said before the message goes out.
+        RowLayout {
+            visible: ipc.pilotMode
+            Layout.fillWidth: true
+            Layout.topMargin: 4
+            spacing: 8
+            Icon {
+                name: pilot.issues.length > 0 ? "alert-circle" : "monitor"
+                size: 14
+                color: pilot.issues.length > 0 ? Theme.warning : Theme.accentSecondary
+            }
+            Text {
+                Layout.fillWidth: true
+                text: pilot.issues.length > 0
+                      ? (pilot.issues[0].text + ". " + pilot.issues[0].fix)
+                      : Format.tr(composer.dict, "PilotOnHint", "Serika Pilot can control this computer in this chat. It asks first; Esc Esc stops it.")
+                elide: Text.ElideRight
+                color: pilot.issues.length > 0 ? Theme.warning : Theme.textDim
+                font.family: Theme.sans
+                font.pixelSize: 12
+            }
+            Text {
+                visible: pilot.issues.length > 0 && (pilot.issues[0].url || "").length > 0
+                text: Format.tr(composer.dict, "PilotOpenSettings", "Open Settings")
+                color: Theme.accentSecondary
+                font.family: Theme.sans
+                font.pixelSize: 12
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: { pilot.requestPermissions(); pilot.openUrl(pilot.issues[0].url) }
+                }
+            }
+        }
+
         // Messages waiting for the current reply to finish
         ColumnLayout {
             visible: ipc.queue.length > 0
@@ -437,6 +473,18 @@ Rectangle {
                 icon: "globe"
                 label: Format.tr(composer.dict, "Browser", "Browser")
                 onClicked: composer.browserRequested()
+            }
+            // Serika Pilot: let this chat see the screen and use the mouse and keyboard.
+            Pill {
+                iconOnly: composer.tight
+                icon: "monitor"
+                label: Format.tr(composer.dict, "ControlComputer", "Control computer")
+                active: ipc.pilotMode
+                onClicked: ipc.pilotMode = !ipc.pilotMode
+                ToolTip.visible: pilotHover.hovered
+                ToolTip.delay: 600
+                ToolTip.text: Format.tr(composer.dict, "ControlComputerHelp", "Serika Pilot sees your screen and uses the mouse and keyboard for this chat. It asks first. Ctrl+Shift+P")
+                HoverHandler { id: pilotHover }
             }
 
             Item { Layout.fillWidth: true }

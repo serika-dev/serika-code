@@ -1068,10 +1068,12 @@ impl Runtime {
     /// One tiny Claude request to read the subscription windows. It costs a few tokens.
     /// An `--mcp-config` file for Claude Code: Serika's browser endpoint and servers the user
     /// added in Serika. None when there is nothing to add.
-    fn claude_mcp_config(&self, project: &Path, config: &Config) -> Option<PathBuf> {
+    fn claude_mcp_config(&self, project: &Path, config: &Config, computer: bool) -> Option<PathBuf> {
         let mut servers = serde_json::Map::new();
         let own = self.own_mcp.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(endpoint) = own.filter(|_| config.browser_enabled) {
+        // Serika's own server carries the browser and, for a chat with computer control on,
+        // Serika Pilot.
+        if let Some(endpoint) = own.filter(|_| config.browser_enabled || computer) {
             servers.insert(
                 crate::mcp_server::SERVER_NAME.into(),
                 serde_json::json!({"type": "http", "url": endpoint.url, "headers": {"Authorization": format!("Bearer {}", endpoint.token)}}),
@@ -1255,15 +1257,22 @@ impl Runtime {
                 }
                 // Serika's browser (and servers added in Serika) as MCP servers. Claude Code reads
                 // its own MCP setup itself.
-                if let Some(file) = self.claude_mcp_config(project, &config) {
+                if let Some(file) = self.claude_mcp_config(project, &config, request.computer) {
                     command.arg("--mcp-config").arg(file);
-                    let allowed: Vec<String> = crate::mcp_server::tool_names()
+                    let mut allowed: Vec<String> = crate::mcp_server::tool_names()
                         .into_iter()
                         .filter(|n| {
                             let acting = n.ends_with("_click") || n.ends_with("_type") || n.ends_with("_press");
                             !acting || matches!(permission, PermissionMode::Standard | PermissionMode::Full)
                         })
                         .collect();
+                    // Serika Pilot asks the user itself (consent, reviews, the permission mode),
+                    // so Claude Code may call its tools without a second prompt.
+                    if request.computer {
+                        allowed.extend(crate::mcp_server::computer_tool_names());
+                        // Pilot's consent and reviews wait for the user; give them time.
+                        command.env("MCP_TOOL_TIMEOUT", "900000");
+                    }
                     if !allowed.is_empty() {
                         command.arg("--allowedTools").arg(allowed.join(","));
                     }
@@ -1292,11 +1301,16 @@ impl Runtime {
                 if let Some(effort) = &effort {
                     command.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
                 }
-                // Serika's browser as an MCP server; the token travels in an environment variable.
+                // Serika's browser (and Serika Pilot, when computer control is on) as an MCP
+                // server; the token travels in an environment variable.
                 let own = self.own_mcp.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Some(endpoint) = own.filter(|_| config.browser_enabled) {
+                if let Some(endpoint) = own.filter(|_| config.browser_enabled || request.computer) {
                     command.arg("-c").arg(format!("mcp_servers.serika.url=\"{}\"", endpoint.url));
                     command.arg("-c").arg("mcp_servers.serika.bearer_token_env_var=\"SERIKA_MCP_TOKEN\"");
+                    if request.computer {
+                        // Pilot's consent and reviews wait for the user; give them time.
+                        command.arg("-c").arg("mcp_servers.serika.tool_timeout_sec=900");
+                    }
                     command.env("SERIKA_MCP_TOKEN", &endpoint.token);
                 }
                 for image in attachments

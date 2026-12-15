@@ -28,6 +28,8 @@ pub struct Runtime {
     pub own_mcp: std::sync::Mutex<Option<crate::mcp_server::Endpoint>>,
     /// Connections to the user's MCP servers, opened on first use.
     pub mcp: crate::mcp_hub::McpHub,
+    /// Serika Pilot: screen capture and mouse/keyboard control, armed per chat.
+    pub computer: crate::computer::ComputerHost,
 }
 
 impl Runtime {
@@ -66,6 +68,7 @@ impl Runtime {
             browser,
             own_mcp: std::sync::Mutex::new(None),
             mcp: crate::mcp_hub::McpHub::default(),
+            computer: crate::computer::ComputerHost::new(),
         })
     }
 

@@ -24,6 +24,8 @@ pub struct TaskRequest {
     pub cancel: CancellationToken,
     /// Files and images staged by `attachments::stage`.
     pub attachments: Vec<crate::attachments::Attachment>,
+    /// Serika Pilot: the user turned on computer control for this chat.
+    pub computer: bool,
 }
 
 pub struct TaskOutcome {
@@ -54,6 +56,13 @@ impl Runtime {
         let mut exclusions = self.config.context_exclusions.clone();
         exclusions.extend(project_settings.extra_exclusions);
         let model = self.resolve_model(request.model.as_deref()).await?;
+        // Serika Pilot belongs to this run while it lasts, whichever model drives it; the
+        // first action still asks the user. Read-only runs may only look and point.
+        let _pilot = if request.computer {
+            Some(self.computer.arm(permission, request.cancel.clone(), &request.prompt).map_err(Error::msg)?)
+        } else {
+            None
+        };
         // Claude Code and Codex run their own tool loop on the user's subscription login.
         if let Some(agent) = crate::agents::CliAgent::from_model(&model) {
             return self
@@ -102,6 +111,7 @@ impl Runtime {
             crate::project::instructions_prompt(&project),
             crate::skills::instructions(&skills),
             crate::mcp_hub::instructions(&mcp_tools),
+            if request.computer { crate::computer::instructions().to_string() } else { String::new() },
         ]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -117,6 +127,7 @@ impl Runtime {
             skills.iter().any(|skill| skill.enabled),
         )
         .into_iter()
+        .chain(if request.computer { crate::computer::native_schemas() } else { Vec::new() })
         .chain(mcp_tools.iter().map(|tool| {
             serde_json::json!({"type": "function", "function": {
                 "name": tool.full_name(),
@@ -137,6 +148,9 @@ impl Runtime {
         // The last round's reply was cut off and this round picks it up mid-sentence.
         // The UI then joins the two without the blank line it puts between rounds.
         let mut continuing = false;
+        // Serika Pilot: the latest screenshot (uploaded image URL) rides on the next request
+        // only. Older screenshots are not sent again, and none are stored in the session.
+        let mut screen_images: Vec<String> = Vec::new();
 
         for round in 1..=max_rounds {
             if request.cancel.is_cancelled() {
@@ -159,8 +173,9 @@ impl Runtime {
                 if is_child { String::new() } else { format!("\n\n{}", crate::subagents::instructions()) },
                 if extras.is_empty() { String::new() } else { format!("\n\n{extras}") }
             );
-            let (history, message, message_images) =
+            let (history, message, mut message_images) =
                 pack_history(&stored, &instructions, self.config.max_context_chars);
+            message_images.extend(screen_images.iter().cloned());
             let (reply, streamed_reasoning, truncated, native_calls) = match self
                 .complete(
                     &project,
@@ -347,7 +362,9 @@ impl Runtime {
                 browser_enabled: self.config.browser_enabled,
                 skills: &skills,
                 mcp: &self.mcp,
+                computer: request.computer.then_some(&self.computer),
             };
+            screen_images.clear();
             let mut packed = String::from("Tool results:\n");
             // Sub-agents of this reply start together, then their reports join the results in order.
             let delegated: Vec<protocol::ToolCall> = calls.iter().filter(|c| c.name == "delegate_task").cloned().collect();
@@ -431,6 +448,18 @@ impl Runtime {
                     }
                 }
                 packed.push_str(&format_result(&call.name, &outcome));
+                }
+            }
+            // The screen as the last Pilot action left it goes to the model as an image.
+            if request.computer {
+                if let Some(shot) = self.computer.take_frame() {
+                    emit(&request.events, AgentEvent::Status("Sending the screen to the model".into()));
+                    match self.upload_frame(&shot).await {
+                        Ok(url) => screen_images.push(url),
+                        Err(err) => packed.push_str(&format!(
+                            "(The screenshot could not be sent to you: {err}. Describe what you need or stop.)\n"
+                        )),
+                    }
                 }
             }
             self.sessions.append_message(&session_id, "user", &packed)?;
@@ -801,6 +830,21 @@ impl Runtime {
         Ok(())
     }
 
+    /// Upload a Serika Pilot screenshot from memory so a Serika model can see it.
+    async fn upload_frame(&self, shot: &crate::computer::Shot) -> Result<String> {
+        let Some(mut session) = self.secrets.load()? else {
+            return Err(Error::msg("sign in to Serika so its models can see the screen"));
+        };
+        match self.client.upload_image_bytes(&session.token, "screen.jpg", shot.jpeg.clone()).await {
+            Err(Error::Auth(_)) => {
+                session = refresh_session(&self.client, session).await?;
+                self.secrets.save(&session)?;
+                self.client.upload_image_bytes(&session.token, "screen.jpg", shot.jpeg.clone()).await
+            }
+            other => other,
+        }
+    }
+
     async fn refresh_usage(&self, events: &EventSender) {
         let Ok(Some(session)) = self.secrets.load() else {
             return;
@@ -1076,6 +1120,7 @@ mod tests {
                 events: tx,
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
+                computer: false,
             })
             .await
             .unwrap();
@@ -1102,6 +1147,7 @@ mod tests {
                 events: tx2,
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
+                computer: false,
             })
             .await
             .unwrap();
@@ -1172,6 +1218,7 @@ mod tests {
                 events: tx,
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
+                computer: false,
             })
             .await
             .err()
@@ -1181,6 +1228,113 @@ mod tests {
         let saved = secrets.load().unwrap().unwrap();
         assert_eq!(saved.token, "fresh-token");
         assert_eq!(saved.refresh_token, "fresh-refresh");
+    }
+
+    /// Live (captures the screen in memory, never clicks): a Serika model calls
+    /// computer_screenshot, the user allows Pilot, the frame is uploaded from memory, and the next
+    /// model request carries it as an image attachment.
+    /// `cargo test -p serika-runtime --lib live_serika_model -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_serika_model_sees_the_screen() {
+        let chats = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let uploads = Arc::new(AtomicUsize::new(0));
+        let (seen, uploaded) = (chats.clone(), uploads.clone());
+        let (base, _task) = crate::testsupport::spawn(move |request| {
+            if request.path.ends_with("/api/chat/usage") {
+                return crate::testsupport::Response { status: 200, content_type: "application/json", body: "{}".into() };
+            }
+            if request.path.ends_with("/api/chat/attachments") {
+                uploaded.fetch_add(1, Ordering::SeqCst);
+                assert!(request.body.contains("screen.jpg"));
+                return crate::testsupport::Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: r#"{"url":"https://cdn.example/screen-1.jpg"}"#.into(),
+                };
+            }
+            let n = {
+                let mut list = seen.lock().unwrap();
+                list.push(request.body.clone());
+                list.len()
+            };
+            let content = if n == 1 {
+                "<tool name=\"computer_screenshot\">\n</tool>"
+            } else {
+                "I can see your screen."
+            };
+            crate::testsupport::Response {
+                status: 200,
+                content_type: "text/event-stream",
+                body: format!("data: {{\"content\":{}}}\n\ndata: [DONE]\n\n", serde_json::to_string(content).unwrap()),
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(dir.path().join("home")).unwrap();
+        let mut config = crate::config::Config::default();
+        config.api_base_url = base.clone();
+        config.accounts_base_url = base;
+        config.model = Some("google/gemini-3-flash".into());
+        let secrets = Arc::new(MemoryStore::new());
+        secrets
+            .save(&StoredSession {
+                token: "t".into(),
+                refresh_token: "r".into(),
+                user_id: "u".into(),
+                username: "noa".into(),
+                email: "noa@example.com".into(),
+                is_premium: false,
+            })
+            .unwrap();
+        let runtime = Arc::new(Runtime::open_with(RuntimeOptions { paths, config, secrets }).unwrap());
+        // The user presses "Allow control" in the Pilot bar.
+        let answer = runtime.clone();
+        runtime.computer.set_listener(Arc::new(move |event: serde_json::Value| {
+            if event["kind"] == "approval" {
+                let id = event["id"].as_str().unwrap_or("").to_string();
+                let hub = answer.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    hub.approvals.resolve(&id, true);
+                });
+            }
+        }));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = runtime
+            .run_task(TaskRequest {
+                project: dir.path().to_path_buf(),
+                prompt: "What is on my screen?".into(),
+                session_id: None,
+                model: None,
+                permission: Some(PermissionMode::Standard),
+                yes: false,
+                events: tx,
+                cancel: CancellationToken::new(),
+                attachments: Vec::new(),
+                computer: true,
+            })
+            .await
+            .unwrap();
+        assert!(outcome.finished, "{}", outcome.summary);
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        let bodies = chats.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        // Pilot's tools and instructions were offered, and the screenshot rode on the next request.
+        let tools: Vec<String> = first["clientTools"].as_array().unwrap().iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
+        assert!(tools.contains(&"computer_click".to_string()));
+        assert!(first["conversationHistory"][0]["content"].as_str().unwrap().contains("Serika Pilot"));
+        assert_eq!(second["attachments"][0]["url"], "https://cdn.example/screen-1.jpg");
+        assert!(second["message"].as_str().unwrap().contains("screenshot is attached"));
+        println!("tool results message: {}", second["message"]);
+        // Nothing of the screen is stored in the session.
+        let stored = runtime.sessions.messages(&outcome.session_id).unwrap();
+        assert!(stored.iter().all(|m| m.attachments.is_none()));
+        // The run ended, so Pilot let go of the computer.
+        assert!(!runtime.computer.is_armed());
     }
 
     #[test]
@@ -1259,6 +1413,7 @@ mod tests {
                 events: tx,
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
+                computer: false,
             })
             .await
             .unwrap();

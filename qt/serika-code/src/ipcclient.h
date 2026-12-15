@@ -116,6 +116,8 @@ class IpcClient : public QObject {
     Q_PROPERTY(QVariantMap searchHits READ searchHits NOTIFY searchChanged)
     Q_PROPERTY(QVariantMap approval READ approval NOTIFY approvalChanged)
     Q_PROPERTY(bool planMode READ planMode WRITE setPlanMode NOTIFY planModeChanged)
+    // Serika Pilot (computer control) for the next message of this chat.
+    Q_PROPERTY(bool pilotMode READ pilotMode WRITE setPilotMode NOTIFY pilotModeChanged)
     Q_PROPERTY(QString bridgeError READ bridgeError NOTIFY bridgeErrorChanged)
     // Start-up, for the splash: "bridge", "account", "models", "projects", "sessions", "ready".
     Q_PROPERTY(QString startupStage READ startupStage NOTIFY startupChanged)
@@ -211,6 +213,8 @@ public:
     QString notice() const { return m_notice; }
     QVariantMap approval() const { return m_approval; }
     bool planMode() const { return m_planMode; }
+    bool pilotMode() const { return m_pilotMode; }
+    void setPilotMode(bool on);
     QString bridgeError() const { return m_bridgeError; }
     QString startupStage() const { return m_startupStage; }
     double startupProgress() const;
@@ -266,6 +270,8 @@ public:
     Q_INVOKABLE void moveSession(const QString &id, const QString &project);
     Q_INVOKABLE void pinProject(const QString &path, bool pinned = true);
     Q_INVOKABLE void renameProject(const QString &path, const QString &name);
+    // The sidebar's folders in a new order (top first); `pinned` are the ones pinned afterwards.
+    Q_INVOKABLE void reorderProjects(const QStringList &paths, const QStringList &pinned);
     QString undoText() const { return m_undoText; }
     QVariantMap searchHits() const { return m_searchHits; }
     Q_INVOKABLE void chooseModel(const QString &id);
@@ -285,6 +291,9 @@ public:
     Q_INVOKABLE void probeClaudeUsage();
     Q_INVOKABLE void checkUpdates();
     Q_INVOKABLE void resolveApproval(bool allow);
+    // Serika Pilot's requests (pilot.stop, pilot.speed, approval.resolve, …). The answer comes
+    // back as pilotEvent {kind: "reply", method, ok, result}.
+    Q_INVOKABLE void pilotCall(const QString &method, const QVariantMap &params = {});
     Q_INVOKABLE void stopChat(const QString &sessionId);
     // Git panel
     Q_INVOKABLE void gitRefresh();
@@ -418,6 +427,8 @@ signals:
     void noticeChanged();
     void approvalChanged();
     void planModeChanged();
+    void pilotModeChanged();
+    void pilotEvent(const QVariantMap &event);
     void bridgeErrorChanged();
     void startupChanged();
     void suggestionsChanged();
@@ -516,6 +527,7 @@ private:
     int m_nextId = 1;
     QHash<int, QString> m_tags;
     bool m_demo = false;
+    QVariantMap m_demoLive;           // sample data: chats shown as running or waiting
 
     bool m_signedIn = false;
     bool m_accountLoaded = false;
@@ -616,6 +628,7 @@ private:
     bool m_running = false;
     bool m_stopping = false;
     bool m_planMode = false;
+    bool m_pilotMode = false;
     int m_roundsSeen = 0;
     QString m_status, m_notice;
     QVariantMap m_approval;

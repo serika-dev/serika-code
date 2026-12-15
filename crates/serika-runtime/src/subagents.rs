@@ -143,6 +143,8 @@ impl Runtime {
             events: tx,
             cancel: request.cancel.child_token(),
             attachments: Vec::new(),
+            // Sub-agents never control the computer; only the chat the user turned it on for.
+            computer: false,
         };
 
         // Forward the child's progress while it runs.
@@ -203,6 +205,7 @@ impl Runtime {
                 events: tx,
                 cancel: request.cancel.child_token(),
                 attachments: Vec::new(),
+                computer: false,
             };
             let drain = async { while rx.recv().await.is_some() {} };
             let (second, ()) = tokio::join!(Box::pin(self.run_task(again)), drain);

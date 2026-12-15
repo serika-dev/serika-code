@@ -1,4 +1,5 @@
 #include "ipcclient.h"
+#include "pilot.h"
 #include "windowchrome.h"
 
 #include <QBuffer>
@@ -290,10 +291,12 @@ int main(int argc, char *argv[]) {
 
     const bool demo = parser.isSet(QStringLiteral("demo"));
     IpcClient ipc(demo);
+    PilotController pilot(&ipc);
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("browser"), ipc.browserFrames());
     engine.addImageProvider(QStringLiteral("icon"), new IconProvider);
     engine.rootContext()->setContextProperty(QStringLiteral("ipc"), &ipc);
+    engine.rootContext()->setContextProperty(QStringLiteral("pilot"), &pilot);
     engine.rootContext()->setContextProperty(QStringLiteral("startPage"), parser.value(QStringLiteral("page")));
     engine.rootContext()->setContextProperty(QStringLiteral("startPopup"), parser.value(QStringLiteral("popup")));
     engine.rootContext()->setContextProperty(QStringLiteral("forcedTheme"), parser.value(QStringLiteral("theme")));

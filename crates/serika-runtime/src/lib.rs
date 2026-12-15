@@ -11,6 +11,7 @@ pub mod app;
 pub mod attachments;
 pub mod browser;
 pub mod client;
+pub mod computer;
 pub mod config;
 pub mod context;
 pub mod credentials;

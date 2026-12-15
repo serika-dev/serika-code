@@ -244,15 +244,164 @@ QtObject {
         return !q || (s.title || "").toLowerCase().indexOf(q) >= 0 || (hits && hits[s.id] !== undefined)
     }
 
-    function projectRows(projects, sessions, query, collapsed, expanded, limit, live, sort, runningFirst, hits) {
+    // ---- Sidebar filters (the chips under the search) ----
+
+    // A reply came in since you last had it open. Settled threads and new chats do not count.
+    function isUnread(s) {
+        return !s.draft && !s.settledAt && (s.updatedAt || 0) > (s.seenAt || 0) + 1
+    }
+    function isRunning(s, live) {
+        return live[s.id] === "running" || live[s.id] === "waiting"
+    }
+    // "all", "unread", "running" or "pinned". `keepId` (the chat you have open) always passes, so
+    // opening an unread chat does not pull it out from under you.
+    function passesFilter(s, filter, live, keepId) {
+        if (!filter || filter === "all") return true
+        if (keepId && s.id === keepId) return true
+        if (filter === "unread") return isUnread(s)
+        if (filter === "running") return isRunning(s, live || {})
+        if (filter === "pinned") return !!s.pinnedAt
+        return true
+    }
+    function filterCounts(sessions, live) {
         live = live || {}
+        var out = { all: 0, unread: 0, running: 0, pinned: 0 }
+        var list = sessions || []
+        for (var i = 0; i < list.length; ++i) {
+            var s = list[i]
+            if (s.draft) continue
+            out.all++
+            if (isUnread(s)) out.unread++
+            if (isRunning(s, live)) out.running++
+            if (s.pinnedAt) out.pinned++
+        }
+        return out
+    }
+
+    // ---- Sidebar: folder order ----
+
+    function hasOrder(p) { return p.order !== undefined && p.order !== null && p.order > 0 }
+
+    // Where a folder sits: pinned ones form a group on top. In each group the folders you never
+    // placed by hand come first (a new folder shows on top; pinned ones in pin order, then the
+    // one you are in, then by `sort`), then the ones you placed, by their rank. The agent sorts
+    // its list the same way. `a`, `b`: { p: project, latest, created }.
+    function folderCompare(a, b, sort) {
+        if (!!a.p.pinned !== !!b.p.pinned) return a.p.pinned ? -1 : 1
+        var ha = hasOrder(a.p), hb = hasOrder(b.p)
+        if (ha !== hb) return ha ? 1 : -1
+        if (ha && a.p.order !== b.p.order) return a.p.order - b.p.order
+        if (a.p.pinned && (a.p.pinnedAt || 0) !== (b.p.pinnedAt || 0)) return (a.p.pinnedAt || 0) - (b.p.pinnedAt || 0)
+        if (!!a.p.current !== !!b.p.current) return a.p.current ? -1 : 1
+        if (sort === "title") return (a.p.name || "").localeCompare(b.p.name || "", undefined, { sensitivity: "base" })
+        if (sort === "created") return (b.created || 0) - (a.created || 0)
+        return (b.latest || 0) - (a.latest || 0)
+    }
+
+    // Dragging a folder: where it lands. `folders` is the live order, [{ path, pinned }], the
+    // dragged one included. `y` is the centre of the dragged row in list coordinates, with the
+    // list laid out as [Pinned section][pinned…][Folders section][the rest…] (`m`: rowH,
+    // sectionH, spacing). The slot whose placeholder centre is nearest wins; a slot inside the
+    // pinned group pins the folder, one below the Folders section unpins it.
+    // Returns { folders, index, pinned }, or null when `dragPath` is not in the list.
+    function folderDrop(folders, dragPath, y, m) {
+        var dragged = null
+        var pinned = [], rest = []
+        for (var i = 0; i < folders.length; ++i) {
+            var f = folders[i]
+            if (f.path === dragPath) dragged = f
+            else if (f.pinned) pinned.push(f)
+            else rest.push(f)
+        }
+        if (!dragged) return null
+        var spacing = m.spacing || 0
+        var pitch = m.rowH + spacing
+        var section = m.sectionH + spacing
+        var best = null
+        function consider(toPinned, k, top) {
+            var d = Math.abs(top + m.rowH / 2 - y)
+            if (best === null || d < best.d) best = { d: d, pinned: toPinned, k: k }
+        }
+        for (var k = 0; k <= pinned.length; ++k) consider(true, k, section + k * pitch)
+        var base = section + pinned.length * pitch + section
+        for (var j = 0; j <= rest.length; ++j) consider(false, j, base + j * pitch)
+        var moved = {}
+        for (var key in dragged) moved[key] = dragged[key]
+        moved.pinned = best.pinned
+        if (best.pinned) pinned.splice(best.k, 0, moved)
+        else rest.splice(best.k, 0, moved)
+        return { folders: pinned.concat(rest), index: best.pinned ? best.k : pinned.length + best.k, pinned: best.pinned }
+    }
+
+    // Top of a folder's row in the drag layout above (relative to the first row), or -1.
+    function folderSlotTop(folders, path, m) {
+        var spacing = m.spacing || 0
+        var pitch = m.rowH + spacing
+        var section = m.sectionH + spacing
+        var pinned = 0, rest = 0
+        for (var i = 0; i < folders.length; ++i) {
+            var f = folders[i]
+            if (f.path === path)
+                return f.pinned ? section + pinned * pitch : section + countPinned(folders) * pitch + section + rest * pitch
+            if (f.pinned) pinned++
+            else rest++
+        }
+        return -1
+    }
+    function countPinned(folders) {
+        var n = 0
+        for (var i = 0; i < folders.length; ++i) if (folders[i].pinned) n++
+        return n
+    }
+
+    // Move up / Move down (menu, Ctrl+↑/↓): one step within the folder's group (pinned or not).
+    // Returns the new order, or null when it is already at that end of its group.
+    function folderStep(folders, path, delta) {
+        var i = -1
+        for (var n = 0; n < folders.length; ++n) if (folders[n].path === path) { i = n; break }
+        var j = i + delta
+        if (i < 0 || j < 0 || j >= folders.length || !!folders[j].pinned !== !!folders[i].pinned) return null
+        var out = folders.slice()
+        out[i] = folders[j]
+        out[j] = folders[i]
+        return out
+    }
+    // Same order? (paths and pinned state)
+    function sameFolders(a, b) {
+        if (!a || !b || a.length !== b.length) return false
+        for (var i = 0; i < a.length; ++i)
+            if (a[i].path !== b[i].path || !!a[i].pinned !== !!b[i].pinned) return false
+        return true
+    }
+
+    // Keyboard: the next row the cursor can land on from `index` (rows[index] may be missing),
+    // skipping rows that only say something ("empty", "section").
+    function focusableRow(r) { return r.kind !== "empty" && r.kind !== "section" }
+    function stepRow(rows, index, delta) {
+        var i = index
+        for (var guard = 0; guard < rows.length; ++guard) {
+            i += delta
+            if (i < 0 || i >= rows.length) return index
+            if (focusableRow(rows[i])) return i
+        }
+        return index
+    }
+
+    function projectRows(projects, sessions, query, collapsed, expanded, limit, live, sort, runningFirst, hits, opts) {
+        live = live || {}
+        opts = opts || {}
         var q = (query || "").trim().toLowerCase()
+        var filter = opts.filter || "all"
+        // A search or a filter shows every match, settled or snoozed, and hides empty folders.
+        var narrow = q.length > 0 || filter !== "all"
+        // While a folder is dragged: only folder rows, in the live order { order, path }.
+        var drag = opts.drag || null
         var byProject = {}
         var list = (sessions || []).slice()
         list.sort(chatOrder(sort, live, runningFirst))
         for (var i = 0; i < list.length; ++i) {
             var s = list[i]
-            if (!matches(s, q, hits)) continue
+            if (!matches(s, q, hits) || !passesFilter(s, filter, live, opts.keepId)) continue
             var key = s.key || (s.project || "").replace(/\\/g, "/").toLowerCase()
             if (!byProject[key]) byProject[key] = []
             byProject[key].push(s)
@@ -277,36 +426,57 @@ QtObject {
             h.created = h.chats.reduce(function (m, s) { return Math.max(m, s.createdAt || s.updatedAt || 0) }, 0)
             h.latest = h.chats.reduce(function (m, s) { return Math.max(m, s.updatedAt || 0) }, h.latest)
         })
-        heads.sort(function (a, b) {
-            // Pinned folders stay on top, then the one you are in.
-            if (!!a.p.pinned !== !!b.p.pinned) return a.p.pinned ? -1 : 1
-            if (a.p.current !== b.p.current) return a.p.current ? -1 : 1
-            if (sort === "title") return (a.p.name || "").localeCompare(b.p.name || "", undefined, { sensitivity: "base" })
-            if (sort === "created") return b.created - a.created
-            return b.latest - a.latest
-        })
+        if (drag) {
+            var at = {}
+            drag.order.forEach(function (f, n) { at[f.path] = { n: n, pinned: !!f.pinned } })
+            heads.forEach(function (h) {
+                var d = at[h.p.path]
+                h.slot = d ? d.n : 1e6
+                h.pinnedNow = d ? d.pinned : !!h.p.pinned
+            })
+            heads.sort(function (a, b) { return a.slot - b.slot })
+        } else {
+            heads.forEach(function (h) { h.pinnedNow = !!h.p.pinned })
+            heads.sort(function (a, b) { return folderCompare(a, b, sort) })
+        }
         var rows = []
         var now = nowSeconds()
+        // "Pinned" and "Folders" headings once a folder is pinned, and always while one is dragged
+        // (dropping between them pins or unpins it).
+        var sections = !narrow && (drag !== null || heads.some(function (h) { return h.pinnedNow }))
+        var restHeading = false
+        if (sections)
+            rows.push({ kind: "section", key: "pinned", empty: !heads.some(function (h) { return h.pinnedNow }), dragging: drag !== null })
         heads.forEach(function (h) {
-            if (q && h.chats.length === 0) return
+            if (narrow && h.chats.length === 0) return
+            if (sections && !h.pinnedNow && !restHeading) {
+                restHeading = true
+                rows.push({ kind: "section", key: "folders", empty: false, dragging: drag !== null })
+            }
             var path = h.p.path
-            var isCollapsed = !q && collapsed && collapsed[path] === true
+            var isCollapsed = drag !== null || (!narrow && collapsed && collapsed[path] === true)
             var running = h.chats.filter(function (s) { return live[s.id] === "running" || live[s.id] === "waiting" })
             // Settled and snoozed threads leave the list for their own shelves; a search finds them all.
             var open = [], settled = [], snoozed = []
             h.chats.forEach(function (s) {
                 var st = threadState(s, live, now)
-                if (!q && st === "settled") settled.push(s)
-                else if (!q && st === "snoozed") snoozed.push(s)
+                if (!narrow && st === "settled") settled.push(s)
+                else if (!narrow && st === "snoozed") snoozed.push(s)
                 else open.push(s)
             })
             open = pinnedFirst(open)
-            rows.push({ kind: "project", path: path, name: h.p.name, exists: h.p.exists !== false, current: h.p.current === true, scratch: h.p.scratch === true,
-                        pinned: h.p.pinned === true, alias: h.p.alias || "", folderName: h.p.folderName || h.p.name,
-                        count: open.length, collapsed: isCollapsed, running: running.length,
-                        waiting: running.some(function (s) { return live[s.id] === "waiting" }) })
+            var exists = h.p.exists !== false
+            rows.push({ kind: "project", path: path, name: h.p.name, exists: exists, current: h.p.current === true, scratch: h.p.scratch === true,
+                        pinned: h.pinnedNow, alias: h.p.alias || "", folderName: h.p.folderName || h.p.name,
+                        count: open.length, total: h.chats.length, collapsed: isCollapsed, running: running.length,
+                        unread: open.filter(isUnread).length,
+                        waiting: running.some(function (s) { return live[s.id] === "waiting" }),
+                        placeholder: drag !== null && path === drag.path })
             if (isCollapsed) return
-            var showAll = q.length > 0 || (expanded && expanded[path] === true)
+            // The folder is gone (unplugged drive, share down, moved): say so and offer the fixes.
+            if (!exists)
+                rows.push({ kind: "missing", path: path, scratch: h.p.scratch === true })
+            var showAll = narrow || (expanded && expanded[path] === true)
             var shown = showAll ? open : open.slice(0, limit)
             // A running chat stays in view even when it is older than the ones shown.
             if (!showAll)
@@ -316,6 +486,12 @@ QtObject {
             })
             if (!showAll && open.length > limit)
                 rows.push({ kind: "more", path: path, hidden: open.length - limit })
+            else if (!narrow && showAll && open.length > limit)
+                rows.push({ kind: "more", path: path, hidden: 0, less: true })
+            if (h.chats.length === 0 && exists)
+                rows.push({ kind: "empty", path: path })
+            else if (h.chats.length > 0 && open.length === 0 && !narrow)
+                rows.push({ kind: "empty", path: path, allSettled: true })
             if (snoozed.length > 0) {
                 var snoozeOpen = expanded && expanded["snoozed:" + path] === true
                 rows.push({ kind: "shelf", shelf: "snoozed", path: path, count: snoozed.length, open: snoozeOpen })
@@ -330,11 +506,9 @@ QtObject {
                     settled.sort(function (a, b) { return b.settledAt - a.settledAt })
                            .forEach(function (s) { rows.push(threadRow(s, path, "settled", {})) })
             }
-            if (h.chats.length === 0)
-                rows.push({ kind: "empty", path: path })
-            else if (open.length === 0 && !q)
-                rows.push({ kind: "empty", path: path, allSettled: true })
         })
+        if (sections && !restHeading && drag !== null)
+            rows.push({ kind: "section", key: "folders", empty: true, dragging: drag !== null })
         return rows
     }
 
@@ -362,16 +536,19 @@ QtObject {
     // Sidebar rows when chats are not grouped by project: by day ("date") or one list ("none").
     // Chats that are running can sit in their own group on top. Each chat carries its folder
     // name so you can tell projects apart.
-    function chatRows(sessions, query, collapsed, live, group, sort, runningFirst, hits) {
+    function chatRows(sessions, query, collapsed, live, group, sort, runningFirst, hits, opts) {
         live = live || {}
+        opts = opts || {}
         var q = (query || "").trim().toLowerCase()
-        var list = (sessions || []).filter(function (s) { return matches(s, q, hits) })
+        var filter = opts.filter || "all"
+        var narrow = q.length > 0 || filter !== "all"
+        var list = (sessions || []).filter(function (s) { return matches(s, q, hits) && passesFilter(s, filter, live, opts.keepId) })
         list.sort(chatOrder(sort, live, false))
         var rows = []
         function folder(s) { return (s.project || "").replace(/\\/g, "/").replace(/\/$/, "").split("/").pop() }
         function push(key, label, chats) {
             if (chats.length === 0) return
-            var isCollapsed = !q && collapsed && collapsed["group:" + key] === true
+            var isCollapsed = !narrow && collapsed && collapsed["group:" + key] === true
             var running = chats.filter(function (s) { return live[s.id] === "running" || live[s.id] === "waiting" })
             rows.push({ kind: "group", key: key, label: label, count: chats.length, collapsed: isCollapsed, running: running.length,
                         waiting: running.some(function (s) { return live[s.id] === "waiting" }) })
@@ -384,7 +561,7 @@ QtObject {
         }
         // Settled and snoozed threads go to their own groups at the end, closed until opened.
         var shelved = { settled: [], snoozed: [] }
-        if (!q) {
+        if (!narrow) {
             var nowFlat = nowSeconds()
             list = list.filter(function (s) {
                 var st = threadState(s, live, nowFlat)
@@ -424,8 +601,7 @@ QtObject {
         }
         pushShelf("snoozed", "Snoozed", shelved.snoozed.sort(function (a, b) { return a.snoozedUntil - b.snoozedUntil }))
         pushShelf("settled", "Settled", shelved.settled.sort(function (a, b) { return b.settledAt - a.settledAt }))
-        if (rows.length === 0)
-            rows.push({ kind: "empty", path: "" })
+        // Nothing at all: the sidebar shows its own empty state instead of a row.
         return rows
     }
 

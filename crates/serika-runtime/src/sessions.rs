@@ -206,6 +206,8 @@ impl SessionStore {
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN pinned_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN alias TEXT", []);
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
+        // Where the folder sits in the sidebar when you arranged them by hand (NULL: never placed).
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN sort_order INTEGER", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -554,6 +556,44 @@ impl SessionStore {
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Error::from)
     }
 
+    /// The order you arranged the sidebar's folders in. Each entry is one folder with every
+    /// spelling it is stored under (`C:\Code\app`, `c:/code/app`…); it gets rank 1, 2, 3… in
+    /// list order. Folders left out lose their place and count as never placed (they show on
+    /// top of their group until you move them). Spellings not stored yet are added, visible.
+    pub fn set_project_order(&self, folders: &[Vec<String>]) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE projects SET sort_order = NULL WHERE sort_order IS NOT NULL", [])?;
+        for (index, spellings) in folders.iter().enumerate() {
+            let rank = index as i64 + 1;
+            let mut placed = 0;
+            for path in spellings {
+                placed += tx.execute("UPDATE projects SET sort_order = ?1 WHERE path = ?2", params![rank, path])?;
+            }
+            if placed == 0 {
+                if let Some(path) = spellings.first() {
+                    // last_opened 0: placing a folder is not opening it, so "recent" stays honest.
+                    tx.execute(
+                        "INSERT INTO projects (path, last_opened, hidden, sort_order) VALUES (?1, 0, 0, ?2)
+                         ON CONFLICT(path) DO UPDATE SET sort_order = excluded.sort_order",
+                        params![path, rank],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// (path, rank) of every folder with a place in the sidebar, lowest rank first.
+    pub fn project_orders(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT path, sort_order FROM projects WHERE sort_order IS NOT NULL ORDER BY sort_order, path")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Error::from)
+    }
+
     /// Chats whose messages contain `query` (case-insensitive), newest first, each with a short
     /// snippet around the first match. Tool results and the agent's own nudges are skipped.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<(String, String)>> {
@@ -593,7 +633,7 @@ impl SessionStore {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO projects (path, last_opened, hidden) VALUES (?1, ?2, 1)
-             ON CONFLICT(path) DO UPDATE SET hidden = 1",
+             ON CONFLICT(path) DO UPDATE SET hidden = 1, sort_order = NULL",
             params![project.to_string_lossy().to_string(), now_secs()],
         )?;
         Ok(())
@@ -634,11 +674,22 @@ impl SessionStore {
             params![from, to],
         )?;
         tx.execute("UPDATE sessions SET project_path = ?2 WHERE project_path = ?1", params![from, to])?;
+        // The folder keeps its place in the sidebar, its pin and its name.
+        let (rank, pinned, alias): (Option<i64>, Option<i64>, Option<String>) = tx.query_row(
+            "SELECT MAX(sort_order), MAX(pinned_at), MAX(alias) FROM projects WHERE path = ?1",
+            params![from],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         tx.execute("DELETE FROM projects WHERE path = ?1", params![from])?;
         tx.execute(
             "INSERT INTO projects (path, last_opened, hidden) VALUES (?1, ?2, 0)
              ON CONFLICT(path) DO UPDATE SET hidden = 0, last_opened = ?2",
             params![to, now_secs()],
+        )?;
+        tx.execute(
+            "UPDATE projects SET sort_order = COALESCE(sort_order, ?2), pinned_at = COALESCE(pinned_at, ?3),
+                                 alias = COALESCE(alias, ?4) WHERE path = ?1",
+            params![to, rank, pinned, alias],
         )?;
         tx.commit()?;
         Ok(chats as usize)
@@ -1228,6 +1279,75 @@ mod tests {
         store.set_project_pinned(&folder, false).unwrap();
         store.set_project_alias(&folder, "").unwrap();
         assert!(store.project_meta().unwrap().is_empty());
+    }
+
+    #[test]
+    fn folders_keep_the_order_you_put_them_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(&dir.path().join("s.db")).unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        for name in ["a", "b", "c"] {
+            store.remember_project(Path::new(&path(name))).unwrap();
+        }
+        assert!(store.project_orders().unwrap().is_empty(), "nothing is placed until you move a folder");
+
+        store.set_project_order(&[vec![path("c")], vec![path("a")], vec![path("b")]]).unwrap();
+        let ranks = store.project_orders().unwrap();
+        assert_eq!(ranks, vec![(path("c"), 1), (path("a"), 2), (path("b"), 3)]);
+
+        // A later arrangement replaces the earlier one; a folder left out loses its place.
+        store.set_project_order(&[vec![path("b")], vec![path("c")]]).unwrap();
+        assert_eq!(store.project_orders().unwrap(), vec![(path("b"), 1), (path("c"), 2)]);
+
+        // Placing a folder does not count as opening it.
+        let recent = store.recent_projects().unwrap();
+        assert_eq!(recent.len(), 3);
+
+        // Removing a folder forgets its place, so it comes back on top when reopened.
+        store.forget_project(Path::new(&path("b"))).unwrap();
+        assert_eq!(store.project_orders().unwrap(), vec![(path("c"), 2)]);
+    }
+
+    #[test]
+    fn every_spelling_of_a_folder_gets_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(&dir.path().join("s.db")).unwrap();
+        // The same folder stored twice (as Windows and a chat once wrote it), plus another.
+        store.remember_project(Path::new(r"C:\Code\App")).unwrap();
+        store.remember_project(Path::new("c:/code/app")).unwrap();
+        store.remember_project(Path::new(r"C:\Code\Other")).unwrap();
+        store
+            .set_project_order(&[vec![r"C:\Code\Other".into()], vec![r"C:\Code\App".into(), "c:/code/app".into()]])
+            .unwrap();
+        let ranks = store.project_orders().unwrap();
+        assert_eq!(
+            ranks,
+            vec![(r"C:\Code\Other".to_string(), 1), (r"C:\Code\App".to_string(), 2), ("c:/code/app".to_string(), 2)]
+        );
+
+        // A folder not stored yet (known only from its chats) gets a row, not marked as opened.
+        store.set_project_order(&[vec![r"E:\new".into()]]).unwrap();
+        assert_eq!(store.project_orders().unwrap(), vec![(r"E:\new".to_string(), 1)]);
+        assert!(store.projects().unwrap().iter().any(|(p, seen)| p == r"E:\new" && *seen == 0));
+    }
+
+    #[test]
+    fn a_relocated_folder_keeps_its_place_pin_and_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(&dir.path().join("s.db")).unwrap();
+        let from = dir.path().join("old");
+        let to = dir.path().join("new");
+        store.create("s1", &from, "Chat", "m", PermissionMode::Standard).unwrap();
+        store.set_project_pinned(&from, true).unwrap();
+        store.set_project_alias(&from, "Main").unwrap();
+        store.set_project_order(&[vec![from.display().to_string()]]).unwrap();
+        store.move_project(&from, &to).unwrap();
+        assert_eq!(store.project_orders().unwrap(), vec![(to.display().to_string(), 1)]);
+        let meta = store.project_meta().unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].0, to.display().to_string());
+        assert!(meta[0].1.is_some());
+        assert_eq!(meta[0].2.as_deref(), Some("Main"));
     }
 
 }

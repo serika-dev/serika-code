@@ -94,6 +94,14 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
         }
     }
     watch_browser(&host);
+    // Serika Pilot tells the app what to draw (glow, click rings, annotations, the pill).
+    {
+        let sink_host = host.clone();
+        host.runtime.computer.set_listener(Arc::new(move |mut value: Value| {
+            value["event"] = json!("pilot");
+            sink_host.emit(&value);
+        }));
+    }
     serika_runtime::git::warm_up(host.runtime.paths.data_dir.clone());
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines
@@ -139,6 +147,7 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
     for run in host.runs.lock().unwrap_or_else(|e| e.into_inner()).values() {
         run.cancel.cancel();
     }
+    host.runtime.computer.shutdown();
     host.runtime.approvals.deny_all();
     host.runtime.browser.shutdown().await;
     host.runtime.mcp.shutdown().await;
@@ -380,6 +389,56 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
         "projects.rename" => {
             let path = PathBuf::from(resolve_folder(&text(&params, "path")));
             runtime.sessions.set_project_alias(&path, &text(&params, "name")).map_err(|err| err.to_string())?;
+            Ok(projects(&host))
+        }
+        // The sidebar's folders in the order you put them (`paths`, top first). `pinned`, when
+        // given, lists the folders pinned afterwards: dragging a folder into or out of the
+        // pinned group pins or unpins it.
+        "projects.reorder" => {
+            let list = |key: &str| -> Option<Vec<String>> {
+                params.get(key).and_then(Value::as_array).map(|items| {
+                    items.iter().filter_map(Value::as_str).map(str::to_string).filter(|p| !p.trim().is_empty()).collect()
+                })
+            };
+            let paths = list("paths").unwrap_or_default();
+            let known = spellings_by_key(&runtime);
+            let mut seen = std::collections::HashSet::new();
+            let mut folders: Vec<(String, Vec<String>)> = Vec::new();
+            for path in &paths {
+                let key = canon_key(path);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let mut spellings = vec![resolve_folder(path), path.clone()];
+                spellings.extend(known.get(&key).cloned().unwrap_or_default());
+                let mut unique = std::collections::HashSet::new();
+                spellings.retain(|s| unique.insert(s.clone()));
+                folders.push((key, spellings));
+            }
+            if let Some(pinned) = list("pinned") {
+                let wanted: std::collections::HashSet<String> = pinned.iter().map(|p| canon_key(p)).collect();
+                let mut pinned_now: HashMap<String, Vec<String>> = HashMap::new();
+                for (path, at, _) in runtime.sessions.project_meta().unwrap_or_default() {
+                    if at.is_some() {
+                        pinned_now.entry(canon_key(&path)).or_default().push(path);
+                    }
+                }
+                for (key, spellings) in &folders {
+                    match (wanted.contains(key), pinned_now.get(key)) {
+                        (true, None) => {
+                            runtime.sessions.set_project_pinned(Path::new(&spellings[0]), true).map_err(|err| err.to_string())?
+                        }
+                        (false, Some(stored)) => {
+                            for spelling in stored {
+                                runtime.sessions.set_project_pinned(Path::new(spelling), false).map_err(|err| err.to_string())?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let order: Vec<Vec<String>> = folders.into_iter().map(|(_, spellings)| spellings).collect();
+            runtime.sessions.set_project_order(&order).map_err(|err| err.to_string())?;
             Ok(projects(&host))
         }
         "projects.remove" | "projects.delete" => {
@@ -726,6 +785,34 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             .map_err(|err| err.to_string())?;
             let overview = serika_runtime::git::overview(&project).await.map_err(|err| err.to_string())?;
             Ok(json!({"message": message, "overview": overview}))
+        }
+        // Serika Pilot: the control pill and the app's overlay windows.
+        "pilot.status" => Ok(pilot_status(&runtime)),
+        "pilot.permissions" => {
+            let report = tokio::task::spawn_blocking(serika_runtime::computer::request_permissions)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(json!({"platform": report}))
+        }
+        "pilot.stop" => {
+            let reason = optional_text(&params, "reason").unwrap_or_else(|| "you pressed Stop".into());
+            Ok(json!({"stopped": runtime.computer.stop(&reason)}))
+        }
+        "pilot.resume" => {
+            runtime.computer.resume();
+            Ok(pilot_status(&runtime))
+        }
+        "pilot.speed" => {
+            runtime.computer.set_speed(params.get("value").and_then(Value::as_f64).unwrap_or(1.0));
+            Ok(json!({"ok": true}))
+        }
+        "pilot.note" => {
+            runtime.computer.add_note(&raw(&params, "text"));
+            Ok(json!({"ok": true}))
+        }
+        "pilot.excluded" => {
+            runtime.computer.set_excluded(params.get("value").and_then(Value::as_bool).unwrap_or(false));
+            Ok(json!({"ok": true}))
         }
         "approval.resolve" => {
             let allow = params.get("allow").and_then(|item| item.as_bool()).unwrap_or(false);
@@ -1328,6 +1415,8 @@ fn spawn_chat(host: Arc<Host>, params: &Value) -> Result<String, String> {
     let session_id = optional_text(params, "sessionId");
     let plan = text(params, "mode") == "plan";
     let yes = params.get("yes").and_then(|item| item.as_bool()).unwrap_or(false);
+    // Serika Pilot, turned on for this chat in the message box.
+    let computer = params.get("computer").and_then(|item| item.as_bool()).unwrap_or(false);
     let prompt = if plan {
         format!(
             "[PLAN MODE] Inspect the relevant files and produce a clear, step-by-step engineering plan before making edits:\n\n{prompt}"
@@ -1403,6 +1492,7 @@ fn spawn_chat(host: Arc<Host>, params: &Value) -> Result<String, String> {
         events: tx,
         cancel,
         attachments: files,
+        computer,
     };
     let result_id = run_id.clone();
     tokio::spawn(async move {
@@ -1430,6 +1520,13 @@ fn spawn_chat(host: Arc<Host>, params: &Value) -> Result<String, String> {
         host.emit(&json!({"event": "runs", "runs": runs_json(&host)["runs"]}));
     });
     Ok(result_id)
+}
+
+/// Serika Pilot's state and what this computer allows (permissions, Wayland, displays).
+fn pilot_status(runtime: &Runtime) -> Value {
+    let mut state = runtime.computer.snapshot();
+    state["platform"] = serika_runtime::computer::platform_report();
+    state
 }
 
 /// Chats running now: which session, which project, and whether one waits for an approval.
@@ -1672,12 +1769,16 @@ fn projects(host: &Host) -> Value {
         entry.0 = entry.0.or(pinned);
         entry.1 = entry.1.clone().or(alias);
     }
+    // Places you dragged folders to, by whichever spelling they were saved under.
+    let mut ranks: HashMap<String, i64> = HashMap::new();
+    for (path, rank) in runtime.sessions.project_orders().unwrap_or_default() {
+        let entry = ranks.entry(canon_key(&path)).or_insert(rank);
+        *entry = (*entry).min(rank);
+    }
     let mut list: Vec<(&String, &Row)> = order.iter().filter_map(|k| rows.get(k).map(|r| (k, r))).collect();
     list.sort_by(|a, b| {
-        let pa = meta.get(a.0).and_then(|m| m.0);
-        let pb = meta.get(b.0).and_then(|m| m.0);
-        // Pinned folders first (in the order they were pinned), then by last use.
-        pb.is_some().cmp(&pa.is_some()).then(pa.cmp(&pb)).then(b.1.last.cmp(&a.1.last))
+        let rank_of = |key: &String, row: &Row| (meta.get(key).and_then(|m| m.0), ranks.get(key).copied(), row.last);
+        folder_order(rank_of(a.0, a.1), rank_of(b.0, b.1))
     });
     let present = folders_present(list.iter().map(|(_, row)| row.path.clone()).collect());
     let out: Vec<Value> = list
@@ -1691,6 +1792,9 @@ fn projects(host: &Host) -> Value {
                 "folderName": project_name(runtime, &buf),
                 "alias": meta.get(key).and_then(|m| m.1.clone()),
                 "pinned": meta.get(key).and_then(|m| m.0).is_some(),
+                "pinnedAt": meta.get(key).and_then(|m| m.0),
+                // Its place when you arranged the folders by hand; null if never placed.
+                "order": ranks.get(key),
                 "exists": present.contains(&row.path),
                 "lastUsed": row.last,
                 "sessionCount": row.count,
@@ -1701,6 +1805,92 @@ fn projects(host: &Host) -> Value {
         })
         .collect();
     json!({"projects": out})
+}
+
+/// Sidebar order of two folders, each given as (pinned at, rank, last used). Pinned folders
+/// come first. In each group a folder you never placed by hand comes first (a new folder shows
+/// on top; pinned ones in the order they were pinned, the rest most recently used first), then
+/// the folders you placed, by rank.
+fn folder_order(a: (Option<i64>, Option<i64>, i64), b: (Option<i64>, Option<i64>, i64)) -> std::cmp::Ordering {
+    let (pinned_a, rank_a, last_a) = a;
+    let (pinned_b, rank_b, last_b) = b;
+    pinned_b
+        .is_some()
+        .cmp(&pinned_a.is_some())
+        .then(rank_a.is_some().cmp(&rank_b.is_some()))
+        .then(rank_a.cmp(&rank_b))
+        .then(pinned_a.cmp(&pinned_b))
+        .then(last_b.cmp(&last_a))
+}
+
+/// Every stored spelling of each folder (projects list and chats), by `canon_key`.
+fn spellings_by_key(runtime: &Runtime) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let stored = runtime.sessions.projects().unwrap_or_default().into_iter().map(|(p, _)| p);
+    let chats = runtime.sessions.list(None).unwrap_or_default().into_iter().map(|s| s.project_path);
+    for path in stored.chain(chats) {
+        let spellings = out.entry(canon_key(&path)).or_default();
+        if !spellings.contains(&path) {
+            spellings.push(path);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod folder_order_tests {
+    use super::*;
+
+    fn sorted(mut folders: Vec<(&'static str, Option<i64>, Option<i64>, i64)>) -> Vec<&'static str> {
+        folders.sort_by(|a, b| folder_order((a.1, a.2, a.3), (b.1, b.2, b.3)));
+        folders.into_iter().map(|f| f.0).collect()
+    }
+
+    #[test]
+    fn without_a_hand_made_order_pinned_come_first_then_most_recent() {
+        let order = sorted(vec![
+            ("old", None, None, 10),
+            ("pinned-late", Some(200), None, 1),
+            ("new", None, None, 99),
+            ("pinned-early", Some(100), None, 5),
+        ]);
+        assert_eq!(order, vec!["pinned-early", "pinned-late", "new", "old"]);
+    }
+
+    #[test]
+    fn placed_folders_follow_their_rank_within_their_group() {
+        let order = sorted(vec![
+            ("c", None, Some(3), 999),
+            ("a", None, Some(1), 1),
+            ("p2", Some(10), Some(2), 0),
+            ("b", None, Some(2), 50),
+            ("p1", Some(20), Some(1), 0),
+        ]);
+        assert_eq!(order, vec!["p1", "p2", "a", "b", "c"], "pinned stay a group on top; rank beats recency");
+    }
+
+    #[test]
+    fn a_new_folder_shows_on_top_of_the_unpinned_group() {
+        let order = sorted(vec![
+            ("a", None, Some(1), 1),
+            ("pinned", Some(5), Some(1), 1),
+            ("brand-new", None, None, 0),
+            ("b", None, Some(2), 1),
+        ]);
+        assert_eq!(order, vec!["pinned", "brand-new", "a", "b"]);
+    }
+
+    #[test]
+    fn spellings_of_one_folder_share_a_key() {
+        // canon_key is what merges `C:\Code\App\`, `c:/code/app` and friends into one row; the
+        // order and pin of whichever spelling was saved apply to that row.
+        if cfg!(windows) {
+            assert_eq!(canon_key(r"C:\Code\App\"), canon_key("c:/code/app"));
+            assert_eq!(canon_key(r"\\?\C:\Code\App"), canon_key(r"C:\Code\App"));
+        } else {
+            assert_eq!(canon_key("/code/app/"), canon_key("/code/app"));
+        }
+    }
 }
 /// Clones in progress, by the id the app gave them, so they can be cancelled.
 fn clone_jobs() -> &'static Mutex<HashMap<String, CancellationToken>> {

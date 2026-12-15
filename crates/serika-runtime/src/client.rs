@@ -264,9 +264,14 @@ impl SerikaClient {
     /// Upload one image the way the web app does. Returns the URL the server will serve it from.
     pub async fn upload_image(&self, token: &str, file: &crate::attachments::Attachment) -> Result<String> {
         let bytes = tokio::fs::read(&file.path).await?;
+        self.upload_image_bytes(token, &file.name, bytes).await
+    }
+
+    /// Upload an image that only exists in memory (Serika Pilot's screenshots never touch disk).
+    pub async fn upload_image_bytes(&self, token: &str, name: &str, bytes: Vec<u8>) -> Result<String> {
         let part = reqwest::multipart::Part::bytes(bytes)
-            .file_name(file.name.clone())
-            .mime_str(crate::attachments::mime_for(&file.name))
+            .file_name(name.to_string())
+            .mime_str(crate::attachments::mime_for(name))
             .map_err(|err| Error::msg(err.to_string()))?;
         let form = reqwest::multipart::Form::new().part("file", part);
         let response = self

@@ -46,6 +46,19 @@ const KNOWN_TOOLS: &[&str] = &[
     "browser_back",
     "browser_new_tab",
     "browser_switch_tab",
+    // Serika Pilot (computer.rs); offered only while computer control is on for the chat.
+    "computer_screenshot",
+    "computer_zoom",
+    "computer_click",
+    "computer_move",
+    "computer_drag",
+    "computer_type",
+    "computer_key",
+    "computer_scroll",
+    "computer_wait",
+    "computer_confirm",
+    "overlay_show",
+    "overlay_clear",
     "delegate_task",
     "use_skill",
     "web_search",
@@ -230,7 +243,11 @@ struct XmlOpen {
 
 /// Arguments whose value is file text or a patch: raw, possibly long, possibly holding tags.
 const RAW_ARGS: &[&str] = &["content", "patch", "replace", "search", "text"];
-const NUMBER_ARGS: &[&str] = &["depth", "offset", "limit", "max_results", "timeout_secs", "wait_secs", "id", "amount", "tab"];
+const NUMBER_ARGS: &[&str] = &[
+    "depth", "offset", "limit", "max_results", "timeout_secs", "wait_secs", "id", "amount", "tab",
+    // Serika Pilot coordinates and counts.
+    "x", "y", "x1", "y1", "x2", "y2", "dx", "dy", "count", "repeat", "ms", "display", "width", "height",
+];
 const BOOL_ARGS: &[&str] = &["regex", "all", "submit", "background"];
 
 /// The first tag-style tool call in `text`:

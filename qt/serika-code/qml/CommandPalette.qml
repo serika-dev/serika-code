@@ -14,6 +14,7 @@ Popup {
         { id: "model", label: Format.tr(dict, "SwitchModel", "Switch model"), icon: "cpu", keys: "Ctrl Shift M" },
         { id: "changes", label: Format.tr(dict, "ShowChanges", "Show changes"), icon: "git-branch", keys: "Ctrl B" },
         { id: "browser", label: Format.tr(dict, "ShowBrowser", "Show browser"), icon: "globe", keys: "Ctrl Shift B" },
+        { id: "pilot", label: pilot.armed ? Format.tr(dict, "PilotStopCommand", "Stop Serika Pilot") : (ipc.pilotMode ? Format.tr(dict, "PilotOffCommand", "Turn off computer control (Serika Pilot)") : Format.tr(dict, "PilotOnCommand", "Control computer (Serika Pilot)")), icon: "monitor", keys: "Ctrl Shift P" },
         { id: "agents", label: Format.tr(dict, "ShowSubagents", "Show sub-agents"), icon: "users", keys: "Ctrl Shift A" },
         { id: "terminal", label: Format.tr(dict, "ShowTerminal", "Show terminal"), icon: "terminal", keys: "Ctrl `" },
         { id: "git", label: Format.tr(dict, "ShowGit", "Git: stashes, incoming, history"), icon: "git-commit", keys: "Ctrl Shift G" },

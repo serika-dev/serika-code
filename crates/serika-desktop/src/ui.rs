@@ -1784,6 +1784,7 @@ impl SerikaApp {
             events: events_tx,
             cancel,
             attachments: Vec::new(),
+            computer: false,
         };
         let tx = self.tx.clone();
         self.tokio.spawn(async move {

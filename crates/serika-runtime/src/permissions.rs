@@ -71,6 +71,10 @@ pub enum ActionKind {
     CommandDestructive,
     GitCommit,
     GitDestructive,
+    /// Serika Pilot looking at the screen or drawing on it (after the user's consent).
+    ComputerView,
+    /// Serika Pilot moving the mouse, clicking, or typing (after the user's consent).
+    ComputerControl,
 }
 
 pub fn gate(mode: PermissionMode, action: ActionKind) -> Gate {
@@ -79,7 +83,10 @@ pub fn gate(mode: PermissionMode, action: ActionKind) -> Gate {
     match (mode, action) {
         (_, Read) => Gate::Allow,
         (_, CommandReadOnly) => Gate::Allow,
+        (_, ComputerView) => Gate::Allow,
         (ReadOnly, _) => Gate::Deny,
+        (Restricted, ComputerControl) => Gate::Prompt { destructive: false },
+        (Standard | Full, ComputerControl) => Gate::Allow,
         (_, ReadSensitive) => Gate::Prompt { destructive: true },
         (_, WriteOutside) => Gate::Prompt { destructive: true },
         (_, GitDestructive | CommandDestructive) => Gate::Prompt { destructive: true },

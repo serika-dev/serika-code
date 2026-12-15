@@ -2,11 +2,15 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Projects (folders) with their chats, search, plan usage, and the account card.
+// Projects (folders) with their chats, search and filters, plan usage, and the account card.
+//
+// Folders: drag one up or down to reorder (into the Pinned group to pin it, out to unpin it),
+// or Move up / Move down in its menu (Ctrl+↑/↓). Drag a chat onto a folder to move it there.
+// Keyboard, once the list has focus (Tab or ↓ from the search): ↑/↓ move, Enter opens,
+// ←/→ fold, E settles, F2 renames, Delete deletes (Undo brings it back), Menu opens the menu.
 Rectangle {
     id: side
     property bool open: true
-    property var collapsed: ({})
 
     // Folders come and go (a network share, an unplugged drive): look again while one is
     // missing, and whenever you come back to the app.
@@ -30,11 +34,31 @@ Rectangle {
     signal newChatInRequested(string path)
 
     readonly property var dict: ipc.strings
+    function t(key, values) { return Format.t(dict, key, values) }
+    function tr(key, fallback, values) { return Format.tr(dict, key, fallback, values) }
+
     // How the chat list is arranged, kept in ui.json: grouped by project, by day, or one list;
     // sorted by last activity, newest first, or name; running chats optionally on top.
     readonly property string groupBy: ["projects", "date", "none"].indexOf(ipc.ui.sidebarGroup) >= 0 ? ipc.ui.sidebarGroup : "projects"
     readonly property string sortBy: ["recent", "created", "title"].indexOf(ipc.ui.sidebarSort) >= 0 ? ipc.ui.sidebarSort : "recent"
     readonly property bool runningFirst: ipc.ui.sidebarRunningFirst !== false
+    // Folded folders and day groups, kept in ui.json so they stay folded after a restart.
+    readonly property var collapsed: {
+        const saved = ipc.ui.sidebarCollapsed
+        return saved && typeof saved === "object" ? saved : ({})
+    }
+    function setCollapsed(next) { ipc.setUi("sidebarCollapsed", next) }
+    function flip(map, path) {
+        const next = Object.assign({}, map)
+        next[path] = !(map[path] === true)
+        return next
+    }
+    function toggleFolder(path) { setCollapsed(flip(collapsed, path)) }
+    // Quick filter under the search: all, unread, running or pinned chats.
+    property string filterMode: "all"
+    readonly property string query: filter.text.trim()
+    readonly property string activeId: ipc.activeSession.length > 0 ? ipc.activeSession : ipc.currentDraft
+
     // Chats plus new chats that have no message yet (drafts), which show at once.
     readonly property var allChats: {
         const keyOf = function (path) {
@@ -54,42 +78,70 @@ Rectangle {
         ipc.drafts.forEach(function (d) { if ((d.text || "").trim().length > 0) map[d.id] = true })
         return map
     }
+    readonly property var counts: Format.filterCounts(allChats, ipc.liveChats)
     // Ticks once a minute so a snoozed thread comes back when its time is up.
     property int minute: 0
     Timer { interval: 60000; running: true; repeat: true; onTriggered: side.minute++ }
     readonly property var rows: {
         side.minute
+        const opts = { filter: side.filterMode, keepId: side.activeId,
+                       drag: side.dragKind === "folder" ? { order: side.dragOrder, path: side.dragPath } : null }
         return groupBy === "projects"
-            ? Format.projectRows(ipc.projects, allChats, filter.text, collapsed, expanded, chatLimit, ipc.liveChats, sortBy, runningFirst, ipc.searchHits)
-            : Format.chatRows(allChats, filter.text, collapsed, ipc.liveChats, groupBy, sortBy, runningFirst, ipc.searchHits)
+            ? Format.projectRows(ipc.projects, allChats, filter.text, collapsed, expanded, chatLimit, ipc.liveChats, sortBy, runningFirst, ipc.searchHits, opts)
+            : Format.chatRows(allChats, filter.text, collapsed, ipc.liveChats, groupBy, sortBy, runningFirst, ipc.searchHits, opts)
     }
-    function t(key, values) { return Format.t(dict, key, values) }
+    readonly property bool anyExpanded: rows.some(function (r) { return (r.kind === "project" || r.kind === "group") && !r.collapsed })
 
+    // Rows live in a ListModel patched in place (moved, inserted, updated, removed), so rows
+    // slide instead of the list being rebuilt. The key and JSON of each row are mirrored here:
+    // asking the model for them costs far more with hundreds of chats.
     ListModel { id: rowModel }
+    property var modelKeys: []
+    property var modelJson: []
     function rowKey(r) { return r.kind + ":" + (r.id || r.key || r.path || "") }
-    // Bring rowModel in line with `rows`: move, insert, update or remove only what changed.
     function syncRows() {
         const list = side.rows
+        const keys = side.modelKeys
+        const jsons = side.modelJson
+        const wanted = {}
+        for (let i = 0; i < list.length; i++) wanted[rowKey(list[i])] = true
+        // Rows that left fade out where they are; the rest close the gap.
+        for (let i = keys.length - 1; i >= 0; i--) {
+            if (wanted[keys[i]]) continue
+            rowModel.remove(i)
+            keys.splice(i, 1)
+            jsons.splice(i, 1)
+        }
         for (let i = 0; i < list.length; i++) {
             const key = rowKey(list[i])
             const json = JSON.stringify(list[i])
-            if (i < rowModel.count && rowModel.get(i).key !== key) {
-                let found = -1
-                for (let j = i + 1; j < rowModel.count; j++)
-                    if (rowModel.get(j).key === key) { found = j; break }
-                if (found >= 0) rowModel.move(found, i, 1)
-                else rowModel.insert(i, { key: key, json: json })
+            if (i < keys.length && keys[i] !== key) {
+                const found = keys.indexOf(key, i + 1)
+                if (found >= 0) {
+                    rowModel.move(found, i, 1)
+                    keys.splice(i, 0, keys.splice(found, 1)[0])
+                    jsons.splice(i, 0, jsons.splice(found, 1)[0])
+                } else {
+                    rowModel.insert(i, { key: key, json: json })
+                    keys.splice(i, 0, key)
+                    jsons.splice(i, 0, json)
+                }
             }
-            if (i < rowModel.count) {
-                if (rowModel.get(i).json !== json) rowModel.setProperty(i, "json", json)
+            if (i < keys.length) {
+                if (jsons[i] !== json) {
+                    rowModel.setProperty(i, "json", json)
+                    jsons[i] = json
+                }
             } else {
                 rowModel.append({ key: key, json: json })
+                keys.push(key)
+                jsons.push(json)
             }
         }
-        while (rowModel.count > list.length) rowModel.remove(rowModel.count - 1)
     }
     onRowsChanged: syncRows()
     Component.onCompleted: syncRows()
+
     function openAccount() { accountMenu.open() }
     function focusSearch() { filter.forceActiveFocus() }
     // Chats in the order the sidebar shows them, for keyboard switching.
@@ -103,20 +155,288 @@ Rectangle {
     function step(delta) {
         const ids = chatIds()
         if (ids.length === 0) return
-        const current = ipc.activeSession.length > 0 ? ipc.activeSession : ipc.currentDraft
-        const at = ids.indexOf(current)
+        const at = ids.indexOf(side.activeId)
         ipc.openSession(ids[(at < 0 ? 0 : at + delta + ids.length) % ids.length])
     }
+    function showProjectSettings(r) { projectSettings.show(r) }
     // Settings of the project you are in (the first project row otherwise).
     function openProjectSettings() {
         const heads = side.rows.filter(function (r) { return r.kind === "project" })
         const row = heads.filter(function (r) { return r.current })[0] || heads[0]
         if (row) projectSettings.show(row)
     }
-    function flip(map, path) {
-        const next = Object.assign({}, map)
-        next[path] = !(map[path] === true)
-        return next
+    function collapseAll() {
+        const next = {}
+        side.rows.forEach(function (r) {
+            if (r.kind === "project") next[r.path] = true
+            if (r.kind === "group") next["group:" + r.key] = true
+        })
+        setCollapsed(next)
+    }
+    function expandAll() { setCollapsed({}) }
+
+    // ---- Folder order ----
+
+    // Folders can be arranged by hand while they are grouped by project and nothing narrows
+    // the list (a search or a filter hides some of them).
+    readonly property bool canReorder: groupBy === "projects" && query.length === 0 && filterMode === "all"
+    function folderList() {
+        return side.rows.filter(function (r) { return r.kind === "project" }).map(function (r) { return { path: r.path, pinned: r.pinned === true } })
+    }
+    function saveFolders(folders) {
+        ipc.reorderProjects(folders.map(function (f) { return f.path }),
+                            folders.filter(function (f) { return f.pinned }).map(function (f) { return f.path }))
+    }
+    function canStepFolder(path, delta) { return canReorder && Format.folderStep(folderList(), path, delta) !== null }
+    function stepFolder(path, delta) {
+        if (!canReorder) return
+        const next = Format.folderStep(folderList(), path, delta)
+        if (next) saveFolders(next)
+    }
+
+    // ---- Dragging (a folder to reorder it, a chat onto a folder to move it) ----
+
+    readonly property int rowHeight: 34
+    readonly property int sectionHeight: 28
+    property string dragKind: ""          // "folder" or "chat"
+    property point dragPoint               // pointer, in sidebar coordinates
+    property real grabY: 0                 // where the folder row was grabbed
+    property string dragPath: ""           // folder being dragged
+    property var dragRow: ({})
+    property var dragOrder: []
+    property var dragStartOrder: []
+    property string dragChat: ""           // chat being dragged
+    property string dragTitle: ""
+    property string dragFrom: ""           // its folder
+    property string dropPath: ""           // folder the chat would move to
+
+    property real dragShift: 0             // pointer row vs. placeholder, when the list cannot scroll to line them up
+    readonly property var dragMetrics: ({ rowH: rowHeight, sectionH: sectionHeight, spacing: list.spacing })
+    function firstRowTop() {
+        const first = list.itemAtIndex(0)
+        return first ? first.y : list.originY
+    }
+    function beginFolderDrag(r, point, grabOffset) {
+        if (!canReorder || dragKind !== "") return
+        dragStartOrder = folderList()
+        dragOrder = dragStartOrder
+        dragRow = r
+        dragPath = r.path
+        grabY = grabOffset
+        dragPoint = point
+        dragShift = 0
+        // The list folds to folder rows only. Scroll it so the dragged folder's slot sits
+        // under the pointer; whatever is left over is remembered, so the folder does not move
+        // until the pointer does.
+        ghostSettle.restart()
+        dragKind = "folder"
+        list.forceLayout()
+        const slotTop = firstRowTop() + Format.folderSlotTop(dragOrder, dragPath, dragMetrics)
+        const pointerTop = function () { return list.contentItem.mapFromItem(side, point.x, point.y).y - grabY }
+        const top = list.originY
+        const bottom = Math.max(top, list.originY + list.contentHeight - list.height)
+        list.contentY = Math.max(top, Math.min(bottom, list.contentY - (pointerTop() - slotTop)))
+        dragShift = pointerTop() - slotTop
+    }
+    function beginChatDrag(id, title, from, point) {
+        if (groupBy !== "projects" || dragKind !== "") return
+        dragChat = id
+        dragTitle = title
+        dragFrom = from
+        dropPath = ""
+        dragPoint = point
+        dragKind = "chat"
+    }
+    // The folder a row belongs to, if a chat can be moved there.
+    function folderAt(contentY) {
+        const cell = list.itemAt(list.width / 2, contentY)
+        if (!cell || !cell.folderPath) return ""
+        const head = side.rows.filter(function (r) { return r.kind === "project" && r.path === cell.folderPath })[0]
+        return head && head.exists ? head.path : ""
+    }
+    function moveDrag(point) {
+        if (dragKind === "") return
+        dragPoint = point
+        const inList = list.contentItem.mapFromItem(side, point.x, point.y)
+        if (dragKind === "folder") {
+            const centre = inList.y - dragShift - firstRowTop() - grabY + rowHeight / 2
+            const result = Format.folderDrop(dragOrder, dragPath, centre, dragMetrics)
+            if (result && !Format.sameFolders(result.folders, dragOrder)) dragOrder = result.folders
+        } else {
+            const local = list.mapFromItem(side, point.x, point.y)
+            const over = local.y >= 0 && local.y <= list.height && local.x >= -8 && local.x <= list.width + 8
+            const path = over ? folderAt(inList.y) : ""
+            dropPath = path.length > 0 && !Format.samePath(path, dragFrom) ? path : ""
+        }
+    }
+    function endDrag(commit) {
+        if (dragKind === "folder") {
+            if (commit && !Format.sameFolders(dragOrder, dragStartOrder)) saveFolders(dragOrder)
+            cursor = "project:" + dragPath
+            const dropped = dragPath
+            dragKind = ""
+            dragPath = ""
+            // The chats unfold again; keep the folder you moved in view.
+            list.forceLayout()
+            const at = folderRowIndex(dropped)
+            if (at >= 0) list.positionViewAtIndex(at, ListView.Contain)
+            return
+        } else if (dragKind === "chat") {
+            if (commit && dropPath.length > 0) {
+                const target = dropPath
+                ipc.moveSession(dragChat, target)
+                // Show it where it went.
+                if (collapsed[target] === true) setCollapsed(flip(collapsed, target))
+                cursor = "session:" + dragChat
+            }
+        }
+        dragKind = ""
+        dragPath = ""
+        dragChat = ""
+        dropPath = ""
+    }
+    Shortcut { sequence: "Escape"; enabled: side.dragKind !== ""; onActivated: side.endDrag(false) }
+    // Near the top or bottom edge the list scrolls under the dragged row.
+    Timer {
+        interval: 16
+        repeat: true
+        running: side.dragKind !== ""
+        onTriggered: {
+            const local = list.mapFromItem(side, side.dragPoint.x, side.dragPoint.y)
+            const edge = 40
+            let speed = 0
+            if (local.y < edge) speed = -Math.min(18, Math.ceil((edge - local.y) / 3))
+            else if (local.y > list.height - edge) speed = Math.min(18, Math.ceil((local.y - list.height + edge) / 3))
+            if (speed === 0) return
+            const top = list.originY
+            const bottom = Math.max(top, list.originY + list.contentHeight - list.height)
+            const next = Math.max(top, Math.min(bottom, list.contentY + speed))
+            if (next !== list.contentY) {
+                list.contentY = next
+                side.moveDrag(side.dragPoint)
+            }
+        }
+    }
+
+    // ---- Keyboard ----
+
+    property string cursor: ""             // key of the row the keyboard is on
+    function cursorTo(key) { cursor = key }
+    function cursorIndex() { return side.modelKeys.indexOf(cursor) }
+    function placeCursor(index) {
+        if (index < 0 || index >= side.rows.length) return
+        cursor = rowKey(side.rows[index])
+        list.positionViewAtIndex(index, ListView.Contain)
+    }
+    function cursorItem() {
+        const cell = list.itemAtIndex(cursorIndex())
+        return cell ? cell.content : null
+    }
+    function enterList() {
+        list.forceActiveFocus()
+        if (cursorIndex() < 0) {
+            const at = side.modelKeys.indexOf("session:" + side.activeId)
+            placeCursor(at >= 0 ? at : Format.stepRow(side.rows, -1, 1))
+        }
+    }
+    function activate(r) {
+        if (!r) return
+        if (r.kind === "session") ipc.openSession(r.id)
+        else if (r.kind === "project") {
+            if (r.collapsed) toggleFolder(r.path)
+            if (!r.exists) { const item = cursorItem(); if (item) item.openMenu() }
+            else if (!r.current) newChatInRequested(r.path)
+        }
+        else if (r.kind === "group") toggleGroup(r)
+        else if (r.kind === "more") expanded = flip(expanded, r.path)
+        else if (r.kind === "shelf") expanded = flip(expanded, r.shelf + ":" + r.path)
+        else if (r.kind === "missing") ipc.requestPanel("locate:" + r.path)
+    }
+    function toggleGroup(r) {
+        // Settled / Snoozed groups start closed, so set the state outright.
+        if (r.shelf) {
+            const next = Object.assign({}, collapsed)
+            next["group:" + r.key] = !r.collapsed
+            setCollapsed(next)
+        } else {
+            setCollapsed(flip(collapsed, "group:" + r.key))
+        }
+    }
+    function folderRowIndex(path) { return side.modelKeys.indexOf("project:" + path) }
+    function handleKey(event) {
+        const rows = side.rows
+        if (rows.length === 0) return
+        let index = cursorIndex()
+        const r = index >= 0 ? rows[index] : null
+        const ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+        switch (event.key) {
+        case Qt.Key_Down:
+        case Qt.Key_Up: {
+            const delta = event.key === Qt.Key_Down ? 1 : -1
+            if (ctrl) {
+                if (r && r.kind === "project") stepFolder(r.path, delta)
+            } else {
+                placeCursor(Format.stepRow(rows, index < 0 ? (delta > 0 ? -1 : rows.length) : index, delta))
+            }
+            break
+        }
+        case Qt.Key_Home: placeCursor(Format.stepRow(rows, -1, 1)); break
+        case Qt.Key_End: placeCursor(Format.stepRow(rows, rows.length, -1)); break
+        case Qt.Key_PageDown: placeCursor(Format.stepRow(rows, Math.min(rows.length - 1, index + 9), -1)); break
+        case Qt.Key_PageUp: placeCursor(Format.stepRow(rows, Math.max(0, index - 9), 1)); break
+        case Qt.Key_Return:
+        case Qt.Key_Enter:
+        case Qt.Key_Space:
+            activate(r)
+            break
+        case Qt.Key_Left:
+            if (!r) break
+            if ((r.kind === "project" || r.kind === "group") && !r.collapsed) {
+                if (r.kind === "project") toggleFolder(r.path)
+                else toggleGroup(r)
+            } else if (r.kind !== "project" && r.kind !== "group" && groupBy === "projects") {
+                const head = folderRowIndex(r.project || r.path)
+                if (head >= 0) placeCursor(head)
+            }
+            break
+        case Qt.Key_Right:
+            if (r && r.kind === "project" && r.collapsed) toggleFolder(r.path)
+            else if (r && r.kind === "group" && r.collapsed) toggleGroup(r)
+            break
+        case Qt.Key_E:
+            if (r && r.kind === "session" && !ctrl) { const item = cursorItem(); if (item) item.toggleSettled() }
+            else return
+            break
+        case Qt.Key_F2: {
+            const item = cursorItem()
+            if (item && r.kind === "session") item.beginEdit()
+            else if (item && r.kind === "project") item.beginRename()
+            break
+        }
+        case Qt.Key_Delete:
+            if (r && r.kind === "session") {
+                // The next row takes the cursor; the toast can bring the chat back.
+                const next = Format.stepRow(rows, index, 1)
+                const fallback = Format.stepRow(rows, index, -1)
+                cursor = rowKey(rows[next !== index ? next : fallback])
+                ipc.deleteSession(r.id)
+            }
+            break
+        case Qt.Key_Menu:
+        case Qt.Key_F10: {
+            if (event.key === Qt.Key_F10 && !(event.modifiers & Qt.ShiftModifier)) return
+            const item = cursorItem()
+            if (item && item.openMenu) item.openMenu()
+            break
+        }
+        case Qt.Key_Escape:
+            if (filter.text.length > 0 || filterMode !== "all") { filter.text = ""; filterMode = "all" }
+            else filter.forceActiveFocus()
+            break
+        default:
+            return
+        }
+        event.accepted = true
     }
 
     // Width when open; the shell lets you drag the edge and remembers it.
@@ -139,12 +459,13 @@ Rectangle {
         implicitHeight: 36
         radius: 8
         color: navArea.containsMouse ? Theme.hover : "transparent"
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
         RowLayout {
             anchors.fill: parent
             anchors.leftMargin: 10
             anchors.rightMargin: 10
             spacing: 12
-            Icon { name: nav.icon; size: 18; color: Theme.textSecondary }
+            Icon { name: nav.icon; size: 18; color: navArea.containsMouse ? Theme.text : Theme.textSecondary }
             Text {
                 Layout.fillWidth: true
                 text: nav.label
@@ -186,6 +507,81 @@ Rectangle {
         font.capitalization: Font.AllUppercase
         font.letterSpacing: 0.6
     }
+    // A filter chip under the search: label, count, chosen or not. Tab reaches them; ←/→ move
+    // between them, Space or Enter picks one, ↓ goes into the list.
+    component Chip: Rectangle {
+        id: chip
+        property string mode: "all"
+        property string label: ""
+        property int count: 0
+        property bool showCount: count > 0
+        readonly property bool chosen: side.filterMode === mode
+        Layout.fillWidth: false
+        Layout.preferredHeight: 26
+        implicitWidth: chipRow.implicitWidth + 16
+        radius: 13
+        activeFocusOnTab: true
+        color: chosen ? Theme.accentSoft : (chipArea.containsMouse ? Theme.hover : "transparent")
+        border.width: activeFocus ? 1 : (chosen ? 0 : 1)
+        border.color: activeFocus ? Theme.accent : Theme.borderSubtle
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
+        function pick() { side.filterMode = (chosen && mode !== "all") ? "all" : mode }
+        Row {
+            id: chipRow
+            anchors.centerIn: parent
+            spacing: 5
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: chip.label
+                color: chip.chosen ? Theme.accentSecondary : (chipArea.containsMouse ? Theme.text : Theme.textSecondary)
+                font.family: Theme.sans
+                font.pixelSize: 12
+                font.weight: chip.chosen ? Font.DemiBold : Font.Medium
+            }
+            Text {
+                visible: chip.showCount
+                anchors.verticalCenter: parent.verticalCenter
+                text: chip.count > 99 ? "99+" : chip.count
+                color: chip.chosen ? Theme.accentSecondary : Theme.textDim
+                font.family: Theme.sans
+                font.pixelSize: 11
+                font.weight: Font.DemiBold
+                font.features: { "tnum": 1 }
+            }
+        }
+        MouseArea {
+            id: chipArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: chip.pick()
+        }
+        Keys.onSpacePressed: pick()
+        Keys.onReturnPressed: pick()
+        Keys.onEnterPressed: pick()
+        Keys.onDownPressed: side.enterList()
+        Keys.onLeftPressed: nextItemInFocusChain(false).forceActiveFocus()
+        Keys.onRightPressed: { const next = nextItemInFocusChain(true); if (next !== list) next.forceActiveFocus() }
+    }
+    // A small link-like button inside a row ("Locate…", "Start a chat").
+    component LinkButton: Text {
+        id: link
+        signal clicked()
+        property color tint: Theme.accentSecondary
+        color: linkArea.containsMouse ? Theme.text : tint
+        font.family: Theme.sans
+        font.pixelSize: 12
+        font.weight: Font.Medium
+        font.underline: linkArea.containsMouse
+        MouseArea {
+            id: linkArea
+            anchors.fill: parent
+            anchors.margins: -4
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: link.clicked()
+        }
+    }
 
     // Expanded sidebar
     ColumnLayout {
@@ -220,7 +616,7 @@ Rectangle {
             Item { Layout.fillWidth: true }
             IconButton {
                 icon: "sidebar"
-                tip: Format.tr(side.dict, "ToggleSidebar", "Close sidebar")
+                tip: side.tr("ToggleSidebar", "Close sidebar")
                 onClicked: side.toggleRequested()
             }
         }
@@ -232,6 +628,7 @@ Rectangle {
             onTriggered: side.newChatRequested()
         }
 
+        // Search
         Rectangle {
             Layout.fillWidth: true
             Layout.topMargin: 6
@@ -239,20 +636,21 @@ Rectangle {
             radius: 8
             color: Theme.hover
             border.width: 1
-            border.color: filter.activeFocus ? Theme.border : "transparent"
+            border.color: filter.activeFocus ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.6) : "transparent"
+            Behavior on border.color { ColorAnimation { duration: Theme.motionFast } }
             Icon {
                 anchors.left: parent.left
                 anchors.leftMargin: 12
                 anchors.verticalCenter: parent.verticalCenter
                 name: "search"
                 size: 15
-                color: Theme.textDim
+                color: filter.activeFocus ? Theme.textSecondary : Theme.textDim
             }
             TextField {
                 id: filter
                 anchors.fill: parent
                 anchors.leftMargin: 34
-                anchors.rightMargin: 8
+                anchors.rightMargin: clearSearch.visible ? 32 : 8
                 placeholderText: side.t("SearchChats")
                 color: Theme.text
                 placeholderTextColor: Theme.textDim
@@ -262,25 +660,57 @@ Rectangle {
                 background: null
                 verticalAlignment: TextInput.AlignVCenter
                 Keys.onEscapePressed: text = ""
+                Keys.onDownPressed: side.enterList()
+                // Enter opens the first chat that matches.
+                Keys.onReturnPressed: {
+                    const first = side.rows.filter(function (r) { return r.kind === "session" })[0]
+                    if (first) { ipc.openSession(first.id); side.cursor = "session:" + first.id }
+                }
                 // Search what was said, too: ask the agent once typing pauses.
                 onTextChanged: searchPause.restart()
                 Timer { id: searchPause; interval: 220; onTriggered: ipc.searchChats(filter.text) }
             }
+            IconButton {
+                id: clearSearch
+                visible: filter.text.length > 0
+                anchors.right: parent.right
+                anchors.rightMargin: 4
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: 26
+                implicitHeight: 26
+                icon: "x"
+                iconSize: 14
+                tip: side.tr("ClearSearch", "Clear search")
+                onClicked: { filter.text = ""; filter.forceActiveFocus() }
+            }
+        }
+
+        // Quick filters
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.topMargin: 6
+            spacing: 4
+            // In a narrow sidebar "All" makes room: clicking the chosen chip again shows all.
+            Chip { mode: "all"; label: side.tr("FilterAll", "All"); count: side.counts.all; showCount: false; visible: full.width >= 240 }
+            Chip { mode: "unread"; label: side.tr("FilterUnread", "Unread"); count: side.counts.unread }
+            Chip { mode: "running"; label: side.tr("FilterRunning", "Running"); count: side.counts.running }
+            Chip { mode: "pinned"; label: side.tr("FilterPinned", "Pinned"); count: side.counts.pinned }
+            Item { Layout.fillWidth: true }
         }
 
         // Projects heading
         RowLayout {
             Layout.fillWidth: true
-            Layout.topMargin: 10
+            Layout.topMargin: 8
             Layout.leftMargin: 10
             Layout.rightMargin: 2
-            spacing: 6
+            spacing: 2
             Text {
                 Layout.fillWidth: true
                 elide: Text.ElideRight
-                text: side.groupBy === "date" ? Format.tr(side.dict, "ChatsByDate", "Chats by date")
-                    : side.groupBy === "none" ? Format.tr(side.dict, "AllChats", "All chats")
-                    : Format.tr(side.dict, "Projects", "Projects")
+                text: side.groupBy === "date" ? side.tr("ChatsByDate", "Chats by date")
+                    : side.groupBy === "none" ? side.tr("AllChats", "All chats")
+                    : side.tr("Projects", "Projects")
                 color: Theme.textDim
                 font.family: Theme.sans
                 font.pixelSize: 12
@@ -289,55 +719,66 @@ Rectangle {
                 font.letterSpacing: 0.6
             }
             IconButton {
+                visible: side.rows.some(function (r) { return r.kind === "project" || r.kind === "group" })
+                icon: side.anyExpanded ? "minimize-2" : "maximize-2"
+                iconSize: 14
+                implicitWidth: 28
+                implicitHeight: 28
+                tip: side.anyExpanded ? side.tr("CollapseAll", "Collapse all") : side.tr("ExpandAll", "Expand all")
+                onClicked: side.anyExpanded ? side.collapseAll() : side.expandAll()
+            }
+            IconButton {
                 id: sortButton
                 icon: "sort"
                 iconSize: 15
                 implicitWidth: 28
                 implicitHeight: 28
                 active: sortMenu.opened
-                tip: Format.tr(side.dict, "SortChats", "Group and sort chats")
+                tip: side.tr("SortChats", "Group and sort chats")
                 onClicked: sortMenu.opened ? sortMenu.close() : sortMenu.open()
                 Popover {
                     id: sortMenu
-                    x: 0
+                    x: sortButton.width - width
                     y: sortButton.height + 4
                     width: 236
 
                     contentItem: ColumnLayout {
                         spacing: 0
-                        Heading { text: Format.tr(side.dict, "GroupBy", "Group by") }
-                        Choice { glyph: "folder"; label: Format.tr(side.dict, "GroupProjects", "Projects"); chosen: side.groupBy === "projects"; onTriggered: ipc.setUi("sidebarGroup", "projects") }
-                        Choice { glyph: "calendar"; label: Format.tr(side.dict, "GroupDate", "Date"); chosen: side.groupBy === "date"; onTriggered: ipc.setUi("sidebarGroup", "date") }
-                        Choice { glyph: "list"; label: Format.tr(side.dict, "GroupNone", "One list"); chosen: side.groupBy === "none"; onTriggered: ipc.setUi("sidebarGroup", "none") }
+                        Heading { text: side.tr("GroupBy", "Group by") }
+                        Choice { glyph: "folder"; label: side.tr("GroupProjects", "Projects"); chosen: side.groupBy === "projects"; onTriggered: ipc.setUi("sidebarGroup", "projects") }
+                        Choice { glyph: "calendar"; label: side.tr("GroupDate", "Date"); chosen: side.groupBy === "date"; onTriggered: ipc.setUi("sidebarGroup", "date") }
+                        Choice { glyph: "list"; label: side.tr("GroupNone", "One list"); chosen: side.groupBy === "none"; onTriggered: ipc.setUi("sidebarGroup", "none") }
                         MenuDivider {}
-                        Heading { text: Format.tr(side.dict, "SortBy", "Sort by") }
-                        Choice { glyph: "clock"; label: Format.tr(side.dict, "SortRecent", "Last activity"); chosen: side.sortBy === "recent"; onTriggered: ipc.setUi("sidebarSort", "recent") }
-                        Choice { glyph: "plus"; label: Format.tr(side.dict, "SortCreated", "Newest first"); chosen: side.sortBy === "created"; onTriggered: ipc.setUi("sidebarSort", "created") }
-                        Choice { glyph: "type"; label: Format.tr(side.dict, "SortTitle", "Name, A to Z"); chosen: side.sortBy === "title"; onTriggered: ipc.setUi("sidebarSort", "title") }
+                        Heading { text: side.tr("SortBy", "Sort by") }
+                        Choice { glyph: "clock"; label: side.tr("SortRecent", "Last activity"); chosen: side.sortBy === "recent"; onTriggered: ipc.setUi("sidebarSort", "recent") }
+                        Choice { glyph: "plus"; label: side.tr("SortCreated", "Newest first"); chosen: side.sortBy === "created"; onTriggered: ipc.setUi("sidebarSort", "created") }
+                        Choice { glyph: "type"; label: side.tr("SortTitle", "Name, A to Z"); chosen: side.sortBy === "title"; onTriggered: ipc.setUi("sidebarSort", "title") }
                         MenuDivider {}
                         Choice {
                             glyph: "loader"
-                            label: Format.tr(side.dict, "RunningFirst", "Running chats on top")
+                            label: side.tr("RunningFirst", "Running chats on top")
                             chosen: side.runningFirst
                             onTriggered: ipc.setUi("sidebarRunningFirst", !side.runningFirst)
                         }
                         Choice {
                             glyph: "minimize-2"
-                            label: Format.tr(side.dict, "CollapseAll", "Collapse all")
-                            onTriggered: {
-                                sortMenu.close()
-                                const next = {}
-                                side.rows.forEach(function (r) {
-                                    if (r.kind === "project") next[r.path] = true
-                                    if (r.kind === "group") next["group:" + r.key] = true
-                                })
-                                side.collapsed = next
-                            }
+                            label: side.tr("CollapseAll", "Collapse all")
+                            onTriggered: { sortMenu.close(); side.collapseAll() }
                         }
                         Choice {
                             glyph: "maximize-2"
-                            label: Format.tr(side.dict, "ExpandAll", "Expand all")
-                            onTriggered: { sortMenu.close(); side.collapsed = ({}) }
+                            label: side.tr("ExpandAll", "Expand all")
+                            onTriggered: { sortMenu.close(); side.expandAll() }
+                        }
+                        // Folders you arranged by hand keep that order; this hands it back to the sort.
+                        Choice {
+                            visible: side.groupBy === "projects" && ipc.projects.some(function (p) { return Format.hasOrder(p) })
+                            glyph: "rotate-ccw"
+                            label: side.tr("ResetFolderOrder", "Reset folder order")
+                            onTriggered: {
+                                sortMenu.close()
+                                ipc.reorderProjects([], ipc.projects.filter(function (p) { return p.pinned }).map(function (p) { return p.path }))
+                            }
                         }
                     }
                 }
@@ -347,7 +788,7 @@ Rectangle {
                 iconSize: 16
                 implicitWidth: 28
                 implicitHeight: 28
-                tip: Format.tr(side.dict, "AddProject", "Add project folder")
+                tip: side.tr("AddProject", "Add project folder")
                 onClicked: side.addProjectRequested()
             }
         }
@@ -360,20 +801,31 @@ Rectangle {
             Layout.topMargin: 2
             clip: true
             spacing: 1
-            // Rows live in a model updated in place, so new chats slide in and the rest glide
-            // aside instead of the whole list being rebuilt.
+            activeFocusOnTab: true
+            keyNavigationEnabled: false
+            cacheBuffer: 600
+            Keys.onPressed: (event) => side.handleKey(event)
+            onActiveFocusChanged: if (activeFocus && side.cursorIndex() < 0) side.enterList()
             model: rowModel
             add: Transition {
                 ParallelAnimation {
                     NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.motionBase; easing.type: Theme.easeOut }
-                    NumberAnimation { property: "x"; from: -10; to: 0; duration: Theme.motionSlow; easing.type: Theme.easeEmphasis }
+                    NumberAnimation { property: "x"; from: -8; to: 0; duration: Theme.motionSlow; easing.type: Theme.easeEmphasis }
                 }
             }
             remove: Transition {
-                NumberAnimation { property: "opacity"; to: 0; duration: Theme.motionFast; easing.type: Easing.InCubic }
+                ParallelAnimation {
+                    NumberAnimation { property: "opacity"; to: 0; duration: Theme.motionFast; easing.type: Easing.InCubic }
+                    NumberAnimation { property: "x"; to: -6; duration: Theme.motionFast; easing.type: Easing.InCubic }
+                }
+            }
+            move: Transition {
+                NumberAnimation { properties: "x,y"; duration: Theme.motionBase; easing.type: Theme.easeEmphasis }
+                NumberAnimation { property: "opacity"; to: 1; duration: Theme.motionFast }
             }
             displaced: Transition {
                 NumberAnimation { properties: "x,y"; duration: Theme.motionBase; easing.type: Theme.easeEmphasis }
+                // An add or remove cut short can leave a row faded; settle it.
                 NumberAnimation { property: "opacity"; to: 1; duration: Theme.motionFast }
             }
             boundsBehavior: Flickable.StopAtBounds
@@ -381,11 +833,25 @@ Rectangle {
 
             delegate: Item {
                 id: cell
+                required property string key
                 required property string json
                 readonly property var modelData: JSON.parse(json)
+                readonly property Item content: loader.item
+                readonly property bool focused: list.activeFocus && side.cursor === key && side.dragKind === ""
+                // The folder this row belongs to, for dropping a dragged chat on it.
+                readonly property string folderPath: modelData.kind === "project" || modelData.kind === "missing" || modelData.kind === "more"
+                                                     || modelData.kind === "shelf" || modelData.kind === "empty" ? (modelData.path || "")
+                                                   : modelData.kind === "session" && !modelData.flat ? (modelData.project || "") : ""
                 width: ListView.view.width
-                height: loader.item ? loader.item.implicitHeight : 34
+                height: loader.item ? loader.item.implicitHeight : side.rowHeight
 
+                // A dragged chat over a folder: its chats light up with the heading.
+                Rectangle {
+                    anchors.fill: parent
+                    visible: side.dragKind === "chat" && cell.modelData.kind !== "project" && side.dropPath.length > 0 && cell.folderPath === side.dropPath
+                    radius: 8
+                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.06)
+                }
                 Loader {
                     id: loader
                     width: parent.width
@@ -393,323 +859,26 @@ Rectangle {
                                    : cell.modelData.kind === "group" ? groupHead
                                    : cell.modelData.kind === "session" ? sessionRow
                                    : cell.modelData.kind === "more" ? moreRow
-                                   : cell.modelData.kind === "shelf" ? shelfRow : emptyRow
+                                   : cell.modelData.kind === "shelf" ? shelfRow
+                                   : cell.modelData.kind === "section" ? sectionRow
+                                   : cell.modelData.kind === "missing" ? missingRow : emptyRow
                 }
 
                 Component {
                     id: projectHead
-                    Rectangle {
-                        id: head
-                        readonly property var r: cell.modelData
-                        // Renaming the folder's name in the sidebar (the folder on disk keeps its name).
-                        property bool renaming: false
-                        onRenamingChanged: if (renaming) { headEditor.text = r.alias || r.name; headEditor.forceActiveFocus(); headEditor.selectAll() }
-                        function commitRename() {
-                            if (!renaming) return
-                            renaming = false
-                            const name = headEditor.text.trim()
-                            ipc.renameProject(r.path, name === r.folderName ? "" : name)
-                        }
-                        TextField {
-                            id: headEditor
-                            visible: head.renaming
-                            z: 5
-                            anchors.fill: parent
-                            anchors.leftMargin: 46
-                            anchors.margins: 3
-                            color: Theme.text
-                            selectionColor: Theme.accent
-                            font.family: Theme.sans
-                            font.pixelSize: 14
-                            maximumLength: 60
-                            leftPadding: 8
-                            placeholderText: head.r.folderName
-                            background: Rectangle { radius: 6; color: Theme.input; border.width: 1; border.color: Theme.border }
-                            onAccepted: head.commitRename()
-                            onActiveFocusChanged: if (!activeFocus) head.commitRename()
-                            Keys.onEscapePressed: head.renaming = false
-                        }
-                        implicitHeight: 34
-                        radius: 8
-                        // The project you are in stands out; the others light up on hover.
-                        color: head.r.current ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, headHover.hovered ? 0.16 : 0.10)
-                             : (headHover.hovered || headMenu.opened) ? Theme.hover : "transparent"
-                        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
-                        opacity: r.exists ? 1 : 0.6
-                        HoverHandler { id: headHover }
-                        Rectangle {
-                            visible: head.r.current
-                            anchors.left: parent.left
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 3
-                            height: 16
-                            radius: 1.5
-                            color: Theme.accent
-                        }
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 6
-                            anchors.rightMargin: 4
-                            spacing: 6
-                            // The arrow folds the project; the rest of the row switches to it.
-                            Item {
-                                Layout.preferredWidth: 18
-                                Layout.preferredHeight: 26
-                                Rectangle {
-                                    anchors.centerIn: parent
-                                    width: 18
-                                    height: 18
-                                    radius: 5
-                                    color: foldArea.containsMouse ? Theme.active : "transparent"
-                                }
-                                Icon {
-                                    anchors.centerIn: parent
-                                    name: "chevron-right"
-                                    size: 13
-                                    color: foldArea.containsMouse ? Theme.text : Theme.textDim
-                                    rotation: head.r.collapsed ? 0 : 90
-                                    Behavior on rotation { NumberAnimation { duration: 130 } }
-                                }
-                                MouseArea {
-                                    id: foldArea
-                                    anchors.fill: parent
-                                    anchors.margins: -2
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: side.collapsed = side.flip(side.collapsed, head.r.path)
-                                    ToolTip.visible: containsMouse
-                                    ToolTip.delay: 500
-                                    ToolTip.text: head.r.collapsed ? Format.tr(side.dict, "ExpandProject", "Show chats") : Format.tr(side.dict, "CollapseProject", "Hide chats")
-                                }
-                            }
-                            Icon {
-                                name: !head.r.exists ? "alert-triangle" : (head.r.pinned ? "pin" : "folder")
-                                size: head.r.pinned && head.r.exists ? 14 : 16
-                                color: !head.r.exists ? Theme.warning : (head.r.current ? Theme.accentSecondary : Theme.textSecondary)
-                            }
-                            Text {
-                                Layout.fillWidth: true
-                                text: head.r.name
-                                elide: Text.ElideRight
-                                color: head.r.current ? Theme.text : Theme.textSecondary
-                                font.family: Theme.sans
-                                font.pixelSize: 14
-                                font.weight: head.r.current ? Font.DemiBold : Font.Normal
-                            }
-                            Rectangle {
-                                visible: head.r.current
-                                width: 6
-                                height: 6
-                                radius: 3
-                                color: Theme.accent
-                            }
-                            // Chats of this project working right now (amber when one waits for you)
-                            Rectangle {
-                                visible: head.r.running > 0 && !(headHover.hovered || headMenu.opened)
-                                implicitWidth: liveRow.implicitWidth + 12
-                                implicitHeight: 18
-                                radius: 9
-                                color: head.r.waiting ? Qt.rgba(0.96, 0.62, 0.04, 0.16) : Theme.accentSoft
-                                Row {
-                                    id: liveRow
-                                    anchors.centerIn: parent
-                                    spacing: 4
-                                    Icon {
-                                        id: headSpin
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        name: head.r.waiting ? "alert-circle" : "loader"
-                                        size: 11
-                                        color: head.r.waiting ? Theme.warning : Theme.accentSecondary
-                                        RotationAnimator on rotation { running: headSpin.visible && !head.r.waiting; from: 0; to: 360; duration: 1000; loops: Animation.Infinite }
-                                    }
-                                    Text {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: head.r.running
-                                        color: head.r.waiting ? Theme.warning : Theme.accentSecondary
-                                        font.family: Theme.sans
-                                        font.pixelSize: 11
-                                        font.weight: Font.DemiBold
-                                    }
-                                }
-                            }
-                            Text {
-                                visible: !(headHover.hovered || headMenu.opened) && head.r.count > 0 && head.r.running === 0
-                                text: head.r.count
-                                color: Theme.textDim
-                                font.family: Theme.sans
-                                font.pixelSize: 12
-                            }
-                            IconButton {
-                                visible: !head.r.exists && (headHover.hovered || headMenu.opened)
-                                icon: "refresh-cw"
-                                iconSize: 14
-                                implicitWidth: 26
-                                implicitHeight: 26
-                                tip: Format.tr(side.dict, "CheckAgain", "Check again")
-                                onClicked: ipc.checkProjects(true)
-                            }
-                            IconButton {
-                                visible: head.r.exists && (headHover.hovered || headMenu.opened)
-                                icon: "edit-2"
-                                iconSize: 15
-                                implicitWidth: 26
-                                implicitHeight: 26
-                                tip: Format.tr(side.dict, "NewChatHere", "New chat in this project")
-                                onClicked: side.newChatInRequested(head.r.path)
-                            }
-                            IconButton {
-                                id: headMenuButton
-                                visible: headHover.hovered || headMenu.opened
-                                icon: "more-horizontal"
-                                iconSize: 16
-                                implicitWidth: 26
-                                implicitHeight: 26
-                                active: headMenu.opened
-                                onClicked: headMenu.opened ? headMenu.close() : headMenu.open()
-                                Popover {
-                                    id: headMenu
-                                    x: headMenuButton.width - width
-                                    y: headMenuButton.height + 4
-                                    width: head.r.exists ? 220 : 270
-                                    contentItem: ColumnLayout {
-                                        spacing: 0
-                                        // The folder is gone: say which, and how to get it back.
-                                        ColumnLayout {
-                                            visible: !head.r.exists
-                                            Layout.fillWidth: true
-                                            Layout.margins: 8
-                                            Layout.bottomMargin: 6
-                                            spacing: 3
-                                            Text {
-                                                Layout.fillWidth: true
-                                                text: Format.tr(side.dict, "FolderNotFound", "Folder not found")
-                                                color: Theme.warning
-                                                font.family: Theme.sans
-                                                font.pixelSize: 13
-                                                font.weight: Font.DemiBold
-                                            }
-                                            Text {
-                                                Layout.fillWidth: true
-                                                text: head.r.path.replace(/^\\\\\?\\/, "")
-                                                wrapMode: Text.WrapAnywhere
-                                                maximumLineCount: 3
-                                                elide: Text.ElideMiddle
-                                                color: Theme.textDim
-                                                font.family: Theme.mono
-                                                font.pixelSize: 11
-                                            }
-                                        }
-                                        MenuRow {
-                                            visible: !head.r.exists
-                                            icon: "folder"
-                                            label: Format.tr(side.dict, "LocateFolder", "Locate folder…")
-                                            onTriggered: { headMenu.close(); ipc.requestPanel("locate:" + head.r.path) }
-                                        }
-                                        MenuRow {
-                                            visible: !head.r.exists
-                                            icon: "refresh-cw"
-                                            label: Format.tr(side.dict, "CheckAgain", "Check again")
-                                            onTriggered: { headMenu.close(); ipc.checkProjects(true) }
-                                        }
-                                        MenuRow {
-                                            visible: head.r.exists
-                                            icon: "edit-2"
-                                            label: Format.tr(side.dict, "NewChatHere", "New chat in this project")
-                                            onTriggered: { headMenu.close(); side.newChatInRequested(head.r.path) }
-                                        }
-                                        MenuRow {
-                                            visible: head.r.exists
-                                            icon: "folder"
-                                            label: Format.tr(side.dict, "RevealFolder", "Show in file explorer")
-                                            onTriggered: { headMenu.close(); Qt.openUrlExternally("file:///" + head.r.path.replace(/\\/g, "/")) }
-                                        }
-                                        MenuRow {
-                                            icon: "pin"
-                                            label: head.r.pinned ? Format.tr(side.dict, "UnpinProject", "Unpin from top") : Format.tr(side.dict, "PinProject", "Pin to top")
-                                            onTriggered: { headMenu.close(); ipc.pinProject(head.r.path, !head.r.pinned) }
-                                        }
-                                        MenuRow {
-                                            icon: "type"
-                                            label: Format.tr(side.dict, "RenameProject", "Rename in sidebar…")
-                                            onTriggered: { headMenu.close(); head.renaming = true }
-                                        }
-                                        MenuRow {
-                                            visible: head.r.exists
-                                            icon: "sliders"
-                                            label: Format.tr(side.dict, "ProjectSettings", "Project settings")
-                                            onTriggered: { headMenu.close(); projectSettings.show(head.r) }
-                                        }
-                                        MenuRow {
-                                            icon: "copy"
-                                            label: Format.tr(side.dict, "CopyPath", "Copy path")
-                                            onTriggered: { headMenu.close(); ipc.copyText(head.r.path) }
-                                        }
-                                        MenuDivider { visible: !head.r.scratch || head.r.count > 0 }
-                                        // Chats stay; the folder leaves the list until you open it again.
-                                        MenuRow {
-                                            visible: !head.r.scratch
-                                            icon: "folder-minus"
-                                            label: Format.tr(side.dict, "RemoveProject", "Remove from list")
-                                            onTriggered: {
-                                                headMenu.close()
-                                                if (head.r.current) ipc.newChat()
-                                                ipc.removeProject(head.r.path)
-                                            }
-                                        }
-                                        // Deletes the chats too (files on disk are never touched). Asks twice.
-                                        MenuRow {
-                                            id: deleteRow
-                                            visible: !head.r.scratch || head.r.count > 0
-                                            property bool armed: false
-                                            icon: "trash-2"
-                                            danger: true
-                                            label: armed ? Format.tr(side.dict, "DeleteProjectConfirm", "Click again to delete {n} chats").replace("{n}", head.r.count)
-                                                         : (head.r.scratch ? Format.tr(side.dict, "DeleteScratchChats", "Delete these chats")
-                                                                           : Format.tr(side.dict, "DeleteProject", "Remove and delete its chats"))
-                                            onTriggered: {
-                                                if (!armed && head.r.count > 0) { armed = true; disarm.restart(); return }
-                                                armed = false
-                                                headMenu.close()
-                                                if (head.r.current) ipc.newChat()
-                                                ipc.deleteProject(head.r.path)
-                                            }
-                                            Timer { id: disarm; interval: 4000; onTriggered: deleteRow.armed = false }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        MouseArea {
-                            id: headArea
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            z: -1
-                            // Switch to this project: a fresh chat there, with its chats shown.
-                            onClicked: {
-                                if (head.r.collapsed) side.collapsed = side.flip(side.collapsed, head.r.path)
-                                if (!head.r.exists) {
-                                    // Maybe it is back (a share that reconnected); either way, show the options.
-                                    ipc.checkProjects(false)
-                                    headMenu.open()
-                                } else if (!head.r.current) {
-                                    side.newChatInRequested(head.r.path)
-                                }
-                            }
-                            ToolTip.visible: containsMouse
-                            ToolTip.delay: 600
-                            ToolTip.text: head.r.path.replace(/^\\\\\?\\/, "")
-                                          + (!head.r.exists ? "\n" + Format.tr(side.dict, "FolderNotFoundTip", "Folder not found. Click to locate it or check again.")
-                                             : head.r.current ? "\n" + Format.tr(side.dict, "CurrentProject", "You are working in this project")
-                                             : "\n" + Format.tr(side.dict, "SwitchProject", "Click to switch to this project"))
-                        }
+                    SidebarFolderRow {
+                        r: cell.modelData
+                        host: side
+                        focused: cell.focused
                     }
                 }
 
                 Component {
                     id: sessionRow
                     SessionRow {
+                        host: side
+                        focused: cell.focused
+                        lifted: side.dragKind === "chat" && side.dragChat === cell.modelData.id
                         sessionId: cell.modelData.id
                         title: cell.modelData.title
                         draft: cell.modelData.id.indexOf("draft:") === 0
@@ -728,6 +897,52 @@ Rectangle {
                     }
                 }
 
+                // "Pinned" / "Folders" headings. While a folder is dragged an empty group says
+                // what dropping there does.
+                Component {
+                    id: sectionRow
+                    Item {
+                        readonly property var r: cell.modelData
+                        implicitHeight: side.sectionHeight
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 10
+                            anchors.bottom: parent.bottom
+                            anchors.bottomMargin: 6
+                            spacing: 6
+                            Icon {
+                                visible: parent.parent.r.key === "pinned"
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "pin"
+                                size: 11
+                                color: Theme.textDim
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: parent.parent.r.key === "pinned" ? side.tr("PinnedFolders", "Pinned") : side.tr("OtherFolders", "Others")
+                                color: Theme.textDim
+                                font.family: Theme.sans
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                                font.capitalization: Font.AllUppercase
+                                font.letterSpacing: 0.6
+                            }
+                        }
+                        Text {
+                            visible: parent.r.dragging && parent.r.empty
+                            anchors.right: parent.right
+                            anchors.rightMargin: 10
+                            anchors.bottom: parent.bottom
+                            anchors.bottomMargin: 6
+                            text: parent.r.key === "pinned" ? side.tr("DropToPin", "Drop here to pin") : side.tr("DropToUnpin", "Drop here to unpin")
+                            color: Theme.accentSecondary
+                            font.family: Theme.sans
+                            font.pixelSize: 11
+                            font.italic: true
+                        }
+                    }
+                }
+
                 // "3 settled" / "2 snoozed" under a project's open threads; click to show them.
                 Component {
                     id: shelfRow
@@ -737,9 +952,11 @@ Rectangle {
                         implicitHeight: 28
                         radius: 8
                         color: shelfArea.containsMouse ? Theme.hover : "transparent"
+                        border.width: cell.focused ? 1 : 0
+                        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7)
                         Row {
                             anchors.left: parent.left
-                            anchors.leftMargin: 30
+                            anchors.leftMargin: 32
                             anchors.verticalCenter: parent.verticalCenter
                             spacing: 6
                             Icon {
@@ -751,8 +968,8 @@ Rectangle {
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: shelf.r.shelf === "settled"
-                                      ? Format.tr(side.dict, "SettledCount", "{n} settled", { n: shelf.r.count })
-                                      : Format.tr(side.dict, "SnoozedCount", "{n} snoozed", { n: shelf.r.count })
+                                      ? side.tr("SettledCount", "{n} settled", { n: shelf.r.count })
+                                      : side.tr("SnoozedCount", "{n} snoozed", { n: shelf.r.count })
                                 color: shelfArea.containsMouse ? Theme.text : Theme.textDim
                                 font.family: Theme.sans
                                 font.pixelSize: 13
@@ -763,7 +980,7 @@ Rectangle {
                                 size: 12
                                 color: Theme.textDim
                                 rotation: shelf.r.open ? 90 : 0
-                                Behavior on rotation { NumberAnimation { duration: 130 } }
+                                Behavior on rotation { NumberAnimation { duration: Theme.motionFast; easing.type: Theme.easeOut } }
                             }
                         }
                         MouseArea {
@@ -771,7 +988,7 @@ Rectangle {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: side.expanded = side.flip(side.expanded, shelf.r.shelf + ":" + shelf.r.path)
+                            onClicked: { side.cursor = cell.key; side.activate(shelf.r) }
                         }
                         Behavior on color { ColorAnimation { duration: Theme.motionFast } }
                     }
@@ -786,17 +1003,25 @@ Rectangle {
                         implicitHeight: 30
                         radius: 8
                         color: groupArea.containsMouse ? Theme.hover : "transparent"
+                        border.width: cell.focused ? 1 : 0
+                        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7)
+                        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
                         RowLayout {
                             anchors.fill: parent
                             anchors.leftMargin: 6
-                            anchors.rightMargin: 8
+                            anchors.rightMargin: 10
                             spacing: 6
-                            Icon {
-                                name: "chevron-right"
-                                size: 13
-                                color: Theme.textDim
-                                rotation: group.r.collapsed ? 0 : 90
-                                Behavior on rotation { NumberAnimation { duration: 130 } }
+                            Item {
+                                Layout.preferredWidth: 18
+                                Layout.preferredHeight: 18
+                                Icon {
+                                    anchors.centerIn: parent
+                                    name: "chevron-right"
+                                    size: 13
+                                    color: Theme.textDim
+                                    rotation: group.r.collapsed ? 0 : 90
+                                    Behavior on rotation { NumberAnimation { duration: Theme.motionFast; easing.type: Theme.easeOut } }
+                                }
                             }
                             Icon {
                                 id: groupSpin
@@ -806,11 +1031,17 @@ Rectangle {
                                 color: group.r.waiting ? Theme.warning : Theme.accentSecondary
                                 RotationAnimator on rotation { running: groupSpin.visible && !group.r.waiting; from: 0; to: 360; duration: 1000; loops: Animation.Infinite }
                             }
+                            Icon {
+                                visible: group.r.key === "pinned"
+                                name: "pin"
+                                size: 12
+                                color: Theme.accentSecondary
+                            }
                             Text {
                                 Layout.fillWidth: true
                                 text: group.r.label
                                 elide: Text.ElideRight
-                                color: group.r.key === "running" ? Theme.accentSecondary : Theme.textSecondary
+                                color: group.r.key === "running" ? Theme.accentSecondary : (groupArea.containsMouse ? Theme.text : Theme.textSecondary)
                                 font.family: Theme.sans
                                 font.pixelSize: 13
                                 font.weight: Font.DemiBold
@@ -820,6 +1051,7 @@ Rectangle {
                                 color: Theme.textDim
                                 font.family: Theme.sans
                                 font.pixelSize: 12
+                                font.features: { "tnum": 1 }
                             }
                         }
                         MouseArea {
@@ -827,39 +1059,79 @@ Rectangle {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                // Settled / Snoozed groups start closed, so set the state outright.
-                                if (group.r.shelf) {
-                                    const next = Object.assign({}, side.collapsed)
-                                    next["group:" + group.r.key] = !group.r.collapsed
-                                    side.collapsed = next
-                                } else {
-                                    side.collapsed = side.flip(side.collapsed, "group:" + group.r.key)
-                                }
-                            }
+                            onClicked: { side.cursor = cell.key; side.toggleGroup(group.r) }
                         }
                     }
                 }
 
                 Component {
                     id: moreRow
-                    Item {
+                    Rectangle {
                         implicitHeight: 28
-                        Text {
+                        radius: 8
+                        color: moreArea.containsMouse ? Theme.hover : "transparent"
+                        border.width: cell.focused ? 1 : 0
+                        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7)
+                        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
+                        Row {
                             anchors.left: parent.left
                             anchors.leftMargin: 32
                             anchors.verticalCenter: parent.verticalCenter
-                            text: Format.tr(side.dict, "ShowMore", "Show {n} more", { n: cell.modelData.hidden })
-                            color: moreArea.containsMouse ? Theme.text : Theme.textDim
-                            font.family: Theme.sans
-                            font.pixelSize: 13
+                            spacing: 6
+                            Icon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: cell.modelData.less ? "chevron-up" : "chevron-down"
+                                size: 13
+                                color: moreArea.containsMouse ? Theme.text : Theme.textDim
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: cell.modelData.less ? side.tr("ShowFewer", "Show fewer")
+                                                          : side.tr("ShowMore", "Show {n} more", { n: cell.modelData.hidden })
+                                color: moreArea.containsMouse ? Theme.text : Theme.textDim
+                                font.family: Theme.sans
+                                font.pixelSize: 13
+                            }
                         }
                         MouseArea {
                             id: moreArea
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: side.expanded = side.flip(side.expanded, cell.modelData.path)
+                            onClicked: { side.cursor = cell.key; side.activate(cell.modelData) }
+                        }
+                    }
+                }
+
+                // The folder is gone: the fixes right under its name.
+                Component {
+                    id: missingRow
+                    Rectangle {
+                        implicitHeight: 30
+                        radius: 8
+                        color: "transparent"
+                        border.width: cell.focused ? 1 : 0
+                        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7)
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 32
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 14
+                            LinkButton {
+                                text: side.tr("LocateShort", "Locate…")
+                                onClicked: ipc.requestPanel("locate:" + cell.modelData.path)
+                            }
+                            LinkButton {
+                                text: ipc.projectsChecking ? side.tr("CheckingFolder", "Checking…") : side.tr("CheckAgain", "Check again")
+                                tint: Theme.textSecondary
+                                onClicked: ipc.checkProjects(true)
+                            }
+                            LinkButton {
+                                visible: !cell.modelData.scratch
+                                text: side.tr("RemoveShort", "Remove")
+                                tint: Theme.textDim
+                                onClicked: ipc.removeProject(cell.modelData.path)
+                            }
                         }
                     }
                 }
@@ -868,33 +1140,140 @@ Rectangle {
                     id: emptyRow
                     Item {
                         implicitHeight: 28
-                        Text {
+                        Row {
                             anchors.left: parent.left
                             anchors.leftMargin: 32
                             anchors.verticalCenter: parent.verticalCenter
-                            text: cell.modelData.allSettled ? Format.tr(side.dict, "AllSettled", "All settled. Nice.")
-                                                            : Format.tr(side.dict, "NoChatsYet", "No chats yet")
-                            color: Theme.textDim
-                            font.family: Theme.sans
-                            font.pixelSize: 13
+                            spacing: 10
+                            Text {
+                                text: cell.modelData.allSettled ? side.tr("AllSettled", "All settled. Nice.")
+                                                                : side.tr("NoChatsYet", "No chats yet")
+                                color: Theme.textDim
+                                font.family: Theme.sans
+                                font.pixelSize: 13
+                            }
+                            LinkButton {
+                                visible: !cell.modelData.allSettled && (cell.modelData.path || "").length > 0
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: side.tr("StartChat", "Start one")
+                                onClicked: side.newChatInRequested(cell.modelData.path)
+                            }
                         }
                     }
                 }
             }
 
-            Text {
+            // Nothing to show: loading, no match, empty filter, or a first start.
+            Item {
                 visible: side.rows.length === 0
-                anchors.top: parent.top
-                anchors.topMargin: 16
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.leftMargin: 10
-                anchors.rightMargin: 10
-                wrapMode: Text.WordWrap
-                text: filter.text.length > 0 ? side.t("ChatsNoMatch").replace("{q}", filter.text) : side.t("ChatsEmpty")
-                color: Theme.textDim
-                font.family: Theme.sans
-                font.pixelSize: 14
+                anchors.fill: parent
+
+                // Loading: quiet placeholders where the chats will be.
+                Column {
+                    visible: !ipc.workspaceReady
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.topMargin: 6
+                    spacing: 8
+                    Repeater {
+                        model: 7
+                        delegate: Rectangle {
+                            required property int index
+                            x: index % 3 === 0 ? 6 : 28
+                            width: (index % 3 === 0 ? 0.55 : 0.78 - (index % 2) * 0.18) * parent.width
+                            height: 14
+                            radius: 7
+                            color: Theme.hover
+                            SequentialAnimation on opacity {
+                                loops: Animation.Infinite
+                                running: !ipc.workspaceReady
+                                NumberAnimation { to: 0.45; duration: 700; easing.type: Easing.InOutSine }
+                                NumberAnimation { to: 1.0; duration: 700; easing.type: Easing.InOutSine }
+                            }
+                        }
+                    }
+                }
+
+                ColumnLayout {
+                    visible: ipc.workspaceReady
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.topMargin: 28
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    spacing: 8
+                    readonly property string kind: side.query.length > 0 ? "search" : (side.filterMode !== "all" ? "filter" : "first")
+                    Rectangle {
+                        Layout.alignment: Qt.AlignHCenter
+                        width: 44
+                        height: 44
+                        radius: 22
+                        color: Theme.hover
+                        Icon {
+                            anchors.centerIn: parent
+                            name: parent.parent.kind === "search" ? "search"
+                                : side.filterMode === "running" ? "loader"
+                                : side.filterMode === "pinned" ? "pin"
+                                : side.filterMode === "unread" ? "check-circle" : "message-square"
+                            size: 20
+                            color: Theme.textDim
+                        }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: parent.kind === "search" ? side.t("ChatsNoMatch").replace("{q}", side.query)
+                            : parent.kind === "filter" ? (side.filterMode === "unread" ? side.tr("NoUnread", "You're all caught up")
+                                                        : side.filterMode === "running" ? side.tr("NoRunning", "Nothing is running")
+                                                        : side.tr("NoPinned", "No pinned chats"))
+                            : side.t("ChatsEmpty")
+                        color: Theme.textSecondary
+                        font.family: Theme.sans
+                        font.pixelSize: 14
+                        font.weight: Font.Medium
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: parent.kind !== "search"
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: parent.kind === "filter" ? (side.filterMode === "pinned" ? side.tr("NoPinnedHint", "Pin a chat from its menu to keep it here.")
+                                                         : side.filterMode === "running" ? side.tr("NoRunningHint", "Chats working in the background show here.")
+                                                         : side.tr("NoUnreadHint", "New replies show here."))
+                            : side.tr("FirstStartHint", "Start a chat, or add a project folder to work in.")
+                        color: Theme.textDim
+                        font.family: Theme.sans
+                        font.pixelSize: 12
+                    }
+                    Row {
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.topMargin: 4
+                        spacing: 16
+                        LinkButton {
+                            visible: parent.parent.kind === "search"
+                            text: side.tr("ClearSearch", "Clear search")
+                            onClicked: filter.text = ""
+                        }
+                        LinkButton {
+                            visible: parent.parent.kind === "filter"
+                            text: side.tr("ShowAllChats", "Show all chats")
+                            onClicked: side.filterMode = "all"
+                        }
+                        LinkButton {
+                            visible: parent.parent.kind === "first"
+                            text: side.t("NewChat")
+                            onClicked: side.newChatRequested()
+                        }
+                        LinkButton {
+                            visible: parent.parent.kind === "first"
+                            text: side.tr("AddFolder", "Add folder")
+                            onClicked: side.addProjectRequested()
+                        }
+                    }
+                }
             }
         }
 
@@ -947,6 +1326,9 @@ Rectangle {
             radius: 8
             color: (cardArea.containsMouse || accountMenu.opened) ? Theme.hover : "transparent"
             RowLayout {
+                // Above the card's click area, so the Pilot button gets its own clicks; the rest
+                // of the row has no mouse handling and passes clicks through to open the menu.
+                z: 2
                 anchors.fill: parent
                 anchors.leftMargin: 8
                 anchors.rightMargin: 8
@@ -975,6 +1357,17 @@ Rectangle {
                         font.family: Theme.sans
                         font.pixelSize: 12
                     }
+                }
+                // Serika Pilot, beside your profile: lets Serika control this computer in the open chat.
+                IconButton {
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    icon: "monitor"
+                    iconSize: 16
+                    active: ipc.pilotMode
+                    tip: (ipc.pilotMode ? Format.tr(side.dict, "PilotOff", "Turn off Serika Pilot") : Format.tr(side.dict, "PilotOn", "Serika Pilot: let Serika control this computer"))
+                         + (Qt.platform.os === "osx" ? "  ⌘⇧P" : "  Ctrl+Shift+P")
+                    onClicked: ipc.pilotMode = !ipc.pilotMode
                 }
                 Icon { name: "chevron-up"; size: 16; color: Theme.textDim }
             }
@@ -1013,6 +1406,129 @@ Rectangle {
         }
     }
 
+    // What you are dragging, under the pointer.
+    Item {
+        id: ghostLayer
+        anchors.fill: parent
+        z: 100
+        visible: side.dragKind !== ""
+
+        // A folder: the row itself, lifted.
+        Rectangle {
+            id: folderGhost
+            visible: side.dragKind === "folder"
+            readonly property bool pinnedNow: {
+                const f = side.dragOrder.filter(function (o) { return o.path === side.dragPath })[0]
+                return f ? f.pinned : false
+            }
+            x: list.mapToItem(side, 0, 0).x
+            width: list.width
+            height: side.rowHeight
+            y: Math.max(list.mapToItem(side, 0, 0).y - side.rowHeight / 2,
+                        Math.min(list.mapToItem(side, 0, list.height).y - side.rowHeight / 2, side.dragPoint.y - side.grabY - side.dragShift))
+            // Glides to its slot as the list folds, then follows the pointer exactly.
+            Behavior on y { enabled: ghostSettle.running; NumberAnimation { duration: Theme.motionBase; easing.type: Theme.easeEmphasis } }
+            Timer { id: ghostSettle; interval: Theme.motionBase }
+            radius: 8
+            color: Theme.raised
+            border.width: 1
+            border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.55)
+            scale: visible ? 1.02 : 1
+            Behavior on scale { NumberAnimation { duration: Theme.motionFast; easing.type: Theme.easeOut } }
+            // Soft shadow
+            Rectangle {
+                z: -1
+                anchors.fill: parent
+                anchors.topMargin: 3
+                anchors.bottomMargin: -5
+                anchors.leftMargin: 2
+                anchors.rightMargin: 2
+                radius: 10
+                color: Theme.light ? "#22000000" : "#66000000"
+            }
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 30
+                anchors.rightMargin: 12
+                spacing: 8
+                Icon {
+                    name: folderGhost.pinnedNow ? "pin" : "folder"
+                    size: folderGhost.pinnedNow ? 14 : 16
+                    color: folderGhost.pinnedNow ? Theme.accentSecondary : Theme.textSecondary
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: side.dragRow.name || ""
+                    elide: Text.ElideRight
+                    color: Theme.text
+                    font.family: Theme.sans
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                }
+                Text {
+                    text: (side.dragRow.total || 0) > 0 ? side.tr("ChatCount", "{n} chats", { n: side.dragRow.total }) : ""
+                    color: Theme.textDim
+                    font.family: Theme.sans
+                    font.pixelSize: 12
+                }
+            }
+        }
+
+        // A chat: a small card with its title and where it would go.
+        Rectangle {
+            id: chatGhost
+            visible: side.dragKind === "chat"
+            x: Math.min(side.width - width - 6, side.dragPoint.x + 14)
+            y: side.dragPoint.y + 10
+            width: Math.min(side.width - 24, chatGhostCol.implicitWidth + 24)
+            height: chatGhostCol.implicitHeight + 14
+            radius: 10
+            color: Theme.raised
+            border.width: 1
+            border.color: side.dropPath.length > 0 ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7) : Theme.border
+            Rectangle {
+                z: -1
+                anchors.fill: parent
+                anchors.topMargin: 3
+                anchors.bottomMargin: -5
+                radius: 12
+                color: Theme.light ? "#22000000" : "#66000000"
+            }
+            Column {
+                id: chatGhostCol
+                anchors.left: parent.left
+                anchors.leftMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, side.width - 48)
+                spacing: 2
+                Row {
+                    spacing: 7
+                    Icon { anchors.verticalCenter: parent.verticalCenter; name: "message-square"; size: 13; color: Theme.textSecondary }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(implicitWidth, side.width - 80)
+                        text: side.dragTitle
+                        elide: Text.ElideRight
+                        color: Theme.text
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                    }
+                }
+                Text {
+                    text: {
+                        if (side.dropPath.length === 0) return side.tr("DropOnFolder", "Drop on a folder to move it")
+                        const head = side.rows.filter(function (r) { return r.kind === "project" && r.path === side.dropPath })[0]
+                        return side.tr("MoveToFolder", "Move to {name}", { name: head ? head.name : "" })
+                    }
+                    color: side.dropPath.length > 0 ? Theme.accentSecondary : Theme.textDim
+                    font.family: Theme.sans
+                    font.pixelSize: 11
+                }
+            }
+        }
+    }
+
     // Collapsed rail
     ColumnLayout {
         anchors.fill: parent
@@ -1023,14 +1539,15 @@ Rectangle {
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 120 } }
 
-        IconButton { Layout.alignment: Qt.AlignHCenter; icon: "sidebar"; onClicked: side.toggleRequested() }
-        IconButton { Layout.alignment: Qt.AlignHCenter; icon: "edit"; onClicked: side.newChatRequested() }
+        IconButton { Layout.alignment: Qt.AlignHCenter; icon: "sidebar"; tip: side.tr("OpenSidebar", "Open sidebar"); onClicked: side.toggleRequested() }
+        IconButton { Layout.alignment: Qt.AlignHCenter; icon: "edit"; tip: side.t("NewChat"); onClicked: side.newChatRequested() }
         IconButton {
             Layout.alignment: Qt.AlignHCenter
             icon: "search"
+            tip: side.t("SearchChats")
             onClicked: { side.toggleRequested(); Qt.callLater(side.focusSearch) }
         }
-        IconButton { Layout.alignment: Qt.AlignHCenter; icon: "folder-plus"; onClicked: side.addProjectRequested() }
+        IconButton { Layout.alignment: Qt.AlignHCenter; icon: "folder-plus"; tip: side.tr("AddProject", "Add project folder"); onClicked: side.addProjectRequested() }
         Item { Layout.fillHeight: true }
         IconButton { Layout.alignment: Qt.AlignHCenter; icon: "pie-chart"; onClicked: side.settingsRequested("account") }
         Avatar {

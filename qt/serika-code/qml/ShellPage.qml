@@ -788,6 +788,7 @@ Item {
             else if (id === "settings") shell.openSettings("general")
             else if (id === "appearance") shell.openSettings("appearance")
             else if (id === "shortcuts") shortcuts.open()
+            else if (id === "pilot") { if (pilot.armed) pilot.stop(); else ipc.pilotMode = !ipc.pilotMode; composer.focusInput() }
         }
     }
     Shortcut { sequence: "Ctrl+Shift+S"; onActivated: shell.toggleSidebar() }
@@ -797,6 +798,8 @@ Item {
     Shortcut { sequence: "Ctrl+Shift+M"; onActivated: header.openModels() }
     Shortcut { sequence: "Ctrl+Shift+A"; onActivated: shell.togglePanel("agents") }
     Shortcut { sequence: "Ctrl+Shift+G"; onActivated: shell.togglePanel("git") }
+    // Serika Pilot: turn computer control on or off for this chat, or stop it while it runs.
+    Shortcut { sequence: "Ctrl+Shift+P"; onActivated: pilot.armed ? pilot.stop() : (ipc.pilotMode = !ipc.pilotMode) }
     // Ctrl+1..9 open the chats in sidebar order; Ctrl+Tab steps through them.
     Repeater {
         model: 9

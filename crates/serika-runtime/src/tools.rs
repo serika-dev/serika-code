@@ -32,6 +32,8 @@ pub struct ToolContext<'a> {
     pub skills: &'a [crate::skills::Skill],
     /// Live MCP connections for `mcp__server__tool` calls.
     pub mcp: &'a crate::mcp_hub::McpHub,
+    /// Serika Pilot, when computer control is on for this chat.
+    pub computer: Option<&'a crate::computer::ComputerHost>,
 }
 
 pub struct ToolOutcome {
@@ -114,6 +116,7 @@ async fn dispatch(name: &str, args: &Value, ctx: &ToolContext<'_>, id: &str) -> 
         }
         "web_search" | "websearch" => web_search(args, ctx).await,
         name if name.starts_with("mcp__") => mcp_tool(name, args, ctx).await,
+        name if crate::computer::is_tool(name) => computer_tool(name, args, ctx).await,
         "browser_open" | "browser_snapshot" | "browser_click" | "browser_type" | "browser_press"
         | "browser_scroll" | "browser_back" | "browser_new_tab" | "browser_switch_tab" => {
             browser_tool(name, args, ctx).await
@@ -134,6 +137,27 @@ async fn mcp_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Result<Don
         Ok(result) => Ok((crate::mcp_hub::result_text(&result), !result.is_error, None)),
         Err(message) => Ok((message, false, None)),
     }
+}
+
+/// Serika Pilot. Consent, permission modes and approvals live in `computer.rs`, shared with
+/// the MCP path. The screenshot stays with the host; the agent loop attaches it to the results.
+async fn computer_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {
+    let Some(host) = ctx.computer else {
+        return Ok((
+            "Computer control is off for this chat. The user can turn on \"Control computer\" in Serika's message box.".into(),
+            false,
+            None,
+        ));
+    };
+    let outcome = host.call(name, args, ctx.approvals, Some(ctx.cancel), ctx.yes).await;
+    if ctx.cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let mut text = outcome.text;
+    if let Some(shot) = &outcome.shot {
+        text.push_str(&format!("\n(The {}x{} screenshot is attached to this message.)", shot.width, shot.height));
+    }
+    Ok((text, outcome.ok, None))
 }
 
 async fn web_search(args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {

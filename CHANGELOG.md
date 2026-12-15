@@ -5,6 +5,20 @@ All notable changes to Serika Code are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Serika Pilot: let a chat control your computer.** Turn on "Control computer" in the
+  message box (or Ctrl/⌘ Shift P, or the command palette) and the agent sees your screen and
+  uses the mouse and keyboard to do the task: it clicks, types, scrolls and drags while a soft
+  glow marks the screen, a ring shows where it is about to click, and a floating Pilot bar
+  says what it is doing ("Clicking Save…"), with Stop, a mouse-speed slider and a box to
+  redirect it mid-task. It can also draw on the screen (circles, arrows, boxes, notes and a
+  caption) to show you how to do something. It asks before it starts, and asks you to review
+  before sending a message, submitting, buying or permanently deleting anything (Allow is held
+  for three seconds). You always win: moving the mouse or typing pauses it, Esc twice or the
+  shortcut stops it. Read-only mode can only look and point. Works with Serika models and with
+  your Claude Code and Codex subscriptions (over Serika's MCP server). Screenshots stay in
+  memory and only the newest one is sent to the model. Windows, macOS (needs Screen Recording
+  and Accessibility, which Pilot helps you turn on) and Linux on X11; on Wayland Pilot can only
+  look (with grim) and says so.
 - **Threads work like an inbox.** Settle a thread when you are done with it (✓ on the row,
   in the header, or Ctrl/⌘ E): it moves to a "settled" shelf under its project and the next
   thread that needs you opens. Your next message in it brings it back. Pin threads to the
@@ -18,6 +32,19 @@ All notable changes to Serika Code are documented in this file.
   seconds. Delete no longer asks first.
 - **Folders:** pin a folder to the top of the sidebar, and give it a name of your own there
   (the folder on disk keeps its name).
+- **Arrange folders your way.** Drag a folder up or down in the sidebar (the others slide
+  aside) and it stays there, also after a restart; drag it into or out of the Pinned group to
+  pin or unpin it. Move up / Move down in its menu (or Ctrl/⌘ ↑/↓) does the same from the
+  keyboard, and "Reset folder order" in the sort menu hands the order back to the sort. A new
+  folder shows on top. Drag a chat onto a folder to move it there.
+- **A better sidebar.** Filters under the search (All, Unread, Running, Pinned, with counts);
+  keyboard use once the list has focus (↑/↓, Enter, ←/→ to fold, E to settle, F2 to rename,
+  Delete); right-click any chat or folder for its menu; folded folders stay folded after a
+  restart, with Collapse all / Expand all next to the heading; folder headings show their
+  chat count, what is running or waiting, unread replies when folded, and a "+" for a new
+  chat there; a missing folder offers Locate, Check again and Remove right under its name;
+  "Show fewer" after "Show more"; clearer empty, loading and no-match states; rows slide
+  instead of jumping, and long lists of chats stay quick.
 
 ### Fixed
 - The side panel starts at the top of the window like the sidebar, instead of under an

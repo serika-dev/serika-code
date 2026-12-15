@@ -1112,6 +1112,7 @@ impl<'a> Chat<'a> {
             events: tx,
             cancel: cancel.clone(),
             attachments: req.files,
+            computer: false,
         });
         let hint = if self.ui.is_some() { "esc to interrupt" } else { "ctrl+c to interrupt" };
         self.turn = Some(Turn { view: TurnView::new(self.width(), hint), cancel, kind: req.kind, stopping: false });

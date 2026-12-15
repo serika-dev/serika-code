@@ -65,6 +65,8 @@ qt_add_executable(serika-code
     src/main.cpp
     src/ipcclient.cpp
     src/ipcclient.h
+    src/pilot.cpp
+    src/pilot.h
     src/turnmodel.cpp
     src/turnmodel.h
     src/windowchrome.cpp
@@ -104,7 +106,7 @@ if(WIN32)
 endif()
 
 if(APPLE)
-    target_sources(serika-code PRIVATE src/windowchrome_mac.mm)
+    target_sources(serika-code PRIVATE src/windowchrome_mac.mm src/pilot_mac.mm)
     target_link_libraries(serika-code PRIVATE "-framework AppKit")
 
     # The Dock and Finder icon, built from the same PNGs as the Windows .ico.
