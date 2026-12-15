@@ -14,8 +14,22 @@ Sheet {
     ColumnLayout {
         x: 24
         width: parent.width - 48
-        spacing: 14
+        spacing: 16
 
+        Item { Layout.preferredHeight: 2 }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 14
+            // A small amber badge: this costs more than usual.
+            Rectangle {
+                Layout.alignment: Qt.AlignTop
+                implicitWidth: 40
+                implicitHeight: 40
+                radius: 12
+                color: Qt.rgba(Theme.warning.r, Theme.warning.g, Theme.warning.b, 0.14)
+                Icon { anchors.centerIn: parent; name: "zap"; size: 18; color: Theme.warning }
+            }
         Text {
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
@@ -26,17 +40,18 @@ Sheet {
             font.pixelSize: 14
             lineHeight: 1.25
         }
+        }
 
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: tips.implicitHeight + 24
-            radius: 10
+            implicitHeight: tips.implicitHeight + 28
+            radius: 12
             color: Theme.hover
             ColumnLayout {
                 id: tips
                 anchors.fill: parent
-                anchors.margins: 12
-                spacing: 6
+                anchors.margins: 14
+                spacing: 8
                 Repeater {
                     model: [
                         sheet.tr("PilotUsageTip1", "Give one clear goal per task; vague requests take more steps."),
@@ -104,5 +119,8 @@ Sheet {
                 onClicked: { ipc.confirmPilotMode(dontAsk.checked); sheet.close() }
             }
         }
+
+        // Breathing room under the buttons, matching the space above the text.
+        Item { Layout.preferredHeight: 8 }
     }
 }
