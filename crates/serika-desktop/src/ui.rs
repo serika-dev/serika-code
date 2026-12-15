@@ -1433,6 +1433,7 @@ impl SerikaApp {
                 permission: "standard".into(),
                 updated_at: now - 3600 * 2,
                 created_at: now - 3600 * 2,
+                ..Default::default()
             },
             SessionSummary {
                 id: "sess_02".into(),
@@ -1442,6 +1443,7 @@ impl SerikaApp {
                 permission: "standard".into(),
                 updated_at: now - 3600 * 24,
                 created_at: now - 3600 * 24,
+                ..Default::default()
             },
             SessionSummary {
                 id: "sess_03".into(),
@@ -1451,6 +1453,7 @@ impl SerikaApp {
                 permission: "standard".into(),
                 updated_at: now - 86400 * 8,
                 created_at: now - 86400 * 8,
+                ..Default::default()
             },
             SessionSummary {
                 id: "sess_04".into(),
@@ -1460,6 +1463,7 @@ impl SerikaApp {
                 permission: "standard".into(),
                 updated_at: now - 86400 * 10,
                 created_at: now - 86400 * 10,
+                ..Default::default()
             },
             SessionSummary {
                 id: "sess_05".into(),
@@ -1469,6 +1473,7 @@ impl SerikaApp {
                 permission: "standard".into(),
                 updated_at: now - 86400 * 12,
                 created_at: now - 86400 * 12,
+                ..Default::default()
             },
             SessionSummary {
                 id: "sess_06".into(),
@@ -1478,6 +1483,7 @@ impl SerikaApp {
                 permission: "standard".into(),
                 updated_at: now - 86400 * 15,
                 created_at: now - 86400 * 15,
+                ..Default::default()
             },
             SessionSummary {
                 id: "sess_07".into(),
@@ -1487,6 +1493,7 @@ impl SerikaApp {
                 permission: "standard".into(),
                 updated_at: now - 86400 * 18,
                 created_at: now - 86400 * 18,
+                ..Default::default()
             },
         ];
 

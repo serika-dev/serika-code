@@ -4,6 +4,18 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Threads work like an inbox.** Settle a thread when you are done with it (✓ on the row,
+  in the header, or Ctrl/⌘ E): it moves to a "settled" shelf under its project and the next
+  thread that needs you opens. Your next message in it brings it back. Pin threads to the
+  top, snooze one until later (1 or 3 hours, this evening, tomorrow 9:00, next week), and see
+  a dot on threads with a reply you have not read yet, also after a restart. A running or
+  waiting thread always shows, snoozed or not.
+
+### Fixed
+- The side panel starts at the top of the window like the sidebar, instead of under an
+  empty band, and its buttons stay clear of the window's own buttons.
+
 ## [0.2.4] - 2026-12-14
 
 ### Added

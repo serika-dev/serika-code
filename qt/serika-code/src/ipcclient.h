@@ -245,6 +245,14 @@ public:
     Q_INVOKABLE void newChatIn(const QString &folder);
     Q_INVOKABLE void renameSession(const QString &id, const QString &title);
     Q_INVOKABLE void deleteSession(const QString &id);
+    // Thread inbox (like T3 Code). Settle = you have dealt with it: it moves to the settled shelf
+    // until your next message in it. Snooze hides it until `untilSecs` (0 wakes it now).
+    Q_INVOKABLE void settleSession(const QString &id, bool settled = true);
+    Q_INVOKABLE void pinSession(const QString &id, bool pinned = true);
+    Q_INVOKABLE void snoozeSession(const QString &id, qint64 untilSecs);
+    // Settle and, if it is the chat on screen, open the next thread in that project that still
+    // needs you (or a new chat when none is left).
+    Q_INVOKABLE void settleAndAdvance(const QString &id);
     Q_INVOKABLE void chooseModel(const QString &id);
     Q_INVOKABLE void setLocale(const QString &code);
     Q_INVOKABLE void setTheme(const QString &name);
@@ -515,6 +523,8 @@ private:
 
     QVariantList m_projects;
     QVariantList m_sessions;
+    void patchSession(const QString &id, const QString &key, const QVariant &value);
+    void markSeen(const QString &id);
     QString m_activeSession;
     TurnModel *m_view = new TurnModel(this);
     QVariantList m_diffs;

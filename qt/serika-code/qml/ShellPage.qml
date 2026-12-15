@@ -458,17 +458,20 @@ Item {
         }
     }
 
-    // Right dock: full height under the title row, resized from its left edge.
+    // Right dock: the full height of the window, like the sidebar, resized from its left edge.
+    // It used to start under a 52 px title row, which left an empty band above it.
     Inspector {
         id: rightDock
         where: "right"
         readonly property bool full: shell.maximizedDock === "right"
         readonly property real gap: 8
-        readonly property real titleRow: 52
         x: full ? sidebar.width + gap : shell.width - width - gap
-        y: titleRow
+        y: gap
         width: full ? shell.width - sidebar.width - 2 * gap : shell.clampRight(shell.rightWidth)
-        height: shell.height - titleRow - gap
+        height: shell.height - 2 * gap
+        // The app draws minimize / maximize / close at the top right on Windows and Linux;
+        // keep the tab bar's own buttons clear of them. macOS uses native buttons on the left.
+        topRightReserve: winChrome !== null && winChrome.nativeTitleBar ? 0 : 132
         z: full ? 3 : 1
         open: shell.rightOpen && (shell.maximizedDock === "" || full)
         tabs: shell.rightTabs
@@ -765,6 +768,8 @@ Item {
     }
 
     Shortcut { sequence: "Ctrl+N"; onActivated: shell.newChat() }
+    // Settle the open thread (done) and go to the next one that needs you.
+    Shortcut { sequence: "Ctrl+E"; enabled: ipc.activeSession.length > 0; onActivated: ipc.settleAndAdvance(ipc.activeSession) }
     Timer { id: paletteTimer; interval: 400; onTriggered: commandPalette.open() }
     Timer { id: projectTimer; interval: 1500; onTriggered: sidebar.openProjectSettings() }
     Shortcut { sequences: ["Ctrl+K", "Ctrl+P"]; onActivated: commandPalette.opened ? commandPalette.close() : commandPalette.open() }

@@ -6,7 +6,7 @@ use rusqlite::{params, Connection};
 use crate::error::{Error, Result};
 use crate::permissions::PermissionMode;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionSummary {
     pub id: String,
     pub project_path: String,
@@ -15,6 +15,32 @@ pub struct SessionSummary {
     pub permission: String,
     pub updated_at: i64,
     pub created_at: i64,
+    /// When the user settled the thread (dealt with it). Cleared by their next message.
+    pub settled_at: Option<i64>,
+    /// Pinned threads stay at the top of their project.
+    pub pinned_at: Option<i64>,
+    /// Hidden until this time (seconds), unless something needs the user first.
+    pub snoozed_until: Option<i64>,
+    /// When the user last had the thread open; newer activity is unread.
+    pub seen_at: Option<i64>,
+}
+
+const SUMMARY_COLUMNS: &str = "id, project_path, title, model_id, permission, updated_at, created_at, settled_at, pinned_at, snoozed_until, seen_at";
+
+fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    Ok(SessionSummary {
+        id: row.get(0)?,
+        project_path: row.get(1)?,
+        title: row.get(2)?,
+        model_id: row.get(3)?,
+        permission: row.get(4)?,
+        updated_at: row.get(5)?,
+        created_at: row.get(6)?,
+        settled_at: row.get(7)?,
+        pinned_at: row.get(8)?,
+        snoozed_until: row.get(9)?,
+        seen_at: row.get(10)?,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +166,11 @@ impl SessionStore {
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN model TEXT", []);
         let _ = conn.execute("ALTER TABLE provider_sessions ADD COLUMN synced_through INTEGER", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN parent_id TEXT", []);
+        // Thread inbox: settled, pinned, snoozed, and last seen (all unix seconds, NULL when unset).
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN settled_at INTEGER", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN snoozed_until INTEGER", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN seen_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         Ok(Self {
             conn: Mutex::new(conn),
@@ -240,20 +271,9 @@ impl SessionStore {
     pub fn list(&self, project: Option<&Path>) -> Result<Vec<SessionSummary>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, project_path, title, model_id, permission, updated_at, created_at
-             FROM sessions WHERE parent_id IS NULL ORDER BY updated_at DESC LIMIT 200",
+            &format!("SELECT {SUMMARY_COLUMNS} FROM sessions WHERE parent_id IS NULL ORDER BY updated_at DESC LIMIT 400"),
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(SessionSummary {
-                id: row.get(0)?,
-                project_path: row.get(1)?,
-                title: row.get(2)?,
-                model_id: row.get(3)?,
-                permission: row.get(4)?,
-                updated_at: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map([], summary_from_row)?;
         let mut sessions = Vec::new();
         let wanted = project.map(|path| {
             dunce::canonicalize(path)
@@ -280,6 +300,54 @@ impl SessionStore {
         Ok(sessions)
     }
 
+    /// Settle a thread (the user has dealt with it) or bring it back. Settling also ends a snooze.
+    /// The thread keeps its place in time: `updated_at` is not touched.
+    pub fn set_settled(&self, id: &str, settled: bool) -> Result<()> {
+        let conn = self.lock();
+        let count = if settled {
+            conn.execute(
+                "UPDATE sessions SET settled_at = ?1, snoozed_until = NULL WHERE id = ?2",
+                params![now_secs(), id],
+            )?
+        } else {
+            conn.execute("UPDATE sessions SET settled_at = NULL WHERE id = ?1", params![id])?
+        };
+        if count == 0 {
+            return Err(Error::msg("session not found"));
+        }
+        Ok(())
+    }
+
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let conn = self.lock();
+        let value = pinned.then(now_secs);
+        let count = conn.execute("UPDATE sessions SET pinned_at = ?1 WHERE id = ?2", params![value, id])?;
+        if count == 0 {
+            return Err(Error::msg("session not found"));
+        }
+        Ok(())
+    }
+
+    /// Hide a thread until `until` (unix seconds), or wake it now with `None`.
+    pub fn set_snoozed(&self, id: &str, until: Option<i64>) -> Result<()> {
+        let conn = self.lock();
+        let count = conn.execute(
+            "UPDATE sessions SET snoozed_until = ?1, settled_at = CASE WHEN ?1 IS NULL THEN settled_at ELSE NULL END WHERE id = ?2",
+            params![until, id],
+        )?;
+        if count == 0 {
+            return Err(Error::msg("session not found"));
+        }
+        Ok(())
+    }
+
+    /// The user looked at the thread: activity up to now is read.
+    pub fn mark_seen(&self, id: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute("UPDATE sessions SET seen_at = ?1 WHERE id = ?2", params![now_secs(), id])?;
+        Ok(())
+    }
+
     /// Mark a chat as a sub-agent of another. Sub-agent chats stay out of the chat list.
     pub fn set_parent(&self, id: &str, parent: &str) -> Result<()> {
         let conn = self.lock();
@@ -299,40 +367,18 @@ impl SessionStore {
     pub fn children(&self, parent: &str) -> Result<Vec<SessionSummary>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, project_path, title, model_id, permission, updated_at, created_at
-             FROM sessions WHERE parent_id = ?1 ORDER BY created_at ASC",
+            &format!("SELECT {SUMMARY_COLUMNS} FROM sessions WHERE parent_id = ?1 ORDER BY created_at ASC"),
         )?;
-        let rows = stmt.query_map(params![parent], |row| {
-            Ok(SessionSummary {
-                id: row.get(0)?,
-                project_path: row.get(1)?,
-                title: row.get(2)?,
-                model_id: row.get(3)?,
-                permission: row.get(4)?,
-                updated_at: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![parent], summary_from_row)?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Error::from)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionSummary>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, project_path, title, model_id, permission, updated_at, created_at
-             FROM sessions WHERE id = ?1",
+            &format!("SELECT {SUMMARY_COLUMNS} FROM sessions WHERE id = ?1"),
         )?;
-        let mut rows = stmt.query_map(params![id], |row| {
-            Ok(SessionSummary {
-                id: row.get(0)?,
-                project_path: row.get(1)?,
-                title: row.get(2)?,
-                model_id: row.get(3)?,
-                permission: row.get(4)?,
-                updated_at: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![id], summary_from_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
             None => Ok(None),
@@ -533,8 +579,9 @@ impl SessionStore {
             params![session_id, content, attachments, now_secs()],
         )?;
         let id = conn.last_insert_rowid();
+        // A new message from the user reopens a settled or snoozed thread.
         conn.execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            "UPDATE sessions SET updated_at = ?1, seen_at = ?1, settled_at = NULL, snoozed_until = NULL WHERE id = ?2",
             params![now_secs(), session_id],
         )?;
         Ok(id)
@@ -1008,4 +1055,38 @@ mod tests {
         assert_eq!(store.user_turns("s1").unwrap().len(), 3);
         assert!(store.fork("s1", 9, "s3").is_err());
     }
+
+    #[test]
+    fn threads_settle_pin_snooze_and_reopen_on_a_new_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(&dir.path().join("s.db")).unwrap();
+        let id = "t1".to_string();
+        store.create(&id, dir.path(), "first", "m", PermissionMode::Standard).unwrap();
+        let row = |store: &SessionStore| store.get(&id).unwrap().unwrap();
+        assert!(row(&store).settled_at.is_none());
+
+        let before = row(&store).updated_at;
+        store.set_settled(&id, true).unwrap();
+        assert!(row(&store).settled_at.is_some());
+        assert_eq!(row(&store).updated_at, before, "settling keeps the thread's place");
+
+        store.set_pinned(&id, true).unwrap();
+        assert!(row(&store).pinned_at.is_some());
+        store.set_snoozed(&id, Some(4_102_444_800)).unwrap();
+        assert_eq!(row(&store).snoozed_until, Some(4_102_444_800));
+        assert!(row(&store).settled_at.is_none(), "snoozing takes it off the settled shelf");
+
+        store.set_settled(&id, true).unwrap();
+        assert!(row(&store).snoozed_until.is_none(), "settling ends a snooze");
+
+        // An internal message (tool results) does not reopen it; the user's next message does.
+        store.append_message(&id, "user", "Tool results:\nok").unwrap();
+        assert!(row(&store).settled_at.is_some());
+        store.append_user_message(&id, "one more thing", None).unwrap();
+        let after = row(&store);
+        assert!(after.settled_at.is_none());
+        assert!(after.seen_at.is_some());
+        assert!(store.list(None).unwrap().iter().any(|s| s.id == id && s.pinned_at.is_some()));
+    }
+
 }

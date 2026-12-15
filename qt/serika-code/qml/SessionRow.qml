@@ -2,7 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// One history row: click to open, double-click or ⋯ to rename, ⋯ to delete.
+// One thread: click to open, ✓ to settle it (done; it moves to the settled shelf), ⋯ for
+// rename, pin, snooze and delete. Double-click renames.
 Rectangle {
     id: row
     property string sessionId: ""
@@ -14,6 +15,13 @@ Rectangle {
     property bool confirming: false
     property bool draft: false           // a new chat with no message yet
     property bool unsent: false          // text typed but not sent
+    property string state: "active"      // active, working, settled or snoozed (Format.threadState)
+    property bool pinned: false
+    property int snoozedUntil: 0         // unix seconds
+    property bool unread: false          // a reply came in since you last had it open
+    readonly property bool settled: state === "settled"
+    readonly property bool snoozed: state === "snoozed"
+    readonly property bool hot: area.containsMouse || menuButton.hovered || menu.opened || stopButton.hovered || settleButton.hovered
     readonly property var dict: ipc.strings
     // "running", "waiting" (for your approval), "done" (finished while you were elsewhere) or ""
     readonly property string live: ipc.liveChats[sessionId] || ""
@@ -21,6 +29,9 @@ Rectangle {
 
     implicitHeight: 36
     radius: 8
+    // A settled thread reads as done: quieter, until you hover it.
+    opacity: settled && !active && !hot ? 0.62 : 1
+    Behavior on opacity { NumberAnimation { duration: Theme.motionFast } }
     color: confirming ? Theme.dangerSoft : (active ? Theme.active : (area.containsMouse || menuButton.hovered ? Theme.hover : "transparent"))
 
     function beginEdit() {
@@ -37,18 +48,30 @@ Rectangle {
             ipc.renameSession(row.sessionId, next)
     }
 
+    // Pinned marker before the title
+    Icon {
+        id: pinMark
+        visible: row.pinned && !row.editing && !row.confirming
+        anchors.left: parent.left
+        anchors.leftMargin: 8 + row.indent
+        anchors.verticalCenter: parent.verticalCenter
+        name: "pin"
+        size: 12
+        color: Theme.accentSecondary
+    }
     // Normal row
     Text {
         visible: !row.editing && !row.confirming
         anchors.left: parent.left
-        anchors.leftMargin: 10 + row.indent
+        anchors.leftMargin: 10 + row.indent + (row.pinned ? 16 : 0)
         anchors.right: parent.right
-        anchors.rightMargin: (area.containsMouse || menuButton.hovered || menu.opened) ? (row.working ? 64 : 36)
-                           : (row.live.length > 0 ? 34 : (draftTag.visible ? draftTag.width + 14 : (row.time.length > 0 ? timeLabel.implicitWidth + 18 : 10)))
+        anchors.rightMargin: row.hot ? (settleButton.visible || row.working ? 64 : 36)
+                           : (row.live.length > 0 || unreadDot.visible ? 34 : (draftTag.visible ? draftTag.width + 14 : (row.time.length > 0 ? timeLabel.implicitWidth + 18 : 10)))
         anchors.verticalCenter: parent.verticalCenter
         text: row.title.length > 0 ? row.title : Format.t(row.dict, "NewChat")
         elide: Text.ElideRight
-        color: row.active ? Theme.text : (area.containsMouse ? Theme.text : Theme.textSecondary)
+        color: row.active || area.containsMouse || row.unread ? Theme.text : Theme.textSecondary
+        font.weight: row.unread && !row.active ? Font.DemiBold : Font.Normal
         font.italic: row.draft && row.title.length === 0
         font.family: Theme.sans
         font.pixelSize: 14
@@ -78,11 +101,12 @@ Rectangle {
     }
     Text {
         id: timeLabel
-        visible: !row.editing && !row.confirming && row.time.length > 0 && row.live.length === 0 && !draftTag.visible && !(area.containsMouse || menuButton.hovered || menu.opened)
+        visible: !row.editing && !row.confirming && row.time.length > 0 && row.live.length === 0 && !draftTag.visible && !unreadDot.visible && !row.hot
         anchors.right: parent.right
         anchors.rightMargin: 10
         anchors.verticalCenter: parent.verticalCenter
-        text: row.time
+        // A snoozed thread says when it comes back instead of when it last changed.
+        text: row.snoozed && row.snoozedUntil > 0 ? Format.tr(row.dict, "SnoozedUntilShort", "until {when}", { when: Format.wakeLabel(row.snoozedUntil) }) : row.time
         color: Theme.textDim
         font.family: Theme.sans
         font.pixelSize: 12
@@ -134,6 +158,18 @@ Rectangle {
                     : row.live === "waiting" ? Format.tr(row.dict, "ChatWaiting", "Waiting for your approval")
                     : Format.tr(row.dict, "ChatDone", "New reply")
     }
+    // New reply since you last had it open (kept across restarts)
+    Rectangle {
+        id: unreadDot
+        visible: row.unread && !row.active && !row.draft && !row.settled && row.live.length === 0 && !row.editing && !row.confirming && !row.hot
+        anchors.right: parent.right
+        anchors.rightMargin: 15
+        anchors.verticalCenter: parent.verticalCenter
+        width: 8
+        height: 8
+        radius: 4
+        color: Theme.accent
+    }
     MouseArea {
         id: area
         anchors.fill: parent
@@ -143,10 +179,23 @@ Rectangle {
         onClicked: ipc.openSession(row.sessionId)
         onDoubleClicked: if (!row.draft) row.beginEdit()
     }
+    // Settle (✓) an open thread, or bring a settled one back
+    IconButton {
+        id: settleButton
+        visible: !row.draft && !row.working && !row.editing && !row.confirming && row.hot
+        anchors.right: menuButton.left
+        anchors.verticalCenter: parent.verticalCenter
+        implicitWidth: 28
+        implicitHeight: 28
+        icon: row.settled ? "rotate-ccw" : "check"
+        iconSize: 14
+        tip: row.settled ? Format.tr(row.dict, "Reopen", "Reopen") : Format.tr(row.dict, "SettleThread", "Settle (done)")
+        onClicked: row.settled ? ipc.settleSession(row.sessionId, false) : ipc.settleAndAdvance(row.sessionId)
+    }
     // Stop a chat that is running in the background without opening it
     IconButton {
         id: stopButton
-        visible: row.working && !row.editing && !row.confirming && (area.containsMouse || hovered || menuButton.hovered || menu.opened)
+        visible: row.working && !row.editing && !row.confirming && row.hot
         anchors.right: menuButton.left
         anchors.verticalCenter: parent.verticalCenter
         implicitWidth: 28
@@ -158,7 +207,7 @@ Rectangle {
     }
     IconButton {
         id: menuButton
-        visible: !row.editing && !row.confirming && (area.containsMouse || hovered || menu.opened || stopButton.hovered)
+        visible: !row.editing && !row.confirming && row.hot
         anchors.right: parent.right
         anchors.rightMargin: 4
         anchors.verticalCenter: parent.verticalCenter
@@ -173,9 +222,38 @@ Rectangle {
             id: menu
             x: menuButton.width - width
             y: menuButton.height + 4
-            width: 176
+            width: 210
             contentItem: ColumnLayout {
                 spacing: 0
+                MenuRow {
+                    visible: !row.draft
+                    icon: row.settled ? "rotate-ccw" : "check-circle"
+                    label: row.settled ? Format.tr(row.dict, "Reopen", "Reopen") : Format.tr(row.dict, "SettleThread", "Settle (done)")
+                    onTriggered: { menu.close(); row.settled ? ipc.settleSession(row.sessionId, false) : ipc.settleAndAdvance(row.sessionId) }
+                }
+                MenuRow {
+                    visible: !row.draft
+                    icon: "pin"
+                    label: row.pinned ? Format.tr(row.dict, "Unpin", "Unpin") : Format.tr(row.dict, "Pin", "Pin to top")
+                    onTriggered: { menu.close(); ipc.pinSession(row.sessionId, !row.pinned) }
+                }
+                MenuRow {
+                    visible: row.snoozed
+                    icon: "sun"
+                    label: Format.tr(row.dict, "WakeNow", "Wake up now")
+                    onTriggered: { menu.close(); ipc.snoozeSession(row.sessionId, 0) }
+                }
+                // Snooze: hide until then; it comes back early if it needs you.
+                Repeater {
+                    model: row.draft || row.working ? [] : Format.snoozePresets()
+                    delegate: MenuRow {
+                        required property var modelData
+                        icon: "clock"
+                        label: Format.tr(row.dict, "SnoozeUntil", "Snooze: {when}", { when: modelData.label })
+                        onTriggered: { menu.close(); ipc.snoozeSession(row.sessionId, modelData.until) }
+                    }
+                }
+                MenuDivider { visible: !row.draft }
                 MenuRow { visible: !row.draft; icon: "edit-2"; label: Format.t(row.dict, "Rename"); onTriggered: { menu.close(); row.beginEdit() } }
                 MenuRow { icon: "trash-2"; label: Format.t(row.dict, "Delete"); danger: true; onTriggered: { menu.close(); row.confirming = true } }
             }

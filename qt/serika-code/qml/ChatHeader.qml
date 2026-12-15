@@ -124,6 +124,24 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 4
 
+        // Settle this thread (done): it goes to the settled shelf and the next thread opens.
+        // A settled thread shows a Reopen button instead.
+        IconButton {
+            id: settleButton
+            readonly property var session: {
+                for (let i = 0; i < ipc.sessions.length; ++i)
+                    if (ipc.sessions[i].id === ipc.activeSession) return ipc.sessions[i]
+                return null
+            }
+            readonly property bool settled: session !== null && !!session.settledAt
+            visible: session !== null && !ipc.running
+            icon: settled ? "rotate-ccw" : "check-circle"
+            tip: settled ? Format.tr(header.dict, "Reopen", "Reopen")
+                         : Format.tr(header.dict, "SettleThreadKey", "Settle (done) · {key}", { key: Qt.platform.os === "osx" ? "⌘E" : "Ctrl+E" })
+            active: settled
+            onClicked: settled ? ipc.settleSession(ipc.activeSession, false) : ipc.settleAndAdvance(ipc.activeSession)
+        }
+
         // Sub-agents, once this chat has any
         IconButton {
             id: panelsButton

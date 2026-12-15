@@ -14,6 +14,9 @@ Item {
     property bool maximized: false
     property bool dropTarget: false              // a dragged tab would land here
     property string dragging: ""                 // id of the tab being dragged anywhere
+    // Room kept free at the top right of the tab bar, under the window's own minimize /
+    // maximize / close buttons, when the dock reaches the top of the window.
+    property real topRightReserve: 0
     signal tabRequested(string id)
     signal tabClosed(string id)
     signal moveRequested(string id, string target)
@@ -77,7 +80,7 @@ Item {
                 id: tabBar
                 Layout.fillWidth: true
                 Layout.preferredHeight: dock.where === "bottom" ? 38 : 44
-                readonly property real room: width - controls.width - 18
+                readonly property real room: width - controls.width - 18 - dock.topRightReserve
                 readonly property bool compact: dock.tabs.length * 122 + 34 > room
 
                 Item {
@@ -255,7 +258,7 @@ Item {
                 Row {
                     id: controls
                     anchors.right: parent.right
-                    anchors.rightMargin: 6
+                    anchors.rightMargin: 6 + dock.topRightReserve
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 0
                     IconButton {

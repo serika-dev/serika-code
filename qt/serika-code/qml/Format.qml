@@ -186,6 +186,58 @@ QtObject {
         }
     }
 
+    // Where a thread sits in the inbox (like T3 Code): "working" while it runs or waits for you,
+    // "snoozed" until its wake time, "settled" once you have dealt with it, otherwise "active".
+    // A thread that needs your approval always comes back, whatever its state.
+    function threadState(s, live, now) {
+        var l = live[s.id]
+        if (l === "running" || l === "waiting") return "working"
+        if (s.snoozedUntil && s.snoozedUntil > now) return "snoozed"
+        if (s.settledAt) return "settled"
+        return "active"
+    }
+    function nowSeconds() { return Math.floor(Date.now() / 1000) }
+
+    // Snooze choices, each with its wake time (unix seconds): in 1 or 3 hours, this evening
+    // (18:00, while it is still ahead), tomorrow 9:00, and next Monday 9:00.
+    function snoozePresets() {
+        var now = new Date()
+        var at = function (d, h) { var x = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, 0, 0); return Math.floor(x.getTime() / 1000) }
+        var out = [
+            { label: "1 hour", until: Math.floor(now.getTime() / 1000) + 3600 },
+            { label: "3 hours", until: Math.floor(now.getTime() / 1000) + 3 * 3600 }
+        ]
+        if (now.getHours() < 17) out.push({ label: "this evening", until: at(now, 18) })
+        var tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+        out.push({ label: "tomorrow 9:00", until: at(tomorrow, 9) })
+        var days = (8 - now.getDay()) % 7 || 7
+        var monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days)
+        out.push({ label: "next week", until: at(monday, 9) })
+        return out
+    }
+
+    // When a snoozed thread comes back: "14:30" today, "Tue 9:00" this week, else a date.
+    function wakeLabel(seconds) {
+        if (!seconds) return ""
+        var d = new Date(seconds * 1000)
+        var now = new Date()
+        var time = d.toLocaleTimeString(Qt.locale(), "H:mm")
+        if (d.toDateString() === now.toDateString()) return time
+        if (d.getTime() - now.getTime() < 6 * 86400000) return d.toLocaleDateString(Qt.locale(), "ddd") + " " + time
+        return d.toLocaleDateString(Qt.locale(), "d MMM") + " " + time
+    }
+    function threadRow(s, path, state, extra) {
+        var row = { kind: "session", id: s.id, title: s.title || "", updatedAt: s.updatedAt, project: path,
+                    state: state, pinned: !!s.pinnedAt, snoozedUntil: s.snoozedUntil || 0,
+                    unread: (s.updatedAt || 0) > (s.seenAt || 0) + 1 && !s.draft }
+        for (var k in extra) row[k] = extra[k]
+        return row
+    }
+    function pinnedFirst(list) {
+        return list.filter(function (s) { return !!s.pinnedAt }).sort(function (a, b) { return b.pinnedAt - a.pinnedAt })
+                   .concat(list.filter(function (s) { return !s.pinnedAt }))
+    }
+
     function projectRows(projects, sessions, query, collapsed, expanded, limit, live, sort, runningFirst) {
         live = live || {}
         var q = (query || "").trim().toLowerCase()
@@ -226,27 +278,51 @@ QtObject {
             return b.latest - a.latest
         })
         var rows = []
+        var now = nowSeconds()
         heads.forEach(function (h) {
             if (q && h.chats.length === 0) return
             var path = h.p.path
             var isCollapsed = !q && collapsed && collapsed[path] === true
             var running = h.chats.filter(function (s) { return live[s.id] === "running" || live[s.id] === "waiting" })
+            // Settled and snoozed threads leave the list for their own shelves; a search finds them all.
+            var open = [], settled = [], snoozed = []
+            h.chats.forEach(function (s) {
+                var st = threadState(s, live, now)
+                if (!q && st === "settled") settled.push(s)
+                else if (!q && st === "snoozed") snoozed.push(s)
+                else open.push(s)
+            })
+            open = pinnedFirst(open)
             rows.push({ kind: "project", path: path, name: h.p.name, exists: h.p.exists !== false, current: h.p.current === true, scratch: h.p.scratch === true,
-                        count: h.chats.length, collapsed: isCollapsed, running: running.length,
+                        count: open.length, collapsed: isCollapsed, running: running.length,
                         waiting: running.some(function (s) { return live[s.id] === "waiting" }) })
             if (isCollapsed) return
             var showAll = q.length > 0 || (expanded && expanded[path] === true)
-            var shown = showAll ? h.chats : h.chats.slice(0, limit)
+            var shown = showAll ? open : open.slice(0, limit)
             // A running chat stays in view even when it is older than the ones shown.
             if (!showAll)
                 running.forEach(function (s) { if (shown.indexOf(s) < 0) shown.push(s) })
-            shown.forEach(function (s) {
-                rows.push({ kind: "session", id: s.id, title: s.title || "", updatedAt: s.updatedAt, project: path })
-            })
-            if (!showAll && h.chats.length > limit)
-                rows.push({ kind: "more", path: path, hidden: h.chats.length - limit })
+            shown.forEach(function (s) { rows.push(threadRow(s, path, threadState(s, live, now), {})) })
+            if (!showAll && open.length > limit)
+                rows.push({ kind: "more", path: path, hidden: open.length - limit })
+            if (snoozed.length > 0) {
+                var snoozeOpen = expanded && expanded["snoozed:" + path] === true
+                rows.push({ kind: "shelf", shelf: "snoozed", path: path, count: snoozed.length, open: snoozeOpen })
+                if (snoozeOpen)
+                    snoozed.sort(function (a, b) { return a.snoozedUntil - b.snoozedUntil })
+                           .forEach(function (s) { rows.push(threadRow(s, path, "snoozed", {})) })
+            }
+            if (settled.length > 0) {
+                var settledOpen = expanded && expanded["settled:" + path] === true
+                rows.push({ kind: "shelf", shelf: "settled", path: path, count: settled.length, open: settledOpen })
+                if (settledOpen)
+                    settled.sort(function (a, b) { return b.settledAt - a.settledAt })
+                           .forEach(function (s) { rows.push(threadRow(s, path, "settled", {})) })
+            }
             if (h.chats.length === 0)
                 rows.push({ kind: "empty", path: path })
+            else if (open.length === 0 && !q)
+                rows.push({ kind: "empty", path: path, allSettled: true })
         })
         return rows
     }
@@ -290,9 +366,31 @@ QtObject {
                         waiting: running.some(function (s) { return live[s.id] === "waiting" }) })
             if (isCollapsed) return
             chats.forEach(function (s) {
-                rows.push({ kind: "session", id: s.id, title: s.title || "", updatedAt: s.updatedAt, project: s.project, folder: folder(s), flat: true })
+                rows.push(threadRow(s, s.project, threadState(s, live, nowSeconds()), { folder: folder(s), flat: true }))
             })
         }
+        // Settled and snoozed threads go to their own groups at the end, closed until opened.
+        var shelved = { settled: [], snoozed: [] }
+        if (!q) {
+            var nowFlat = nowSeconds()
+            list = list.filter(function (s) {
+                var st = threadState(s, live, nowFlat)
+                if (st === "settled" || st === "snoozed") { shelved[st].push(s); return false }
+                return true
+            })
+        }
+        function pushShelf(key, label, chats) {
+            if (chats.length === 0) return
+            var closed = !(collapsed && collapsed["group:" + key] === false)
+            rows.push({ kind: "group", key: key, label: label, count: chats.length, collapsed: closed, running: 0, waiting: false, shelf: true })
+            if (closed) return
+            chats.forEach(function (s) {
+                rows.push(threadRow(s, s.project, key, { folder: folder(s), flat: true }))
+            })
+        }
+        var pinned = list.filter(function (s) { return !!s.pinnedAt }).sort(function (a, b) { return b.pinnedAt - a.pinnedAt })
+        push("pinned", "Pinned", pinned)
+        list = list.filter(function (s) { return !s.pinnedAt })
         if (runningFirst) {
             var busy = list.filter(function (s) { return live[s.id] === "running" || live[s.id] === "waiting" })
             push("running", "Running now", busy)
@@ -311,6 +409,8 @@ QtObject {
         } else {
             push("all", sort === "title" ? "All chats, A to Z" : "All chats", list)
         }
+        pushShelf("snoozed", "Snoozed", shelved.snoozed.sort(function (a, b) { return a.snoozedUntil - b.snoozedUntil }))
+        pushShelf("settled", "Settled", shelved.settled.sort(function (a, b) { return b.settledAt - a.settledAt }))
         if (rows.length === 0)
             rows.push({ kind: "empty", path: "" })
         return rows

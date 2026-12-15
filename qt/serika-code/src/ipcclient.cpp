@@ -938,6 +938,8 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
                 m_activeSession = id;
                 emit activeSessionChanged();
             }
+            // You watched it finish, so the reply is not "new".
+            markSeen(m_activeSession);
             setStatus(QString());
         } else if (event == QLatin1String("failed")) {
             setStatus(obj.value(QStringLiteral("message")).toString());
@@ -1810,6 +1812,8 @@ void IpcClient::clearQueue() {
 void IpcClient::openSession(const QString &id) {
     if (id == m_activeSession && m_view->count() > 0)
         return;
+    // You were looking at the chat you are leaving: what it has so far is read.
+    markSeen(m_activeSession);
     if (id.startsWith(QLatin1String("draft:"))) {
         if (id == m_draftKey)
             return;
@@ -1957,6 +1961,94 @@ void IpcClient::renameSession(const QString &id, const QString &title) {
     if (title.trimmed().isEmpty())
         return;
     request(QStringLiteral("sessions.rename"), {{QStringLiteral("id"), id}, {QStringLiteral("title"), title.trimmed()}}, QStringLiteral("mutated"));
+}
+
+// Change one field of a listed session at once, so the sidebar moves before the agent answers.
+void IpcClient::patchSession(const QString &id, const QString &key, const QVariant &value) {
+    for (QVariant &item : m_sessions) {
+        QVariantMap map = item.toMap();
+        if (map.value(QStringLiteral("id")).toString() != id)
+            continue;
+        map.insert(key, value);
+        item = map;
+        emit sessionsChanged();
+        return;
+    }
+}
+
+void IpcClient::markSeen(const QString &id) {
+    if (m_demo || id.isEmpty() || id.startsWith(QLatin1String("draft:")))
+        return;
+    patchSession(id, QStringLiteral("seenAt"), QDateTime::currentSecsSinceEpoch());
+    request(QStringLiteral("sessions.seen"), {{QStringLiteral("id"), id}}, QStringLiteral("background"));
+}
+
+void IpcClient::settleSession(const QString &id, bool settled) {
+    if (id.isEmpty() || id.startsWith(QLatin1String("draft:")))
+        return;
+    patchSession(id, QStringLiteral("settledAt"), settled ? QVariant(QDateTime::currentSecsSinceEpoch()) : QVariant());
+    if (settled)
+        patchSession(id, QStringLiteral("snoozedUntil"), QVariant());
+    if (m_demo)
+        return;
+    request(QStringLiteral("sessions.settle"), {{QStringLiteral("id"), id}, {QStringLiteral("settled"), settled}}, QStringLiteral("background"));
+    request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
+}
+
+void IpcClient::pinSession(const QString &id, bool pinned) {
+    if (id.isEmpty() || id.startsWith(QLatin1String("draft:")))
+        return;
+    patchSession(id, QStringLiteral("pinnedAt"), pinned ? QVariant(QDateTime::currentSecsSinceEpoch()) : QVariant());
+    if (m_demo)
+        return;
+    request(QStringLiteral("sessions.pin"), {{QStringLiteral("id"), id}, {QStringLiteral("pinned"), pinned}}, QStringLiteral("background"));
+    request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
+}
+
+void IpcClient::snoozeSession(const QString &id, qint64 untilSecs) {
+    if (id.isEmpty() || id.startsWith(QLatin1String("draft:")))
+        return;
+    patchSession(id, QStringLiteral("snoozedUntil"), untilSecs > 0 ? QVariant(untilSecs) : QVariant());
+    if (untilSecs > 0)
+        patchSession(id, QStringLiteral("settledAt"), QVariant());
+    if (!m_demo) {
+        request(QStringLiteral("sessions.snooze"), {{QStringLiteral("id"), id}, {QStringLiteral("until"), untilSecs}}, QStringLiteral("background"));
+        request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
+    }
+    if (untilSecs > 0 && id == m_activeSession)
+        settleAndAdvance(QString());   // move on without settling it
+}
+
+void IpcClient::settleAndAdvance(const QString &id) {
+    const QString leaving = id.isEmpty() ? m_activeSession : id;
+    QString project;
+    for (const QVariant &item : std::as_const(m_sessions)) {
+        const QVariantMap map = item.toMap();
+        if (map.value(QStringLiteral("id")).toString() == leaving)
+            project = map.value(QStringLiteral("project")).toString();
+    }
+    if (!id.isEmpty())
+        settleSession(id, true);
+    if (leaving != m_activeSession)
+        return;
+    // Next thread in the same project that still needs you: newest first, not settled or snoozed.
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const auto openThread = [&](const QVariantMap &map) {
+        return map.value(QStringLiteral("id")).toString() != leaving
+               && map.value(QStringLiteral("settledAt")).isNull()
+               && map.value(QStringLiteral("snoozedUntil")).toLongLong() <= now;
+    };
+    for (const QVariant &item : std::as_const(m_sessions)) {
+        const QVariantMap map = item.toMap();
+        if (openThread(map) && map.value(QStringLiteral("project")).toString() == project) {
+            openSession(map.value(QStringLiteral("id")).toString());
+            return;
+        }
+    }
+    if (!project.isEmpty())
+        newChatIn(project);
+    else
+        newChat();
 }
 
 void IpcClient::deleteSession(const QString &id) {
@@ -2621,7 +2713,23 @@ void IpcClient::loadDemo() {
                   session("b", "Add rate limiting to uploads", 3600 * 20, "C:/Code/acme-api"),
                   session("c", "Why is the checkout test flaky?", 86400 * 3, "C:/Code/storefront"),
                   session("d", "Build Pomodoro timer in React", 86400 * 12, "C:/Code/pomodoro"),
-                  session("e", "OAuth 2.0 flow diagram", 86400 * 40, "C:/Code/storefront")};
+                  session("e", "OAuth 2.0 flow diagram", 86400 * 40, "C:/Code/storefront"),
+                  session("f", "Bump axios and fix types", 86400 * 2, "C:/Code/acme-api"),
+                  session("g", "Draft release notes", 3600 * 5, "C:/Code/acme-api")};
+    // Show every thread state: pinned, unread, settled and snoozed.
+    const auto patch = [this](int index, const char *key, const QVariant &value) {
+        QVariantMap map = m_sessions[index].toMap();
+        map.insert(QString::fromLatin1(key), value);
+        m_sessions[index] = map;
+    };
+    patch(0, "pinnedAt", now - 600);
+    patch(0, "seenAt", now);
+    patch(1, "seenAt", now - 86400);         // a reply came in since: unread
+    patch(2, "seenAt", now);
+    patch(3, "settledAt", now - 86400 * 11);
+    patch(4, "settledAt", now - 86400 * 30);
+    patch(5, "settledAt", now - 3600);
+    patch(6, "snoozedUntil", now + 3600 * 16);
     emit sessionsChanged();
     m_projects = {QVariantMap{{QStringLiteral("path"), s("C:/Code/acme-api")}, {QStringLiteral("name"), s("acme-api")}, {QStringLiteral("lastUsed"), now - 1800}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 2}, {QStringLiteral("current"), true}},
                   QVariantMap{{QStringLiteral("path"), s("C:/Code/storefront")}, {QStringLiteral("name"), s("storefront")}, {QStringLiteral("lastUsed"), now - 86400 * 3}, {QStringLiteral("exists"), true}, {QStringLiteral("sessionCount"), 2}, {QStringLiteral("current"), false}},

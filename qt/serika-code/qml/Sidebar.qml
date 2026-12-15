@@ -54,9 +54,15 @@ Rectangle {
         ipc.drafts.forEach(function (d) { if ((d.text || "").trim().length > 0) map[d.id] = true })
         return map
     }
-    readonly property var rows: groupBy === "projects"
-        ? Format.projectRows(ipc.projects, allChats, filter.text, collapsed, expanded, chatLimit, ipc.liveChats, sortBy, runningFirst)
-        : Format.chatRows(allChats, filter.text, collapsed, ipc.liveChats, groupBy, sortBy, runningFirst)
+    // Ticks once a minute so a snoozed thread comes back when its time is up.
+    property int minute: 0
+    Timer { interval: 60000; running: true; repeat: true; onTriggered: side.minute++ }
+    readonly property var rows: {
+        side.minute
+        return groupBy === "projects"
+            ? Format.projectRows(ipc.projects, allChats, filter.text, collapsed, expanded, chatLimit, ipc.liveChats, sortBy, runningFirst)
+            : Format.chatRows(allChats, filter.text, collapsed, ipc.liveChats, groupBy, sortBy, runningFirst)
+    }
     function t(key, values) { return Format.t(dict, key, values) }
 
     ListModel { id: rowModel }
@@ -383,7 +389,8 @@ Rectangle {
                     sourceComponent: cell.modelData.kind === "project" ? projectHead
                                    : cell.modelData.kind === "group" ? groupHead
                                    : cell.modelData.kind === "session" ? sessionRow
-                                   : cell.modelData.kind === "more" ? moreRow : emptyRow
+                                   : cell.modelData.kind === "more" ? moreRow
+                                   : cell.modelData.kind === "shelf" ? shelfRow : emptyRow
                 }
 
                 Component {
@@ -671,6 +678,59 @@ Rectangle {
                         time: cell.modelData.flat ? Format.ellipsize(cell.modelData.folder, 12) + " · " + Format.relTime(cell.modelData.updatedAt)
                                                   : Format.relTime(cell.modelData.updatedAt)
                         active: cell.modelData.id === ipc.activeSession || (cell.modelData.id === ipc.currentDraft && ipc.activeSession.length === 0)
+                        state: cell.modelData.state || "active"
+                        pinned: cell.modelData.pinned === true
+                        snoozedUntil: cell.modelData.snoozedUntil || 0
+                        unread: cell.modelData.unread === true
+                    }
+                }
+
+                // "3 settled" / "2 snoozed" under a project's open threads; click to show them.
+                Component {
+                    id: shelfRow
+                    Rectangle {
+                        id: shelf
+                        readonly property var r: cell.modelData
+                        implicitHeight: 28
+                        radius: 8
+                        color: shelfArea.containsMouse ? Theme.hover : "transparent"
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 30
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 6
+                            Icon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: shelf.r.shelf === "settled" ? "check-circle" : "clock"
+                                size: 13
+                                color: Theme.textDim
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: shelf.r.shelf === "settled"
+                                      ? Format.tr(side.dict, "SettledCount", "{n} settled", { n: shelf.r.count })
+                                      : Format.tr(side.dict, "SnoozedCount", "{n} snoozed", { n: shelf.r.count })
+                                color: shelfArea.containsMouse ? Theme.text : Theme.textDim
+                                font.family: Theme.sans
+                                font.pixelSize: 13
+                            }
+                            Icon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "chevron-right"
+                                size: 12
+                                color: Theme.textDim
+                                rotation: shelf.r.open ? 90 : 0
+                                Behavior on rotation { NumberAnimation { duration: 130 } }
+                            }
+                        }
+                        MouseArea {
+                            id: shelfArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: side.expanded = side.flip(side.expanded, shelf.r.shelf + ":" + shelf.r.path)
+                        }
+                        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
                     }
                 }
 
@@ -724,7 +784,16 @@ Rectangle {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: side.collapsed = side.flip(side.collapsed, "group:" + group.r.key)
+                            onClicked: {
+                                // Settled / Snoozed groups start closed, so set the state outright.
+                                if (group.r.shelf) {
+                                    const next = Object.assign({}, side.collapsed)
+                                    next["group:" + group.r.key] = !group.r.collapsed
+                                    side.collapsed = next
+                                } else {
+                                    side.collapsed = side.flip(side.collapsed, "group:" + group.r.key)
+                                }
+                            }
                         }
                     }
                 }
@@ -760,7 +829,8 @@ Rectangle {
                             anchors.left: parent.left
                             anchors.leftMargin: 32
                             anchors.verticalCenter: parent.verticalCenter
-                            text: Format.tr(side.dict, "NoChatsYet", "No chats yet")
+                            text: cell.modelData.allSettled ? Format.tr(side.dict, "AllSettled", "All settled. Nice.")
+                                                            : Format.tr(side.dict, "NoChatsYet", "No chats yet")
                             color: Theme.textDim
                             font.family: Theme.sans
                             font.pixelSize: 13

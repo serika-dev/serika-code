@@ -450,6 +450,26 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
                 .map_err(|err| err.to_string())?;
             Ok(json!({"renamed": true}))
         }
+        // Thread inbox: settle (done), pin, snooze until a time, and mark seen.
+        "sessions.settle" => {
+            let settled = params.get("settled").and_then(Value::as_bool).unwrap_or(true);
+            runtime.sessions.set_settled(&text(&params, "id"), settled).map_err(|err| err.to_string())?;
+            Ok(json!({"settled": settled}))
+        }
+        "sessions.pin" => {
+            let pinned = params.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+            runtime.sessions.set_pinned(&text(&params, "id"), pinned).map_err(|err| err.to_string())?;
+            Ok(json!({"pinned": pinned}))
+        }
+        "sessions.snooze" => {
+            let until = params.get("until").and_then(Value::as_i64).filter(|until| *until > 0);
+            runtime.sessions.set_snoozed(&text(&params, "id"), until).map_err(|err| err.to_string())?;
+            Ok(json!({"snoozedUntil": until}))
+        }
+        "sessions.seen" => {
+            runtime.sessions.mark_seen(&text(&params, "id")).map_err(|err| err.to_string())?;
+            Ok(json!({"seen": true}))
+        }
         "sessions.delete" => {
             runtime
                 .sessions
@@ -1798,10 +1818,14 @@ fn sessions(host: &Host) -> Result<Value, String> {
                 "createdAt": item.created_at,
                 "project": plain(&item.project_path),
                 "key": canon_key(&item.project_path),
+                "settledAt": item.settled_at,
+                "pinnedAt": item.pinned_at,
+                "snoozedUntil": item.snoozed_until,
+                "seenAt": item.seen_at,
             })
         })
         .collect();
-    Ok(json!({"sessions": rows, "current": plain(&host.project().display().to_string())}))
+    Ok(json!({"sessions": rows, "current": plain(&host.project().display().to_string()), "now": unix_now()}))
 }
 
 /// Opening a chat from another folder switches to that folder, so the next message
@@ -1819,6 +1843,7 @@ fn open_session(host: &Host, id: &str) -> Result<Value, String> {
     if !folder_missing {
         host.set_project(folder);
     }
+    let _ = runtime.sessions.mark_seen(id);
     let messages = runtime.sessions.messages(id).map_err(|err| err.to_string())?;
     let tools = runtime.sessions.tool_runs(id).unwrap_or_default();
     let diffs = runtime.sessions.changes(id).unwrap_or_default();
@@ -2006,4 +2031,11 @@ fn optional_text(params: &Value, key: &str) -> Option<String> {
     } else {
         Some(value)
     }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
