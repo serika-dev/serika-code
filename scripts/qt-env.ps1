@@ -34,17 +34,21 @@ function Build-SerikaQt {
     }
     cmake --build $script:QtBuild
     if ($LASTEXITCODE -ne 0) { return }
-    # Put Qt next to the dev build once, so the exe also starts from Explorer, a shortcut or a
-    # shell without this script; otherwise Windows says "no Qt platform plugin could be initialized".
-    if (-not (Test-Path (Join-Path $script:QtBuild "platforms\qwindows.dll"))) {
+    # Put Qt's DLLs next to the dev build, and a qt.conf that points Qt at the kit for plugins
+    # and QML, so the exe also starts from Explorer, a shortcut or a shell without this script.
+    # Without them Windows can load another Qt from PATH (an installed Serika Code) and the app
+    # stops with "no Qt platform plugin could be initialized".
+    $conf = Join-Path $script:QtBuild "qt.conf"
+    if (-not (Test-Path $conf) -or -not (Test-Path (Join-Path $script:QtBuild "Qt6Core.dll"))) {
         $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
         & (Join-Path $script:QtKit "bin\windeployqt.exe") --no-translations --no-system-d3d-compiler `
-            --qmldir (Join-Path $script:QtSource "qml") (Join-Path $script:QtBuild "serika-code.exe") 2>&1 | Out-Null
+            --no-plugins --no-quick-import (Join-Path $script:QtBuild "serika-code.exe") 2>&1 | Out-Null
         $ErrorActionPreference = $prev
         foreach ($dll in "libc++.dll", "libunwind.dll") {
             $from = Join-Path $script:QtKit "bin\$dll"
             if (Test-Path $from) { Copy-Item $from $script:QtBuild -Force }
         }
+        Set-Content -Path $conf -Encoding ascii -Value "[Paths]`r`nPrefix=$($script:QtKit -replace '\\', '/')"
     }
 }
 
