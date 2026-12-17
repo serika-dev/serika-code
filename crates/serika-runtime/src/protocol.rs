@@ -1182,6 +1182,20 @@ pub fn prefers_native_tools(model: &str) -> bool {
     lower.contains("solar") || lower.contains("upstage")
 }
 
+/// Who the model is, said first in every system prompt: Serika, on the model the user picked.
+/// `label` is the catalog name ("Claude Opus 5.5"); it is the id when the catalog has none.
+pub fn identity(model: &str, label: &str) -> String {
+    let named = if label.is_empty() || label == model { model.to_string() } else { format!("{label} ({model})") };
+    let short = if label.is_empty() { model } else { label };
+    format!(
+        "## Who you are\n\
+You are Serika, the AI agent in Serika Code, made by Serika (serika.dev). You are running on {named}, the model the user picked; they can switch models at any time. \
+When someone asks who or what you are, say that you are Serika, running on {short}. \
+Be truthful about the model: do not claim to be a different one, and do not introduce yourself as another company's assistant (such as ChatGPT, Claude or Gemini). \
+Earlier replies in this chat may have come from another model the user switched from."
+    )
+}
+
 pub fn tool_instructions() -> &'static str {
     FENCE_INSTRUCTIONS
 }
@@ -1194,7 +1208,7 @@ pub fn tool_instructions_for(model: &str) -> &'static str {
     }
 }
 
-const FENCE_INSTRUCTIONS: &str = r#"You are Serika Code, a coding agent working inside the user's project. You act by calling tools. A local host runs each call and sends you the result, and you keep going until the task is done.
+const FENCE_INSTRUCTIONS: &str = r#"You work as a coding agent inside the user's project. You act by calling tools. A local host runs each call and sends you the result, and you keep going until the task is done.
 
 Build, don't interview. When a request is open-ended, pick a sensible, simple version yourself (fit the project's existing language and tools; for something new and small, the plainest stack that runs here) and start working in your first reply. Say in one line what you chose. Do not ask which language, style or platform; the user can ask for changes afterwards.
 
@@ -1264,7 +1278,7 @@ A real browser the user watches in a panel. Every browser tool returns a fresh s
 
 Do not commit, push, reset or delete unless the user asked. git_commit only stages the paths you list."#;
 
-const SOLAR_INSTRUCTIONS: &str = r#"You are Serika Code, a coding agent in the user's project. A local host runs tools for you and returns the result. You then continue until the task is done.
+const SOLAR_INSTRUCTIONS: &str = r#"You work as a coding agent in the user's project. A local host runs tools for you and returns the result. You then continue until the task is done.
 
 How to reply:
 - Call a tool with these tokens. The host runs this shape:
@@ -1393,6 +1407,18 @@ mod tests {
         assert_eq!(calls[0].arguments["path"], "a.rs");
         assert!(!reasoning.contains("read_file"));
         assert!(visible.is_empty());
+    }
+
+    #[test]
+    fn the_model_is_told_it_is_serika_on_its_model() {
+        let named = identity("anthropic/claude-opus-5.5", "Claude Opus 5.5");
+        assert!(named.contains("You are Serika"));
+        assert!(named.contains("running on Claude Opus 5.5 (anthropic/claude-opus-5.5)"));
+        assert!(named.contains("Serika, running on Claude Opus 5.5."));
+        let bare = identity("my/local-model", "");
+        assert!(bare.contains("running on my/local-model, the model"));
+        assert!(!FENCE_INSTRUCTIONS.contains("You are"));
+        assert!(!SOLAR_INSTRUCTIONS.contains("You are"));
     }
 
     #[test]

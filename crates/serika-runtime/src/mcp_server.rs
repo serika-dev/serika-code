@@ -187,6 +187,16 @@ When the user turns on computer control, Serika Pilot tools (computer_*, overlay
 start with computer_screenshot, use pixel coordinates from the latest screenshot, give clicks a label, call computer_confirm before sending, \
 submitting, buying or permanently deleting anything, never type passwords, and stop when a result says the user took over.";
 
+/// The server's instructions; with Pilot armed (a chat with computer control is running), the
+/// whole Pilot guide follows, as Serika's own agent gets it.
+fn instructions(runtime: &Runtime) -> String {
+    if runtime.computer.is_armed() {
+        format!("{INSTRUCTIONS}\n\n{}", crate::computer::instructions(crate::computer::CallStyle::Args))
+    } else {
+        INSTRUCTIONS.to_string()
+    }
+}
+
 async fn handle(method: &str, params: &Value, runtime: &Runtime, on_frame: &FrameSink) -> Result<Value, (i64, String)> {
     let info = json!({"name": SERVER_NAME, "title": "Serika Code", "version": crate::client::VERSION});
     match method {
@@ -197,14 +207,14 @@ async fn handle(method: &str, params: &Value, runtime: &Runtime, on_frame: &Fram
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": info,
-                "instructions": INSTRUCTIONS,
+                "instructions": instructions(runtime),
             }))
         }
         "server/discover" => Ok(json!({
             "supportedVersions": supported(),
             "capabilities": {"tools": {}},
             "_meta": {"io.modelcontextprotocol/serverInfo": info},
-            "instructions": INSTRUCTIONS,
+            "instructions": instructions(runtime),
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {

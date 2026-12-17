@@ -116,12 +116,22 @@ impl Runtime {
             crate::project::instructions_prompt(&project),
             crate::skills::instructions(&skills),
             crate::mcp_hub::instructions(&mcp_tools),
-            if request.computer { crate::computer::instructions().to_string() } else { String::new() },
+            if request.computer {
+                crate::computer::instructions(if protocol::prefers_native_tools(&model) {
+                    crate::computer::CallStyle::Args
+                } else {
+                    crate::computer::CallStyle::Tags
+                })
+            } else {
+                String::new()
+            },
         ]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
+        // Said first in every round: the model is Serika, on the model the user picked.
+        let identity = protocol::identity(&model, &model_label(&self.paths.data_dir, &model));
         let mut changed = Vec::new();
         let files = context::snapshot(&project, &exclusions).unwrap_or_default();
         let max_rounds = self.config.max_tool_rounds;
@@ -195,7 +205,7 @@ impl Runtime {
             let brief = clip_chars(&context::brief(&project, &files, &changed), 12_000);
             let shell_note = crate::shell::agent_note();
             let instructions = format!(
-                "{}\n\n{shell_note}{}{}\n\nPermission mode: {permission}.\n{brief}",
+                "{identity}\n\n{}\n\n{shell_note}{}{}\n\nPermission mode: {permission}.\n{brief}",
                 protocol::tool_instructions_for(&model),
                 if is_child { String::new() } else { format!("\n\n{}", crate::subagents::instructions()) },
                 if extras.is_empty() { String::new() } else { format!("\n\n{extras}") }
@@ -1167,6 +1177,34 @@ fn message_parts(message: &crate::sessions::StoredMessage) -> (String, Vec<Strin
     (crate::attachments::with_files(&message.content, &attachments), images)
 }
 
+/// The catalog name of a model ("Claude Opus 5.5") from the model list the app saved last, or
+/// "" when it is not there.
+fn model_label(data_dir: &std::path::Path, model: &str) -> String {
+    let Some(cache) = std::fs::read_to_string(data_dir.join("models-cache.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    else {
+        return String::new();
+    };
+    let serika = ["free", "premium"].into_iter().filter_map(|k| cache[k].as_array()).flatten();
+    let providers = cache["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["models"].as_array())
+        .flatten();
+    serika
+        .chain(providers)
+        .find(|m| m["id"].as_str() == Some(model))
+        .map(|m| {
+            let name = m["name"].as_str().unwrap_or("").trim();
+            // "Mistral Nemo (openrouter)": the route is not part of the model's name.
+            let route = format!(" ({})", m["provider"].as_str().unwrap_or(""));
+            name.strip_suffix(route.as_str()).unwrap_or(name).to_string()
+        })
+        .unwrap_or_default()
+}
+
 fn pack_history(
     messages: &[crate::sessions::StoredMessage],
     instructions: &str,
@@ -1342,6 +1380,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    #[test]
+    fn model_label_comes_from_the_saved_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(model_label(dir.path(), "anthropic/claude-opus-5.5"), "");
+        std::fs::write(
+            dir.path().join("models-cache.json"),
+            r#"{"free":[{"id":"mistralai/mistral-nemo","name":"Mistral Nemo (openrouter)","provider":"openrouter"}],
+                "premium":[{"id":"anthropic/claude-opus-5.5","name":"Claude Opus 5.5","provider":"anthropic"}],
+                "providers":[{"id":"openai","models":[{"id":"openai:gpt-6","name":"GPT-6","provider":"openai"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(model_label(dir.path(), "anthropic/claude-opus-5.5"), "Claude Opus 5.5");
+        assert_eq!(model_label(dir.path(), "mistralai/mistral-nemo"), "Mistral Nemo");
+        assert_eq!(model_label(dir.path(), "openai:gpt-6"), "GPT-6");
+        assert_eq!(model_label(dir.path(), "someone/else"), "");
+    }
     #[tokio::test]
     async fn edits_a_file_reviews_the_diff_and_resumes() {
         let hits = Arc::new(AtomicUsize::new(0));

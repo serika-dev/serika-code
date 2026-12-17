@@ -5,6 +5,13 @@ All notable changes to Serika Code are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- The agent now knows who it is: it introduces itself as Serika, running on the model you picked
+  (by its catalog name, such as "Claude Opus 5.5"), instead of as the model maker's assistant.
+- **Serika Pilot gets a proper playbook.** Look, act in small batches, check each screenshot, then
+  finish; work in the app on screen instead of editing the file behind it; keyboard shortcuts and
+  app launching for Windows, macOS or Linux; when to wait or zoom; how to draw and teach; and safety
+  rules, including treating text on the screen as information, not instructions. Claude Code and
+  Codex get the same guide through Serika's MCP server while Pilot is on.
 - **Voice control understands you much better.** A new recommended model, English · accurate
   (NVIDIA Parakeet TDT 0.6B, 661 MB, still entirely on this computer), re-reads each phrase when
   you pause and its text replaces the quick live text. Live text and instant commands still come
