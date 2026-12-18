@@ -1,6 +1,8 @@
 #include "ipcclient.h"
 #include "pilot.h"
 #include "voice.h"
+#include "speech.h"
+#include "background.h"
 #include "windowchrome.h"
 
 #include <QBuffer>
@@ -291,20 +293,48 @@ int main(int argc, char *argv[]) {
 #endif
 
     const bool demo = parser.isSet(QStringLiteral("demo"));
+    // Serika is already running in the background: bring that one forward instead.
+    if (!demo && !parser.isSet(QStringLiteral("shot")) && BackgroundController::handOffToRunning())
+        return 0;
     IpcClient ipc(demo);
     PilotController pilot(&ipc);
     VoiceController voice(&ipc, &pilot);
+    SpeechController speech(&ipc);
+    voice.setSpeech(&speech);
+    // Talking (mic, push to talk, "Hey Serika") stops Serika speaking.
+    QObject::connect(&voice, &VoiceController::talkStarted, &speech, &SpeechController::stop);
+    // Running in the background (tray): its tooltip says when the microphone listens, its menu
+    // turns "Hey Serika" on and off, and a chat request said while hidden opens the window
+    // unless the answer will be spoken.
+    BackgroundController background(&ipc);
+    auto syncTray = [&background, &voice]() {
+        background.setWakeChecked(voice.wakeEnabled());
+        background.setStatus(voice.calling() ? QObject::tr("Serika Code — on a call (Fish Audio)")
+                             : voice.wakeArmed() ? QObject::tr("Serika Code — listening for “Hey Serika”")
+                             : voice.listening() ? QObject::tr("Serika Code — listening")
+                                                 : QObject::tr("Serika Code"));
+    };
+    QObject::connect(&voice, &VoiceController::stateChanged, &background, syncTray);
+    QObject::connect(&voice, &VoiceController::settingsChanged, &background, syncTray);
+    QObject::connect(&background, &BackgroundController::wakeToggled, &ipc, [&ipc](bool on) { ipc.setUi(QStringLiteral("voiceWake"), on); });
+    QObject::connect(&voice, &VoiceController::wakeRequest, &background, [&background, &speech](bool computer) {
+        if (background.hidden() && !computer && !speech.enabled())
+            background.show();
+    });
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("browser"), ipc.browserFrames());
     engine.addImageProvider(QStringLiteral("icon"), new IconProvider);
     engine.rootContext()->setContextProperty(QStringLiteral("ipc"), &ipc);
     engine.rootContext()->setContextProperty(QStringLiteral("pilot"), &pilot);
     engine.rootContext()->setContextProperty(QStringLiteral("voice"), &voice);
+    engine.rootContext()->setContextProperty(QStringLiteral("speech"), &speech);
+    engine.rootContext()->setContextProperty(QStringLiteral("keepAlive"), &background);
     engine.rootContext()->setContextProperty(QStringLiteral("startPage"), parser.value(QStringLiteral("page")));
     engine.rootContext()->setContextProperty(QStringLiteral("startPopup"), parser.value(QStringLiteral("popup")));
     engine.rootContext()->setContextProperty(QStringLiteral("forcedTheme"), parser.value(QStringLiteral("theme")));
     engine.rootContext()->setContextProperty(QStringLiteral("startPreset"), parser.value(QStringLiteral("preset")));
     engine.rootContext()->setContextProperty(QStringLiteral("startTab"), parser.value(QStringLiteral("tab")));
+    engine.rootContext()->setContextProperty(QStringLiteral("startScroll"), qEnvironmentVariableIntValue("SERIKA_SHOT_SCROLL"));
     engine.rootContext()->setContextProperty(QStringLiteral("startPanel"), parser.value(QStringLiteral("panel")));
     // Screenshots want the authored window size, not one fitted to this monitor.
     engine.rootContext()->setContextProperty(QStringLiteral("fixedFrame"), parser.isSet(QStringLiteral("shot")));
@@ -312,8 +342,10 @@ int main(int argc, char *argv[]) {
     engine.loadFromModule("SerikaCode", "Main");
     if (engine.rootObjects().isEmpty())
         return 1;
-    if (auto *window = qobject_cast<QWindow *>(engine.rootObjects().constFirst()))
+    if (auto *window = qobject_cast<QWindow *>(engine.rootObjects().constFirst())) {
         chrome.attach(window);
+        background.attach(window);
+    }
     // The GPU could not draw (no OpenGL/Vulkan/D3D device, or it was lost). Start again with
     // the software renderer instead of leaving a blank or frozen window.
     if (auto *quick = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()); quick && !software) {

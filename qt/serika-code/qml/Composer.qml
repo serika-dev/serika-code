@@ -306,7 +306,7 @@ Rectangle {
         // Voice: listening, the live transcript, the download, or what went wrong.
         RowLayout {
             id: voiceStrip
-            readonly property bool show: voice.listening || voice.installing.length > 0 || voice.error.length > 0 || voice.partial.length > 0
+            readonly property bool show: voice.listening || voice.installing.length > 0 || voice.error.length > 0 || voice.partial.length > 0 || speech.speaking
             visible: show
             Layout.fillWidth: true
             Layout.topMargin: 4
@@ -319,7 +319,7 @@ Rectangle {
             }
             Icon {
                 visible: !voice.listening
-                name: voice.error.length > 0 ? "alert-circle" : (voice.installing.length > 0 ? "download" : "mic")
+                name: voice.error.length > 0 ? "alert-circle" : (voice.installing.length > 0 ? "download" : (speech.speaking && voice.partial.length === 0 ? "play" : "mic"))
                 size: 14
                 color: voice.error.length > 0 ? Theme.warning : Theme.textDim
             }
@@ -330,6 +330,8 @@ Rectangle {
                         ? Format.tr(composer.dict, "VoiceDownloading", "Downloading the voice model… {done} of {total}", { done: voice.formatSize(voice.downloadDone), total: voice.formatSize(voice.downloadTotal) })
                       : voice.loading ? Format.tr(composer.dict, "VoiceLoading", "Loading the voice model…")
                       : voice.partial.length > 0 ? voice.partial
+                      : !voice.listening && speech.speaking ? Format.tr(composer.dict, "SpeechSpeaking", "Speaking… start talking or press Stop to interrupt")
+                      : voice.calling ? Format.tr(composer.dict, "VoiceCallListening", "On a call (Fish Audio, cloud audio). Talk any time; click the microphone to hang up")
                       : (voice.gameMode ? Format.tr(composer.dict, "VoiceGameListening", "Game mode: say a command (“right”, “jump”, “stop”)")
                          : ipc.pilotMode ? Format.tr(composer.dict, "VoicePilotListening", "Listening… Pilot starts after your first pause; say “stop” to stop it")
                          : Format.tr(composer.dict, "VoiceListening", "Listening…"))
@@ -353,6 +355,12 @@ Rectangle {
                 color: Theme.textDim
                 font.family: Theme.sans
                 font.pixelSize: 12
+            }
+            ChipButton {
+                visible: speech.speaking
+                iconName: "square"
+                text: Format.tr(composer.dict, "SpeechStop", "Stop")
+                onClicked: speech.stop()
             }
             IconButton {
                 visible: voice.error.length > 0 || voice.installing.length > 0
@@ -444,7 +452,9 @@ Rectangle {
                 icon: "mic"
                 iconSize: 17
                 active: voice.listening
-                tip: voice.listening ? Format.tr(composer.dict, "VoiceStop", "Stop listening")
+                tip: voice.calling ? Format.tr(composer.dict, "VoiceHangUp", "Hang up (Fish Audio call)")
+                     : voice.listening ? Format.tr(composer.dict, "VoiceStop", "Stop listening")
+                     : voice.wakeArmed ? Format.tr(composer.dict, "VoiceWakeTip", "Listening for “Hey Serika” on this computer. Click to talk now")
                      : (voice.pttLabel.length > 0 ? Format.tr(composer.dict, "VoiceTalkKey", "Talk (click, or hold {key})", { key: voice.pttLabel })
                         : Format.tr(composer.dict, "VoiceTalk", "Talk"))
                 color: voice.listening ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22) : (hovered ? Theme.hover : "transparent")
@@ -460,6 +470,20 @@ Rectangle {
                     border.width: 2
                     border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35 + voice.level * 0.4)
                     Behavior on width { NumberAnimation { duration: 90 } }
+                }
+                // The microphone is open for "Hey Serika": a steady dot, never hidden.
+                Rectangle {
+                    visible: voice.wakeArmed
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.rightMargin: 3
+                    anchors.topMargin: 3
+                    width: 7
+                    height: 7
+                    radius: 3.5
+                    color: Theme.accent
+                    border.width: 1
+                    border.color: Theme.composer
                 }
             }
             IconButton {

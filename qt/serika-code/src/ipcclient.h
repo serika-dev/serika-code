@@ -362,6 +362,9 @@ public:
     Q_INVOKABLE void clearQueue();
     Q_INVOKABLE QString modelName(const QString &id) const;
     Q_INVOKABLE QString lastReplyModel() const;
+    // The reply on screen as it streams (tool fences already taken out), for spoken replies.
+    Q_INVOKABLE QString lastAssistantText();
+    int assistantSerial() const { return m_assistantSerial; }
     Q_INVOKABLE void revealFile(const QString &path);
     // Terminal panel
     Q_INVOKABLE void terminalOpen(const QString &cwd = QString());
@@ -438,6 +441,10 @@ signals:
     void pilotEvent(const QVariantMap &event);
     // Voice control (voice.cpp): `voice` events from the backend and voice.* answers.
     void voiceEvent(const QVariantMap &event);
+    // Spoken replies (speech.cpp): the reply on screen grew, finished, or Stop was pressed.
+    void assistantStreamed();
+    void assistantFinished(bool completed);
+    void stopRequested();
     void bridgeErrorChanged();
     void startupChanged();
     void suggestionsChanged();
@@ -576,6 +583,7 @@ private:
     void markSeen(const QString &id);
     QString m_activeSession;
     TurnModel *m_view = new TurnModel(this);
+    int m_assistantSerial = 0;
     QVariantList m_diffs;
     QVariantList m_attachments;
     QVariantList m_queue;

@@ -21,7 +21,7 @@ Rectangle {
             { id: "providers", label: t("Providers", "Providers"), icon: "cpu", sub: t("ProvidersSub", "Serika, Claude Code, Codex") },
             { id: "agent", label: t("Agent", "Agent"), icon: "zap", sub: t("AgentSub", "Permissions and limits") },
             { id: "browser", label: t("Browser", "Browser"), icon: "globe", sub: t("BrowserSub", "Let Serika browse the web") },
-            { id: "voice", label: t("VoiceNav", "Voice"), icon: "mic", sub: t("VoiceSub", "Talk to Serika and Pilot, on this computer") },
+            { id: "voice", label: t("VoiceNav", "Voice"), icon: "mic", sub: t("VoiceSub", "Talk with Serika and Pilot: on this computer, or over Fish Audio") },
             { id: "mcp", label: t("McpNav", "MCP servers"), icon: "server", sub: t("McpSub", "Tools from Claude Code, Codex and your own servers") },
             { id: "skills", label: t("SkillsNav", "Skills"), icon: "package", sub: t("SkillsSub", "Reusable instructions Serika can load") },
             { id: "gitaccounts", label: t("GitAccountsNav", "Git accounts"), icon: "users", sub: t("GitAccountsSub", "Who you commit and sign in as, per project") }
@@ -222,7 +222,8 @@ Rectangle {
 
                     Loader {
                         Layout.fillWidth: true
-                        onLoaded: flick.contentY = 0
+                        // Screenshots of a long tab can start further down (SERIKA_SHOT_SCROLL).
+                        onLoaded: flick.contentY = startScroll
                         sourceComponent: {
                             switch (page.tab) {
                             case "providers": return providers

@@ -38,6 +38,8 @@ struct Host {
     terminals: serika_runtime::terminal::TerminalHost,
     /// Voice control: the local speech model and the microphone (voice.rs).
     voice: serika_runtime::voice::VoiceHost,
+    /// Spoken replies and the Fish Audio call (speech.rs).
+    speech: serika_runtime::speech::SpeechHost,
 }
 
 /// The project to open first: the folder the app was started in when it is a git checkout,
@@ -76,6 +78,7 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
     let voice = serika_runtime::voice::VoiceHost::new(runtime.paths.data_dir.clone());
     let host = Arc::new(Host {
         voice,
+        speech: serika_runtime::speech::SpeechHost::new(),
         runtime: Arc::new(runtime),
         project: Mutex::new(project),
         stdout: Mutex::new(std::io::stdout()),
@@ -110,8 +113,27 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
     {
         let sink_host = host.clone();
         host.voice.set_listener(Arc::new(move |mut value: Value| {
+            // Talking over Serika stops her at once, before the app hears of it.
+            if value["kind"] == "barge" {
+                sink_host.speech.stop();
+            }
             value["event"] = json!("voice");
             sink_host.emit(&value);
+        }));
+        let sink_host = host.clone();
+        host.speech.set_listener(Arc::new(move |mut value: Value| {
+            value["event"] = json!("voice");
+            sink_host.emit(&value);
+        }));
+        host.speech.set_voice(host.voice.clone());
+        // Serika+ includes Fish Audio voice: speak and call through serika.dev as the signed-in user.
+        let runtime = host.runtime.clone();
+        host.speech.set_serika(Arc::new(move |refresh| {
+            let runtime = runtime.clone();
+            Box::pin(async move {
+                let token = runtime.session_token(refresh).await.ok()?;
+                Some((runtime.client.api_base.clone(), token))
+            })
         }));
         let computer = host.runtime.computer.clone();
         host.voice.set_stop_pilot(Arc::new(move || computer.stop("you said stop")));
@@ -828,6 +850,7 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
         }
         "voice.stop" => {
             let flush = params.get("flush").and_then(Value::as_bool).unwrap_or(true);
+            host.speech.call_stop();
             let voice = host.voice.clone();
             tokio::task::spawn_blocking(move || voice.stop(flush)).await.map_err(|err| err.to_string())?;
             Ok(json!({"ok": true}))
@@ -841,6 +864,40 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             host.voice.warm(&text(&params, "model"), &raw(&params, "language"));
             Ok(json!({"ok": true}))
         }
+        // "Hey Serika": after a spoken reply, a follow-up needs no wake phrase for a while.
+        "voice.awake" => {
+            host.voice.awake(params.get("ms").and_then(Value::as_u64).unwrap_or(8000) as u32);
+            Ok(json!({"ok": true}))
+        }
+        // The Fish Audio phone call (opt-in cloud audio): the microphone streams to Fish Audio,
+        // which hears turns and speaks Serika's replies, until `voice.stop`.
+        "voice.call" => {
+            let voice = host.voice.clone();
+            tokio::task::spawn_blocking(move || voice.stop(false)).await.map_err(|err| err.to_string())?;
+            let options: serika_runtime::speech::CallOptions = serde_json::from_value(params.clone()).map_err(|err| err.to_string())?;
+            host.speech.call_start(options).await
+        }
+        // Spoken replies (speech.rs). The key is stored, never returned: status says only
+        // whether one is set.
+        "speech.status" => Ok(host.speech.status()),
+        "speech.setKey" => {
+            let speech = host.speech.clone();
+            let key = zeroize::Zeroizing::new(raw(&params, "key"));
+            tokio::task::spawn_blocking(move || speech.set_key(&key)).await.map_err(|err| err.to_string())??;
+            Ok(host.speech.status())
+        }
+        "speech.say" => {
+            let request: serika_runtime::speech::SayRequest = serde_json::from_value(params.clone()).map_err(|err| err.to_string())?;
+            host.speech.say(request)?;
+            Ok(json!({"ok": true}))
+        }
+        "speech.stop" => {
+            host.speech.stop();
+            Ok(json!({"ok": true}))
+        }
+        "speech.localVoices" => Ok(json!(serika_runtime::speech::local_voices().await)),
+        // The user's serika.dev voices and the public ones (usable with Serika+ speech and calls).
+        "speech.serikaVoices" => host.speech.serika_voices().await,
         "voice.micTest" => {
             let device = raw(&params, "device");
             tokio::task::spawn_blocking(move || serika_runtime::voice::mic_test(&device, 800)).await.map_err(|err| err.to_string())?

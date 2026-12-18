@@ -1684,6 +1684,164 @@ pub fn classify_utterance(text: &str) -> Option<&'static str> {
     None
 }
 
+// ---- "Hey Serika" ----------------------------------------------------------------------------
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut row = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            row[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(row[j] + 1);
+        }
+        prev = row;
+    }
+    prev[b.len()]
+}
+
+/// How far a heard word (or two run together) is from "serika". The English models have never
+/// seen the name, so it comes out as "sarika", "serica", "sir rika", "siri ka" or "erica".
+fn name_distance(heard: &str) -> usize {
+    let heard: String = heard.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    if heard.len() < 4 || heard.len() > 9 {
+        return usize::MAX;
+    }
+    // c and k sound the same here; a doubled r or e is the same name.
+    let fold = |s: &str| s.replace('c', "k").replace("rr", "r").replace("ee", "e");
+    edit_distance(&fold(&heard), "serika")
+}
+
+const GREETINGS: &[&str] = &["hey", "hi", "hay", "ok", "yo", "hello", "a", "hei"];
+
+/// Where a wake phrase ("hey Serika", "okay Serika", "Serika,") ends at the start of what was
+/// heard: the number of words it takes, or None. A greeting lets the name be heard loosely;
+/// the name alone must be close, so "Erica called" does not wake it.
+pub fn wake_phrase(all: &[Word]) -> Option<usize> {
+    let norm = |i: usize| all.get(i).map(|w| w.norm.as_str());
+    // Skip a filler before the greeting ("um hey serika").
+    let mut start = 0;
+    if matches!(norm(0), Some("um" | "uh" | "oh")) {
+        start = 1;
+    }
+    let greeted = norm(start).is_some_and(|w| GREETINGS.contains(&w));
+    let name_at = if greeted { start + 1 } else { start };
+    // Two letters off only after a greeting and for a word long enough ("hey eric" stays out).
+    let limit = |heard: &str| match (greeted, heard.len()) {
+        (false, _) => 0,
+        (true, 0..=4) => 1,
+        (true, _) => 2,
+    };
+    if let Some(one) = norm(name_at) {
+        if name_distance(one) <= limit(one) {
+            return Some(name_at + 1);
+        }
+        // The greeting run into the name: "hayserica", "heyserika".
+        if !greeted {
+            for greeting in ["hey", "hay", "hei", "hi", "okay", "ok"] {
+                if let Some(name) = one.strip_prefix(greeting) {
+                    if name.len() >= 5 && name_distance(name) <= 1 {
+                        return Some(name_at + 1);
+                    }
+                }
+            }
+        }
+    }
+    // Two words run together: "sir rika", "siri ka", "sa reeka".
+    if let (Some(a), Some(b)) = (norm(name_at), norm(name_at + 1)) {
+        let joined = format!("{a}{b}");
+        if a.len() <= 4 && name_distance(&joined) <= limit(&joined) {
+            return Some(name_at + 2);
+        }
+    }
+    None
+}
+
+/// What was said after the wake phrase, or None when there was no wake phrase.
+pub fn after_wake(text: &str) -> Option<String> {
+    let all = words(text);
+    let n = wake_phrase(&all)?;
+    let rest: Vec<&str> = text.split_whitespace().skip(n).collect();
+    Some(capitalize(rest.join(" ").trim_start_matches([',', '.', '!', '?', ' '])))
+}
+
+/// Whether a spoken request needs Pilot (the screen, mouse and keyboard) rather than a chat
+/// reply: it names something on the computer to open, click, type into or look at.
+pub fn needs_computer(text: &str) -> bool {
+    let all = words(text);
+    if all.is_empty() {
+        return false;
+    }
+    let has = |w: &str| all.iter().any(|x| x.norm == w);
+    let first = all[0].norm.as_str();
+    let first = if matches!(first, "please" | "can" | "could" | "would") {
+        // "can you open ..." / "please open ..."
+        all.iter().map(|w| w.norm.as_str()).find(|w| !matches!(*w, "please" | "can" | "could" | "would" | "you" | "will"))
+            .unwrap_or("")
+    } else {
+        first
+    };
+    const VERBS: &[&str] = &[
+        "open", "launch", "start", "close", "quit", "click", "tap", "type", "press", "scroll", "play", "pause", "mute",
+        "unmute", "minimize", "minimise", "maximize", "maximise", "switch", "go", "navigate", "browse", "visit", "show",
+        "turn", "drag", "select", "fill", "log", "sign", "download", "install", "uninstall", "screenshot", "move",
+        "resize", "focus", "search", "google", "watch", "listen", "send", "reply", "email", "message", "book", "order",
+        "take", "buy", "set", "change", "enable", "disable", "rename", "delete", "save", "copy", "paste", "zoom",
+    ];
+    const THINGS: &[&str] = &[
+        "screen", "window", "windows", "tab", "tabs", "browser", "chrome", "edge", "firefox", "safari", "desktop",
+        "folder", "explorer", "finder", "app", "apps", "application", "spotify", "youtube", "settings", "button",
+        "website", "site", "page", "link", "menu", "taskbar", "dock", "mouse", "cursor", "keyboard", "volume",
+        "bluetooth", "wifi", "notepad", "word", "excel", "outlook", "gmail", "discord", "slack", "steam", "game",
+        "terminal", "vscode", "file", "files", "downloads", "documents", "music", "video", "calendar", "email", "inbox",
+        "screenshot",
+    ];
+    // "on my screen", "in chrome", "the window": a thing on the computer is enough with any verb.
+    let address = |raw: &str| {
+        let raw = raw.trim_end_matches(['.', ',', '!', '?']);
+        raw.contains('.') && !raw.starts_with('.') && raw.chars().any(|c| c.is_ascii_alphabetic())
+    };
+    let thing = all.iter().any(|w| THINGS.contains(&w.norm.as_str()) || address(&w.raw));
+    // Plain questions stay in the chat: "what is a window function".
+    let question = matches!(first, "what" | "why" | "how" | "who" | "when" | "explain" | "tell" | "is" | "are" | "does" | "do");
+    if question {
+        return has("screen") || (has("on") && has("my") && thing);
+    }
+    VERBS.contains(&first) && (thing || matches!(first, "open" | "launch" | "click" | "type" | "scroll" | "minimize" | "minimise" | "maximize" | "maximise" | "screenshot"))
+}
+
+// ---- Talking over Serika ---------------------------------------------------------------------
+
+/// The share of the heard words that are also in what Serika is saying.
+fn overlap(heard: &str, spoken: &str) -> (usize, f32) {
+    let heard = words(heard);
+    if heard.is_empty() {
+        return (0, 0.0);
+    }
+    let spoken: std::collections::HashSet<String> = words(spoken).into_iter().map(|w| w.norm).collect();
+    let shared = heard.iter().filter(|w| spoken.contains(&w.norm)).count();
+    (heard.len(), shared as f32 / heard.len() as f32)
+}
+
+/// The microphone hears Serika's own reply coming out of the speakers (no headphones).
+pub fn is_echo(heard: &str, spoken: &str) -> bool {
+    let (n, share) = overlap(heard, spoken);
+    n > 0 && share >= 0.6
+}
+
+/// Someone talks over Serika: two or more words, mostly not hers. Her own voice coming back
+/// through the microphone is transcribed as her words, so it does not interrupt her.
+pub fn is_barge_in(heard: &str, spoken: &str) -> bool {
+    let (n, share) = overlap(heard, spoken);
+    if n == 1 {
+        // One word is enough when it says "be quiet".
+        let w = words(heard).remove(0).norm;
+        return share < 0.5 && matches!(w.as_str(), "stop" | "wait" | "pause" | "quiet" | "enough" | "cancel" | "shush" | "hush");
+    }
+    n >= 2 && share < 0.5
+}
+
 /// Make all-caps engine output read like a sentence; leave cased text (Whisper) alone.
 pub fn tidy(text: &str) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2959,6 +3117,9 @@ pub struct Options {
     pub game: bool,
     /// None: the defaults.
     pub bindings: Option<Vec<Binding>>,
+    /// "Hey Serika": stay asleep (nothing shown, nothing sent, no instant commands) until the
+    /// wake phrase is heard; the phrase after it, and follow-ups for a few seconds, go through.
+    pub wake: bool,
     /// A folder with another sherpa-onnx model to use instead (command line only).
     #[serde(skip)]
     pub model_dir: Option<PathBuf>,
@@ -2977,6 +3138,7 @@ impl Default for Options {
             instant: false,
             game: false,
             bindings: None,
+            wake: false,
             model_dir: None,
             final_dir: None,
         }
@@ -3001,6 +3163,11 @@ impl Options {
 enum Control {
     Stop { flush: bool },
     Configure(Options),
+    /// What Serika is saying aloud now (None: quiet). Echo of it is not sent, and talking over
+    /// it is a barge-in.
+    Speaking(Option<String>),
+    /// Stay awake (no wake phrase needed) for this long: after a spoken reply, for a follow-up.
+    Awake(u32),
 }
 
 struct Session {
@@ -3048,6 +3215,10 @@ struct FinalJob {
     /// Re-read the audio with the accurate model. Not for game mode, nor for phrases that were
     /// commands: those already fired, and their text is not sent anywhere.
     reread: bool,
+    /// Wake-word mode: the phrase was a request after "hey Serika" (which is cut from it).
+    wake: bool,
+    /// Words of `text` that were the wake phrase.
+    wake_words: usize,
 }
 
 fn final_event(job: &FinalJob, text: &str, at: f64) -> Value {
@@ -3086,7 +3257,19 @@ fn deliver(job: FinalJob, accurate: Option<&Model>, clock: Instant, listener: &L
         text = tidy(&model.transcribe(&job.audio));
         pass = Some(started.elapsed().as_secs_f64() * 1000.0);
     }
+    let heard = text.clone();
+    if job.wake {
+        // The request is what follows "hey Serika". The accurate pass usually writes the name
+        // more cleanly than the streaming text; if it is not found there, drop as many words.
+        text = after_wake(&text).unwrap_or_else(|| text.split_whitespace().skip(job.wake_words).collect::<Vec<_>>().join(" "));
+    }
     let mut event = final_event(&job, &text, ms(clock));
+    if job.wake {
+        event["wake"] = json!(true);
+        event["heard"] = json!(heard);
+        let rest = event["rest"].as_str().unwrap_or_default().to_string();
+        event["computer"] = json!(needs_computer(&rest));
+    }
     if let Some(cost) = pass {
         event["streamingText"] = json!(job.text);
         event["finalPassMs"] = json!(cost.round());
@@ -3321,6 +3504,16 @@ struct Worker {
     warned_silent: bool,
     live: bool,
     app: Option<String>,
+    /// Wake-word mode: this utterance is a request (the wake phrase was heard, or it came in the
+    /// follow-up window).
+    awake: bool,
+    wake_words: usize,
+    /// Session ms until which no wake phrase is needed (0: none).
+    follow_until: f64,
+    /// What Serika is saying aloud, and whether this utterance has interrupted it.
+    spoken: Option<String>,
+    heard_over: Option<String>,
+    barged: bool,
 }
 
 impl Worker {
@@ -3334,7 +3527,39 @@ impl Worker {
     }
 
     fn instant_on(&self) -> bool {
-        self.options.instant || self.options.game
+        (self.options.instant || self.options.game) && !self.asleep()
+    }
+
+    /// Wake-word mode and the wake phrase has not been heard in this utterance.
+    fn asleep(&self) -> bool {
+        self.options.wake && !self.options.game && !self.awake
+    }
+
+    fn set_speaking(&mut self, text: Option<String>) {
+        if text.is_some() && self.vad.in_speech() && self.heard_over.is_none() {
+            self.heard_over = text.clone();
+        }
+        self.spoken = text;
+    }
+
+    fn set_awake(&mut self, ms_awake: u32) {
+        if !self.options.wake {
+            return;
+        }
+        self.follow_until = ms(self.clock) + ms_awake as f64;
+        self.emit(json!({"kind": "wake", "on": true, "follow": true}));
+    }
+
+    /// The partial text while Serika talks: a barge-in when it is not her own voice coming back.
+    fn check_barge(&mut self) {
+        if self.barged || self.asleep() {
+            return;
+        }
+        let Some(spoken) = self.heard_over.as_deref() else { return };
+        if is_barge_in(&self.partial, spoken) {
+            self.barged = true;
+            self.emit(json!({"kind": "barge", "utterance": self.utterance}));
+        }
     }
 
     fn configure(&mut self, options: Options) {
@@ -3370,7 +3595,13 @@ impl Worker {
         let m = meter(db);
         self.smoothed = if m > self.smoothed { m } else { self.smoothed * 0.8 + m * 0.2 };
         self.level_tick += 1;
-        if self.level_tick % 3 == 0 {
+        // Asleep in wake-word mode, the meter is only a sign of life: a few times a second.
+        let every = if self.asleep() && !self.vad.in_speech() { 25 } else { 3 };
+        if self.options.wake && self.follow_until > 0.0 && !self.vad.in_speech() && ms(self.clock) > self.follow_until {
+            self.follow_until = 0.0;
+            self.emit(json!({"kind": "wake", "on": false}));
+        }
+        if self.level_tick % every == 0 {
             self.emit(json!({"kind": "level", "level": (self.smoothed * 100.0).round() / 100.0, "speaking": self.vad.in_speech()}));
         }
         if self.live && !self.warned_silent {
@@ -3393,6 +3624,10 @@ impl Worker {
         }
         if let VadEvent::Start { .. } = event {
             self.utterance += 1;
+            self.awake = self.options.wake && ms(self.clock) < self.follow_until;
+            self.wake_words = 0;
+            self.heard_over = self.spoken.clone();
+            self.barged = false;
             self.state = MatchState::default();
             self.partial.clear();
             self.committed_seen = false;
@@ -3425,9 +3660,19 @@ impl Worker {
             }
             if text != self.partial {
                 self.partial = text;
-                self.emit(json!({"kind": "partial", "utterance": self.utterance, "text": self.partial, "atMs": ms(self.clock)}));
-                let committed = self.vad.silence_ms() >= self.options.commit_ms();
-                self.instant(committed, false);
+                if self.asleep() {
+                    if let Some(n) = wake_phrase(&words(&self.partial)) {
+                        self.awake = true;
+                        self.wake_words = n;
+                        self.emit(json!({"kind": "wake", "on": true, "utterance": self.utterance}));
+                    }
+                }
+                if !self.asleep() {
+                    self.emit(json!({"kind": "partial", "utterance": self.utterance, "text": self.partial, "atMs": ms(self.clock)}));
+                    self.check_barge();
+                    let committed = self.vad.silence_ms() >= self.options.commit_ms();
+                    self.instant(committed, false);
+                }
             }
         }
         if self.vad.in_speech() {
@@ -3473,7 +3718,7 @@ impl Worker {
     /// word now. When that is nothing but commands, they fire and the utterance ends here.
     fn probe(&mut self) -> bool {
         // The partial may lag behind and have called this a sentence; the probe decides.
-        if !self.options.instant || self.options.game || self.state.fired > 0 {
+        if !self.options.instant || self.options.game || self.state.fired > 0 || self.asleep() {
             return false;
         }
         if self.utt_audio.len() > SAMPLE_RATE as usize * 5 / 2 {
@@ -3540,6 +3785,44 @@ impl Worker {
 
     fn complete(&mut self, text: String, last_voiced: u64) {
         let audio = self.phrase_audio(last_voiced);
+        let wake = self.options.wake && !self.options.game;
+        if wake && !self.awake {
+            // A model without partials (Whisper) is checked once the phrase is complete.
+            match wake_phrase(&words(&text)) {
+                Some(n) => {
+                    self.awake = true;
+                    self.wake_words = n;
+                    self.emit(json!({"kind": "wake", "on": true, "utterance": self.utterance}));
+                }
+                _ => {
+                    // Not for Serika: dropped here, nothing is shown or sent.
+                    self.partial.clear();
+                    self.state = MatchState::default();
+                    return;
+                }
+            }
+        }
+        // Her own voice coming back through the microphone is not a message.
+        if !self.barged {
+            if let Some(spoken) = self.heard_over.take() {
+                if is_echo(&text, &spoken) {
+                    self.partial.clear();
+                    self.state = MatchState::default();
+                    return;
+                }
+            }
+        }
+        if wake {
+            self.follow_until = 0.0;
+            self.awake = false;
+            // "Hey Serika" on its own: the request is the next phrase, without the name again.
+            if after_wake(&text).is_some_and(|rest| rest.is_empty()) {
+                self.partial.clear();
+                self.state = MatchState::default();
+                self.set_awake(6000);
+                return;
+            }
+        }
         self.partial = text.clone();
         self.instant(true, true);
         let frame_ms = Vad::frame_ms() as f64;
@@ -3563,6 +3846,8 @@ impl Worker {
             end: self.wall((last_voiced + 1) as f64 * frame_ms),
             first_partial: self.first_partial,
             reread,
+            wake,
+            wake_words: self.wake_words,
             audio,
             text,
         };
@@ -3621,6 +3906,12 @@ fn spawn_worker(
                 warned_silent: false,
                 live,
                 app: None,
+                awake: false,
+                wake_words: 0,
+                follow_until: 0.0,
+                spoken: None,
+                heard_over: None,
+                barged: false,
             };
             worker.emit(json!({"kind": "state", "listening": true, "loading": true, "model": worker.options.model}));
             let loaded_at = Instant::now();
@@ -3643,6 +3934,8 @@ fn spawn_worker(
                     match msg {
                         Control::Stop { flush: f } => flush = Some(f),
                         Control::Configure(next) => worker.configure(next),
+                        Control::Speaking(text) => worker.set_speaking(text),
+                        Control::Awake(ms) => worker.set_awake(ms),
                     }
                 }
                 if flush.is_some() {
@@ -3911,6 +4204,21 @@ impl VoiceHost {
         }
     }
 
+    /// Tell the listening session what Serika is saying aloud (None when she stops), so her own
+    /// voice coming back is not sent, and talking over her interrupts her.
+    pub fn set_speaking(&self, text: Option<String>) {
+        if let Some(session) = lock(&self.inner.session).as_ref() {
+            let _ = session.control.send(Control::Speaking(text));
+        }
+    }
+
+    /// Wake-word mode: listen without the wake phrase for `ms` (a follow-up after a reply).
+    pub fn awake(&self, ms: u32) {
+        if let Some(session) = lock(&self.inner.session).as_ref() {
+            let _ = session.control.send(Control::Awake(ms.min(60_000)));
+        }
+    }
+
     /// Change instant commands, game mode or bindings while listening.
     pub fn configure(&self, options: Options) {
         if let Some(session) = lock(&self.inner.session).as_ref() {
@@ -4026,6 +4334,47 @@ impl Drop for HostInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_phrase_hears_the_name_as_the_models_spell_it() {
+        for heard in ["hey serika open chrome", "Hey Sarika, open Chrome", "Hayserica opened the download's fold", "heyserika", "HEY SERICA OPEN CHROME", "okay serika what time is it",
+                      "hey sir rika open chrome", "serika open chrome", "um hey serika", "hi sereka", "hey erica open chrome"] {
+            assert!(wake_phrase(&words(heard)).is_some(), "{heard}");
+        }
+        for heard in ["erica called me", "hey there", "open chrome", "series of tests", "hey eric", "america is big", "say rick"] {
+            assert!(wake_phrase(&words(heard)).is_none(), "{heard}");
+        }
+        assert_eq!(wake_phrase(&words("hey serika open chrome")), Some(2));
+        assert_eq!(wake_phrase(&words("hey sir rika open chrome")), Some(3));
+        assert_eq!(wake_phrase(&words("Hayserica opened the folder")), Some(1));
+        assert_eq!(after_wake("Hey Serika, open the downloads folder").as_deref(), Some("Open the downloads folder"));
+        assert_eq!(after_wake("hey serika").as_deref(), Some(""));
+        assert_eq!(after_wake("open the downloads folder"), None);
+    }
+
+    #[test]
+    fn needs_computer_tells_tasks_from_questions() {
+        for task in ["Open Chrome and go to youtube.com", "open the downloads folder", "Can you open Spotify", "play some music on Spotify",
+                     "close this window", "scroll down", "turn up the volume", "go to github.com", "what is on my screen", "take a screenshot"] {
+            assert!(needs_computer(task), "{task}");
+        }
+        for chat in ["what is a window function in SQL", "explain this error", "write a haiku about autumn", "how do I reverse a list in rust",
+                     "tell me a joke", "", "thanks"] {
+            assert!(!needs_computer(chat), "{chat}");
+        }
+    }
+
+    #[test]
+    fn her_own_voice_is_echo_and_talking_over_her_is_a_barge_in() {
+        let spoken = "Sure. I opened Chrome and the downloads page is up now.";
+        assert!(is_echo("I opened chrome and the downloads", spoken));
+        assert!(!is_barge_in("I opened chrome and the downloads", spoken));
+        assert!(is_barge_in("no wait open firefox instead", spoken));
+        assert!(!is_echo("no wait open firefox instead", spoken));
+        assert!(is_barge_in("stop", spoken));
+        assert!(!is_barge_in("chrome", spoken));
+        assert!(!is_barge_in("", spoken));
+    }
 
     fn tone(ms: u32, amp: f32) -> Vec<f32> {
         let n = (SAMPLE_RATE * ms / 1000) as usize;

@@ -166,6 +166,14 @@ impl Runtime {
         self.secrets.load()
     }
 
+    /// The session token for other serika.dev requests (Serika+ voice in speech.rs). With
+    /// `refresh`, it is renewed first, after the server said the saved one expired.
+    pub async fn session_token(&self, refresh: bool) -> Result<String> {
+        let session = self.token()?.ok_or(Error::AuthRequired)?;
+        let session = if refresh { self.refresh_saved(session).await? } else { session };
+        Ok(session.token.clone())
+    }
+
     async fn refresh_saved(&self, session: StoredSession) -> Result<StoredSession> {
         let (token, refresh) = self
             .client

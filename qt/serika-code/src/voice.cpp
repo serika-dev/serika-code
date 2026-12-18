@@ -1,6 +1,7 @@
 #include "voice.h"
 #include "ipcclient.h"
 #include "pilot.h"
+#include "speech.h"
 
 #include <QCoreApplication>
 #include <QDesktopServices>
@@ -25,11 +26,22 @@ VoiceController::VoiceController(IpcClient *ipc, PilotController *pilot, QObject
         emit settingsChanged();
         emit statusChanged();
         reconfigure();
+        syncWake();
     });
     connect(ipc, &IpcClient::pilotModeChanged, this, [this]() {
         emit settingsChanged();
         reconfigure();
+        // "Hey Serika, open …" turned Pilot on; the usage note was answered.
+        if (!m_wakePending.isEmpty() && m_ipc->pilotMode()) {
+            const QString text = m_wakePending;
+            m_wakePending.clear();
+            m_wakePendingTimer.stop();
+            route(text, true);
+        }
     });
+    m_wakePendingTimer.setSingleShot(true);
+    m_wakePendingTimer.setInterval(120000);
+    connect(&m_wakePendingTimer, &QTimer::timeout, this, [this]() { m_wakePending.clear(); });
     // Words said while Pilot was getting ready reach it as soon as it holds the computer.
     connect(pilot, &PilotController::stateChanged, this, [this]() {
         flushNotes();
@@ -88,6 +100,12 @@ bool VoiceController::ready() const {
 }
 
 bool VoiceController::gameMode() const { return ui("voiceGame", false).toBool(); }
+
+QString VoiceController::engine() const {
+    return ui("voiceEngine", QStringLiteral("local")).toString() == QLatin1String("fish") ? QStringLiteral("fish") : QStringLiteral("local");
+}
+
+bool VoiceController::wakeEnabled() const { return ui("voiceWake", false).toBool(); }
 
 bool VoiceController::instantActive() const {
     // Game mode is your own choice; otherwise only while Pilot holds the computer, and never
@@ -181,7 +199,8 @@ QVariantMap VoiceController::options() const {
                   {QStringLiteral("device"), ui("voiceDevice", QString()).toString()},
                   {QStringLiteral("endSilenceMs"), ui("voiceEndSilence", 700).toInt()},
                   {QStringLiteral("instant"), instantActive()},
-                  {QStringLiteral("game"), gameMode()}};
+                  {QStringLiteral("game"), gameMode()},
+                  {QStringLiteral("wake"), m_wakeSession}};
     const QJsonDocument bindings = QJsonDocument::fromJson(ui("voiceBindings", QString()).toString().toUtf8());
     if (bindings.isArray() && !bindings.array().isEmpty())
         o.insert(QStringLiteral("bindings"), bindings.array().toVariantList());
@@ -199,7 +218,7 @@ void VoiceController::reconfigure() {
 }
 
 void VoiceController::toggle() {
-    if (m_listening || m_starting)
+    if (listening() || (m_starting && !m_wakeSession))
         stop(true);
     else
         start();
@@ -211,11 +230,30 @@ void VoiceController::start() {
         emit stateChanged();
         return;
     }
-    if (m_listening || m_starting)
-        return;
-    if (!ready()) {
-        requestDownload(model());
-        return;
+    emit talkStarted();
+    if (engine() == QLatin1String("fish")) {
+        if (m_calling || m_pendingCall)
+            return;
+        if (!m_speech || !m_speech->cloudReady()) {
+            setError(tr("Fish Audio calls come with Serika+, or add your own Fish Audio API key in Settings › Voice."));
+            return;
+        }
+    } else {
+        if (m_wakeSession && m_listening) {
+            // Already waiting for "Hey Serika": listen to everything now, no restart needed.
+            m_wakeSession = false;
+            m_awake = false;
+            m_lastOptions = options();
+            m_ipc->voiceCall(QStringLiteral("voice.configure"), m_lastOptions);
+            emit stateChanged();
+            return;
+        }
+        if (m_listening || m_starting)
+            return;
+        if (!ready()) {
+            requestDownload(model());
+            return;
+        }
     }
 #ifdef Q_OS_MACOS
     // macOS asks once; the backend that opens the microphone runs as part of this app.
@@ -242,6 +280,10 @@ void VoiceController::start() {
 }
 
 void VoiceController::startAfterPermission() {
+    if (engine() == QLatin1String("fish")) {
+        startCall();
+        return;
+    }
     setError(QString());
     m_starting = true;
     m_loading = true;
@@ -252,14 +294,77 @@ void VoiceController::startAfterPermission() {
     m_ipc->voiceCall(QStringLiteral("voice.start"), m_lastOptions);
 }
 
+void VoiceController::startCall() {
+    // Opt-in cloud audio: from here until you hang up, the microphone streams to Fish Audio.
+    setError(QString());
+    m_wakeSession = false;
+    m_awake = false;
+    m_rearm = false;
+    m_listening = false;
+    m_pendingCall = true;
+    m_starting = true;
+    m_loading = true;
+    m_partial.clear();
+    emit partialChanged();
+    emit stateChanged();
+    m_ipc->voiceCall(QStringLiteral("voice.call"), {{QStringLiteral("device"), ui("voiceDevice", QString()).toString()},
+                                                    {QStringLiteral("voice"), m_speech ? m_speech->fishVoice() : QString()},
+                                                    {QStringLiteral("language"), ui("voiceCallLanguage", QStringLiteral("en")).toString()},
+                                                    // Your own key first; otherwise through serika.dev, included with Serika+.
+                                                    {QStringLiteral("via"), m_speech && m_speech->keySet() ? QStringLiteral("key") : QStringLiteral("serika")}});
+}
+
+void VoiceController::syncWake() {
+    if (!m_demo.isEmpty())
+        return;
+    if (wakeEnabled())
+        startWake();
+    else if (wakeArmed())
+        stop(false);
+}
+
+void VoiceController::startWake() {
+    if (!wakeEnabled() || m_listening || m_starting || m_calling || m_pendingCall || !ready() || !m_demo.isEmpty())
+        return;
+#ifdef Q_OS_MACOS
+    QMicrophonePermission permission;
+    switch (qApp->checkPermission(permission)) {
+    case Qt::PermissionStatus::Undetermined:
+        qApp->requestPermission(permission, this, [this](const QPermission &p) {
+            if (p.status() == Qt::PermissionStatus::Granted)
+                startWake();
+        });
+        return;
+    case Qt::PermissionStatus::Denied:
+        return;
+    case Qt::PermissionStatus::Granted:
+        break;
+    }
+#endif
+    // Light: the detector runs on every frame, the small streaming model only while someone
+    // speaks, and nothing is shown or sent until the wake phrase is heard.
+    m_wakeSession = true;
+    m_awake = false;
+    m_starting = true;
+    m_loading = true;
+    m_lastOptions = options();
+    emit stateChanged();
+    m_ipc->voiceCall(QStringLiteral("voice.start"), m_lastOptions);
+}
+
 void VoiceController::stop(bool flush) {
     if (!m_demo.isEmpty()) {
         m_listening = false;
         emit stateChanged();
         return;
     }
-    if (!m_listening && !m_starting)
+    if (!m_listening && !m_starting && !m_calling && !m_pendingCall)
         return;
+    // Stopping what you started goes back to waiting for "Hey Serika" (when that is on).
+    m_rearm = !wakeArmed() && wakeEnabled();
+    m_wakeSession = false;
+    m_awake = false;
+    m_pendingCall = false;
     m_starting = false;
     m_listening = false;
     m_loading = false;
@@ -374,13 +479,32 @@ void VoiceController::onEvent(const QVariantMap &event) {
         onReply(str(event, "method"), event.value(QStringLiteral("ok")).toBool(), str(event, "error"), event.value(QStringLiteral("result")));
     } else if (kind == QLatin1String("state")) {
         const bool listening = event.value(QStringLiteral("listening")).toBool();
+        const bool fishEvent = str(event, "engine") == QLatin1String("fish");
+        if (!fishEvent && (m_pendingCall || m_calling)) {
+            // The local session closing because a call is starting.
+            return;
+        }
+        if (fishEvent) {
+            m_pendingCall = false;
+            m_calling = listening;
+            if (m_speech)
+                m_speech->setCalling(listening);
+            if (!listening && wakeEnabled())
+                m_rearm = true;
+        }
         m_loading = listening && event.value(QStringLiteral("loading")).toBool();
         if (!listening) {
             m_listening = false;
             m_starting = false;
             m_speaking = false;
             m_level = 0;
+            m_wakeSession = false;
+            m_awake = false;
             emit levelChanged();
+            if (m_rearm) {
+                m_rearm = false;
+                QTimer::singleShot(400, this, &VoiceController::startWake);
+            }
         } else if (m_starting || m_listening) {
             m_listening = true;
             m_starting = false;
@@ -396,6 +520,19 @@ void VoiceController::onEvent(const QVariantMap &event) {
         emit partialChanged();
     } else if (kind == QLatin1String("final")) {
         onFinal(event);
+    } else if (kind == QLatin1String("wake")) {
+        // "Hey Serika" was heard (or a follow-up window opened or closed).
+        const bool on = event.value(QStringLiteral("on")).toBool();
+        if (on && !event.value(QStringLiteral("follow")).toBool())
+            emit talkStarted();
+        if (m_wakeSession && m_awake != on) {
+            m_awake = on;
+            if (!on) {
+                m_partial.clear();
+                emit partialChanged();
+            }
+            emit stateChanged();
+        }
     } else if (kind == QLatin1String("instant")) {
         const QString error = str(event, "error");
         m_instantLabel = error.isEmpty() ? str(event, "label") : str(event, "label") + QStringLiteral(" — ") + error;
@@ -436,11 +573,27 @@ void VoiceController::onReply(const QString &method, bool ok, const QString &err
             m_installing = str(m_status, "installing");
             emit statusChanged();
             emit downloadChanged();
+            syncWake();
         } else if (method == QLatin1String("voice.remove")) {
             setError(error);
         }
+    } else if (method == QLatin1String("voice.call")) {
+        if (!ok) {
+            m_pendingCall = false;
+            m_calling = false;
+            if (m_speech)
+                m_speech->setCalling(false);
+            m_starting = false;
+            m_listening = false;
+            m_loading = false;
+            emit stateChanged();
+            setError(error);
+            QTimer::singleShot(400, this, &VoiceController::startWake);
+        }
     } else if (method == QLatin1String("voice.start")) {
         if (!ok) {
+            m_wakeSession = false;
+            m_awake = false;
             m_starting = false;
             m_listening = false;
             m_loading = false;
@@ -464,6 +617,14 @@ void VoiceController::onFinal(const QVariantMap &event) {
     const QString text = str(event, "text");
     const QString rest = str(event, "rest").trimmed();
     const QString command = str(event, "command");
+    // After "Hey Serika …" (wake word) or in a Fish Audio call, nobody is at the keyboard:
+    // the request goes out at once.
+    const bool wake = event.value(QStringLiteral("wake")).toBool();
+    const bool handsFree = wake || event.value(QStringLiteral("duplex")).toBool();
+    if (wake && m_wakeSession && m_awake) {
+        m_awake = false;
+        emit stateChanged();
+    }
     m_partial = text;
     emit partialChanged();
     m_partialTimer.start();
@@ -482,6 +643,22 @@ void VoiceController::onFinal(const QVariantMap &event) {
     }
     if (rest.isEmpty())
         return;
+    if (wake)
+        emit wakeRequest(event.value(QStringLiteral("computer")).toBool());
+    // The wake-word hook for Pilot: a request that needs the computer turns Pilot on first.
+    if (wake && event.value(QStringLiteral("computer")).toBool() && !m_ipc->pilotMode()) {
+        m_ipc->setPilotMode(true);
+        if (!m_ipc->pilotMode()) {
+            // The usage note is up; the request goes to Pilot once it is answered.
+            m_wakePending = rest;
+            m_wakePendingTimer.start();
+            return;
+        }
+    }
+    route(rest, handsFree);
+}
+
+void VoiceController::route(const QString &rest, bool handsFree) {
     if (m_ipc->pilotMode()) {
         if (m_pilot->armed())
             m_pilot->sendNote(rest); // a redirect, read at Pilot's next step
@@ -489,6 +666,10 @@ void VoiceController::onFinal(const QVariantMap &event) {
             m_pendingNotes << rest; // Pilot is starting; it gets this once it holds the computer
         else
             m_ipc->send(rest); // Pilot starts on the first phrase while you keep talking
+        return;
+    }
+    if (handsFree) {
+        m_ipc->send(rest);
         return;
     }
     emit appendToComposer(rest);

@@ -18,7 +18,9 @@ serika voice: local speech-to-text and instant voice commands
   serika voice devices                 list microphones
   serika voice mic-test [--device NAME]   open the microphone for under a second (audio is discarded)
   serika voice transcribe FILE.wav...  run WAV files through the pipeline
-  serika voice listen [--seconds N]    transcribe the microphone
+  serika voice listen [--seconds N]    transcribe the microphone (--wake: only after “hey Serika”)
+  serika voice say TEXT [--fish]       speak TEXT (system voice, or Fish Audio with a key)
+  serika voice fish-key [--clear]      save the Fish Audio API key read from stdin (never shown)
 
 Models:
   en-accurate  English, accurate (NVIDIA Parakeet re-reads each phrase; live text from en)
@@ -36,6 +38,9 @@ Options for transcribe and listen:
   --model-dir DIR      try another sherpa-onnx streaming or Whisper model from a folder
   --final-dir DIR      re-read each phrase with a non-streaming NeMo transducer from a folder
   --press              listen: really press the keys (otherwise commands are only shown)
+  --wake               listen: stay asleep until “hey Serika”, then take one request
+  --voice NAME|ID      say: system voice name, or Fish Audio voice reference ID
+  --model MODEL        say --fish: Fish text-to-speech model (default s3-pro)
 
 Diagnostics:
   SERIKA_VOICE_DUMP=DIR  write each phrase's 16 kHz audio (WAV) and its text (JSON) to DIR.
@@ -50,7 +55,7 @@ struct Args {
 
 impl Args {
     fn parse(raw: &[String]) -> Self {
-        let takes_value = ["--model", "--language", "--seconds", "--device", "--model-dir", "--final-dir", "--end-silence"];
+        let takes_value = ["--model", "--language", "--seconds", "--device", "--model-dir", "--final-dir", "--end-silence", "--voice"];
         let mut out = Args { rest: Vec::new(), flags: Vec::new(), values: Vec::new() };
         let mut it = raw.iter();
         while let Some(arg) = it.next() {
@@ -79,6 +84,7 @@ impl Args {
             instant: self.flag("--instant") || self.flag("--game"),
             game: self.flag("--game"),
             bindings: None,
+            wake: self.flag("--wake"),
             model_dir: self.value("--model-dir").map(PathBuf::from),
             final_dir: self.value("--final-dir").map(PathBuf::from),
         }
@@ -300,6 +306,7 @@ pub async fn run(runtime: &Runtime, raw: Vec<String>) -> serika_runtime::Result<
                     println!("{}  ({} ms)", e["text"].as_str().unwrap_or(""), e["latencyMs"]);
                 }
                 Some("instant") => eprintln!("\r\x1b[2K  ⚡ {}", e["label"].as_str().unwrap_or("")),
+                Some("wake") if e["on"] == true && e["follow"] != true => eprintln!("\r\x1b[2K  (awake)"),
                 Some("error") | Some("warning") => eprintln!("\r\x1b[2K{}", e["message"].as_str().unwrap_or("")),
                 Some("state") if e["loading"] == true => eprintln!("loading the model…"),
                 _ => {}
@@ -314,6 +321,58 @@ pub async fn run(runtime: &Runtime, raw: Vec<String>) -> serika_runtime::Result<
             }
             let h = host.clone();
             tokio::task::spawn_blocking(move || h.stop(true)).await.map_err(|e| err(e.to_string()))?;
+            Ok(0)
+        }
+        "say" => {
+            let text = args.rest[1..].join(" ");
+            if text.trim().is_empty() {
+                return Err(err("say what? serika voice say \"Hello there\""));
+            }
+            let speech = serika_runtime::speech::SpeechHost::new();
+            let done = Arc::new(tokio::sync::Notify::new());
+            let failed = Arc::new(Mutex::new(None::<String>));
+            {
+                let (done, failed) = (done.clone(), failed.clone());
+                speech.set_listener(Arc::new(move |e: Value| match e["kind"].as_str() {
+                    Some("speak") if e["on"] == false => done.notify_one(),
+                    Some("warning") => *failed.lock().unwrap() = e["message"].as_str().map(String::from),
+                    _ => {}
+                }));
+            }
+            let request = serika_runtime::speech::SayRequest {
+                id: "cli".into(),
+                text,
+                last: true,
+                engine: if args.flag("--fish") { "fish".into() } else { "local".into() },
+                voice: args.value("--voice").unwrap_or("").to_string(),
+                model: args.value("--model").unwrap_or("").to_string(),
+                rate: 0,
+            };
+            speech.say(request).map_err(err)?;
+            tokio::select! {
+                _ = done.notified() => {}
+                _ = tokio::signal::ctrl_c() => speech.stop(),
+            }
+            if let Some(message) = failed.lock().unwrap().take() {
+                return Err(err(message));
+            }
+            Ok(0)
+        }
+        "fish-key" => {
+            let speech = serika_runtime::speech::SpeechHost::new();
+            if args.flag("--clear") {
+                speech.set_key("").map_err(err)?;
+                println!("The Fish Audio API key was removed.");
+                return Ok(0);
+            }
+            if std::io::stdin().is_terminal() {
+                eprintln!("Pipe the key in so it is not shown, for example:  Get-Clipboard | serika voice fish-key");
+                return Ok(2);
+            }
+            let mut key = zeroize::Zeroizing::new(String::new());
+            std::io::stdin().read_line(&mut key).map_err(|e| err(e.to_string()))?;
+            speech.set_key(key.trim()).map_err(err)?;
+            println!("The Fish Audio API key is saved in the system credential store.");
             Ok(0)
         }
         "help" | "--help" | "-h" => {

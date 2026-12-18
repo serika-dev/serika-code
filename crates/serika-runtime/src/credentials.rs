@@ -210,6 +210,113 @@ impl SecretStore for KeyringStore {
     }
 }
 
+// ---- Named secrets (API keys the user pastes in Settings) ------------------------------------
+//
+// Kept like the session: in the OS credential store under the same service, one entry per
+// name, with the same 0600-file fallback where no store exists. The value is never logged,
+// never returned to the app (the app only learns whether one is set) and never printed.
+
+/// Where a named secret goes when there is no credential store.
+fn secret_fallback_path(name: &str) -> Option<std::path::PathBuf> {
+    crate::paths::AppPaths::resolve().ok().map(|paths| paths.home.join(format!("{name}.secret")))
+}
+
+fn write_private(path: &std::path::Path, value: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let partial = path.with_extension("secret.tmp");
+    let _ = std::fs::remove_file(&partial);
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&partial)?;
+        file.write_all(value.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&partial, path)?;
+    Ok(())
+}
+
+fn read_secret_fallback(name: &str) -> Result<Option<String>> {
+    let Some(path) = secret_fallback_path(name) else { return Ok(None) };
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => Ok(Some(raw.trim().to_string()).filter(|s| !s.is_empty())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(Error::msg(format!("could not read {}: {err}", path.display()))),
+    }
+}
+
+/// A named secret (an API key), or None when none is saved.
+pub fn load_secret(name: &str) -> Result<Option<String>> {
+    let entry = match keyring::Entry::new(SERVICE, name) {
+        Ok(entry) => entry,
+        Err(err) if store_missing(&err) => return read_secret_fallback(name),
+        Err(err) => return Err(Error::msg(err.to_string())),
+    };
+    match entry.get_password() {
+        Ok(raw) => Ok(Some(raw.trim().to_string()).filter(|s| !s.is_empty())),
+        Err(keyring::Error::NoEntry) if cfg!(windows) => Ok(None),
+        Err(keyring::Error::NoEntry) => read_secret_fallback(name),
+        Err(err) if store_missing(&err) => read_secret_fallback(name),
+        Err(err) => Err(Error::msg(format!("credential store: {err}"))),
+    }
+}
+
+/// Save a named secret; an empty value removes it.
+pub fn save_secret(name: &str, value: &str) -> Result<()> {
+    let mut value = value.trim().to_string();
+    if value.is_empty() {
+        return clear_secret(name);
+    }
+    let stored = keyring::Entry::new(SERVICE, name).and_then(|entry| entry.set_password(&value));
+    let result = match stored {
+        Ok(()) => {
+            if let Some(path) = secret_fallback_path(name) {
+                let _ = std::fs::remove_file(path);
+            }
+            Ok(())
+        }
+        Err(err) if store_missing(&err) => match secret_fallback_path(name) {
+            Some(path) => {
+                tracing::warn!("no system credential store is available ({err}); the {name} key is kept in {} (readable only by you)", path.display());
+                write_private(&path, &value)
+            }
+            None => Err(Error::msg("could not resolve the configuration directory")),
+        },
+        Err(err) => Err(Error::msg(format!("credential store: {err}"))),
+    };
+    value.zeroize();
+    result
+}
+
+/// Remove a named secret from the store (and its fallback file).
+pub fn clear_secret(name: &str) -> Result<()> {
+    let cleared = match keyring::Entry::new(SERVICE, name) {
+        Ok(entry) => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) if store_missing(&err) => Ok(()),
+            Err(err) => Err(Error::msg(format!("credential store: {err}"))),
+        },
+        Err(err) if store_missing(&err) => Ok(()),
+        Err(err) => Err(Error::msg(err.to_string())),
+    };
+    if let Some(path) = secret_fallback_path(name) {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Error::msg(format!("could not remove {}: {err}", path.display()))),
+        }
+    }
+    cleared
+}
+
 /// In-memory store for tests. Production builds use [`KeyringStore`].
 pub struct MemoryStore {
     inner: Mutex<Option<StoredSession>>,

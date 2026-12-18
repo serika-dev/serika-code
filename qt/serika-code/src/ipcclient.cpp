@@ -875,11 +875,16 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
             setNotice(text);
         }
     } else if (event == QLatin1String("chunk") || event == QLatin1String("reasoning")) {
-        if (!m_stopping)
+        if (!m_stopping) {
             appendStream(m_view, event, obj.value(QStringLiteral("text")).toString());
+            if (event == QLatin1String("chunk"))
+                emit assistantStreamed();
+        }
     } else if (event == QLatin1String("reset")) {
-        if (!m_stopping)
+        if (!m_stopping) {
             resetRound(m_view);
+            emit assistantStreamed();
+        }
     } else if (event == QLatin1String("tool")) {
         if (!m_stopping)
             updateTool(obj, m_view);
@@ -987,6 +992,7 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
             setStatus(obj.value(QStringLiteral("message")).toString());
         }
         setRunning(false);
+        emit assistantFinished(event == QLatin1String("completed"));
         if (!m_viewRun.isEmpty()) {
             m_runs.remove(m_viewRun);   // its model stays on screen
             m_viewRun.clear();
@@ -1010,7 +1016,13 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
     }
 }
 
+QString IpcClient::lastAssistantText() {
+    const Turn *turn = m_view->lastAssistant();
+    return turn ? turn->content : QString();
+}
+
 void IpcClient::beginAssistantTurn() {
+    ++m_assistantSerial;
     Turn turn;
     turn.role = QStringLiteral("assistant");
     turn.model = m_selectedModel;
@@ -1733,6 +1745,7 @@ void IpcClient::clearAttachments() {
 }
 
 void IpcClient::cancel() {
+    emit stopRequested();
     if (m_viewRun.isEmpty() && m_activeSession.isEmpty())
         return;
     // Freeze the bubble now. The agent is told to stop; the screen does not wait for it.

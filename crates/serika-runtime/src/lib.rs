@@ -43,6 +43,7 @@ pub mod terminal;
 pub mod setup;
 pub mod shell;
 pub mod skills;
+pub mod speech;
 pub mod tools;
 pub mod updater;
 pub mod voice;

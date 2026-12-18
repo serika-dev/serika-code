@@ -69,6 +69,10 @@ qt_add_executable(serika-code
     src/pilot.h
     src/voice.cpp
     src/voice.h
+    src/speech.cpp
+    src/speech.h
+    src/background.cpp
+    src/background.h
     src/turnmodel.cpp
     src/turnmodel.h
     src/windowchrome.cpp
@@ -100,7 +104,7 @@ endif()
 target_link_libraries(serika-code PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Network)
 
 if(WIN32)
-    target_link_libraries(serika-code PRIVATE dwmapi)
+    target_link_libraries(serika-code PRIVATE dwmapi shell32)
 endif()
 
 if(WIN32)

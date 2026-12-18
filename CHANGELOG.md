@@ -4,6 +4,37 @@ All notable changes to Serika Code are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **"Hey Serika."** An opt-in wake word (Settings › Voice). While it is on, the microphone stays
+  open, but speech is recognised on this computer and nothing is shown, kept or sent until
+  Serika hears her name. Say "Hey Serika, open my downloads folder" and Pilot turns on and does it;
+  questions go to the chat. "Hey Serika" on its own waits a few seconds for the request, and
+  after a spoken reply a follow-up needs no name. It is light on the processor: the speech model
+  runs only while someone is talking. A dot on the microphone button shows it is listening.
+- **Spoken replies.** Serika can read her answers aloud, a sentence at a time as they stream in,
+  without code blocks, links or Markdown marks. It uses Fish Audio when available, otherwise this
+  computer's own voice (SAPI on Windows, `say` on macOS, speech-dispatcher or eSpeak on Linux).
+  You can pick the voice, preview it and turn it on or off in Settings › Voice. She stops when you
+  start talking, use push to talk, say "Hey Serika", or press Stop. Her own voice coming back
+  through the microphone is recognised as hers and not sent.
+- **Fish Audio calls (opt-in, cloud audio).** In Settings › Voice, "When you talk: Fish Audio
+  call" turns the microphone button into a phone call to Serika over Fish Audio's full-duplex
+  Duplex API (live-3). Fish detects when you have finished, Serika's own agent writes the reply,
+  and Fish speaks it and stops the moment you talk over her. The call hangs up after five quiet
+  minutes. The local engine stays the default.
+- Fish Audio comes with Serika+, with no key needed. It is billed against your plan's allowance
+  through serika.dev's new `/api/code/voice` endpoints. You can also paste your own Fish Audio API
+  key, which is used first. The key is kept in the system credential store, never shown again,
+  and never logged. Settings links to Fish Audio to get one.
+- The voice picker offers Fish Audio's voices, your own serika.dev voices and public ones, and any
+  pasted Fish voice ID. When none is picked here, the voice you chose on serika.dev is used.
+- **Keep running in the background** (Settings › Voice). Closing the window keeps Serika running, so
+  "Hey Serika", calls and spoken replies still work. On Windows she sits in the notification area: the
+  tooltip says when the microphone listens, click to open, and right-click to turn "Hey Serika" on or off
+  or quit. On other systems the window is minimized. Starting Serika Code again brings the running copy back.
+- `serika voice say TEXT [--fish]`, `serika voice fish-key` (reads the key from stdin) and
+  `serika voice listen --wake`.
+
 ### Changed
 - The agent now knows who it is: it introduces itself as Serika, running on the model you picked
   (by its catalog name, such as "Claude Opus 5.5"), instead of as the model maker's assistant.

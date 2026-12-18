@@ -9,6 +9,7 @@
 
 class IpcClient;
 class PilotController;
+class SpeechController;
 
 // Voice control on the desktop side: follows the backend's `voice` events (levels, partial
 // text, finished phrases, instant commands), starts and stops listening (click, or hold the
@@ -48,6 +49,13 @@ class VoiceController : public QObject {
     Q_PROPERTY(bool testingMic READ testingMic NOTIFY micTestChanged)
     // A model download needs a yes first: the sheet shows this model and its size.
     Q_PROPERTY(QString askDownload READ askDownload NOTIFY askDownloadChanged)
+    // "local" (speech recognised on this computer) or "fish" (a Fish Audio call: cloud audio).
+    Q_PROPERTY(QString engine READ engine NOTIFY settingsChanged)
+    // A Fish Audio call is on: the microphone streams to Fish Audio.
+    Q_PROPERTY(bool calling READ calling NOTIFY stateChanged)
+    // "Hey Serika" is on in Settings, and the microphone waits for it (on this computer).
+    Q_PROPERTY(bool wakeEnabled READ wakeEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(bool wakeArmed READ wakeArmed NOTIFY stateChanged)
 
 public:
     VoiceController(IpcClient *ipc, PilotController *pilot, QObject *parent = nullptr);
@@ -60,7 +68,9 @@ public:
     double downloadDone() const { return m_done; }
     double downloadTotal() const { return m_total; }
     QString downloadError() const { return m_downloadError; }
-    bool listening() const { return m_listening; }
+    // Listening for you: started by you, or woken by "Hey Serika". Waiting for the wake
+    // phrase does not count (that is wakeArmed).
+    bool listening() const { return m_listening && (!m_wakeSession || m_awake); }
     bool loading() const { return m_loading; }
     bool speaking() const { return m_speaking; }
     double level() const { return m_level; }
@@ -78,6 +88,11 @@ public:
     QVariantMap micTest() const { return m_micTest; }
     bool testingMic() const { return m_testingMic; }
     QString askDownload() const { return m_askDownload; }
+    QString engine() const;
+    bool calling() const { return m_calling; }
+    bool wakeEnabled() const;
+    bool wakeArmed() const { return m_listening && m_wakeSession && !m_awake; }
+    void setSpeech(SpeechController *speech) { m_speech = speech; }
 
     // Click the mic: start or stop listening. Without the model, asks to download it first.
     Q_INVOKABLE void toggle();
@@ -112,6 +127,10 @@ signals:
     // A finished phrase for the message box, and "send it" (auto-send or the voice command).
     void appendToComposer(const QString &text);
     void submitComposer();
+    // You started talking (mic, push to talk): Serika stops speaking.
+    void talkStarted();
+    // A request said after "Hey Serika" (computer: it goes to Pilot).
+    void wakeRequest(bool computer);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -128,6 +147,11 @@ private:
     void loadDemo(const QString &scene);
     bool matchesPtt(int key, Qt::KeyboardModifiers mods) const;
     void startAfterPermission();
+    void startCall();
+    // Wake-word mode: start (or end) the background session that waits for "Hey Serika".
+    void syncWake();
+    void startWake();
+    void route(const QString &text, bool handsFree);
 
     IpcClient *m_ipc;
     PilotController *m_pilot;
@@ -161,4 +185,16 @@ private:
     QTimer m_partialTimer;
     QVariantMap m_lastOptions;
     QString m_warmed;
+    SpeechController *m_speech = nullptr;
+    bool m_calling = false;
+    bool m_pendingCall = false;
+    // The session running is the wake-word one, and it heard "Hey Serika" (or a follow-up may
+    // come without it).
+    bool m_wakeSession = false;
+    bool m_awake = false;
+    // Go back to waiting for "Hey Serika" once the session you started has stopped.
+    bool m_rearm = false;
+    // A request that needs Pilot, said while the Pilot usage note is up.
+    QString m_wakePending;
+    QTimer m_wakePendingTimer;
 };

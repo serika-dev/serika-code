@@ -16,6 +16,8 @@ ApplicationWindow {
     flags: nativeFrame ? Qt.Window : (Qt.Window | Qt.FramelessWindowHint)
     color: Theme.bg
     title: "Serika Code"
+    // "Keep running in the background": the close button hides the window (tray) instead.
+    onClosing: (close) => { if (keepAlive.closeToBackground()) close.accepted = false }
 
     readonly property bool maximized: visibility === Window.Maximized
     readonly property var prefs: ipc.ui

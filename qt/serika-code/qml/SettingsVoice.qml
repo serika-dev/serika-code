@@ -3,7 +3,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // Settings › Voice: the local speech model (download, delete), language, microphone,
-// push-to-talk, sending, and instant commands with their bindings.
+// push-to-talk, sending, "Hey Serika", spoken replies, the optional Fish Audio cloud voice
+// (key, phone call), and instant commands with their bindings.
 ColumnLayout {
     id: section
     spacing: 24
@@ -31,7 +32,7 @@ ColumnLayout {
     readonly property var deviceOptions: [{ value: "", label: t("VoiceDefaultMic", "System default") }].concat(
         voice.devices.map(function (d) { return { value: d.name, label: d.name + (d["default"] ? " · " + t("VoiceDefaultTag", "default") : "") } }))
 
-    Component.onCompleted: { voice.refresh(); voice.listDevices() }
+    Component.onCompleted: { voice.refresh(); voice.listDevices(); speech.refresh(); speech.listLocalVoices(); speech.listSerikaVoices() }
 
     // ---- Bindings: a working copy, saved as JSON in the interface settings ------------------
     readonly property var actionOptions: [
@@ -223,6 +224,247 @@ ColumnLayout {
                 options: [{ value: "500", label: "0.5 s" }, { value: "700", label: "0.7 s" }, { value: "1000", label: "1 s" }, { value: "1500", label: "1.5 s" }]
                 value: String(ipc.ui.voiceEndSilence || 700)
                 onPicked: (v) => ipc.setUi("voiceEndSilence", parseInt(v))
+            }
+        }
+    }
+
+    // ---- "Hey Serika" -------------------------------------------------------------------------
+    SettingsCard {
+        title: section.t("VoiceWakeSection", "“Hey Serika”")
+        description: section.t("VoiceWakeHelp", "Say “Hey Serika” and what you want, without touching anything. The microphone stays open while this is on, but speech is recognised on this computer and nothing is shown, kept or sent until it hears its name.")
+        SettingRow {
+            heading: section.t("VoiceWake", "Listen for “Hey Serika”")
+            help: !voice.ready ? section.t("VoiceWakeNeedsModel", "Download an English speech model above first.")
+                  : voice.wakeArmed ? section.t("VoiceWakeArmed", "Listening for “Hey Serika” now. The dot on the microphone button shows it.")
+                  : voice.listening && voice.wakeEnabled ? section.t("VoiceWakeAwake", "Listening to you now.")
+                  : section.t("VoiceWakeRowHelp", "Light on the processor: the speech model only runs while someone is talking.")
+            Toggle {
+                checked: ipc.ui.voiceWake === true
+                onToggled: (v) => ipc.setUi("voiceWake", v)
+            }
+        }
+        SettingRow {
+            heading: section.t("RunInBackground", "Keep running in the background")
+            help: keepAlive.trayAvailable
+                  ? section.t("RunInBackgroundTray", "Closing the window keeps Serika in the notification area, so “Hey Serika”, calls and spoken replies keep working. Click its icon to open it; right-click to quit.")
+                  : section.t("RunInBackgroundMin", "Closing the window minimizes it instead, so “Hey Serika”, calls and spoken replies keep working.")
+            Toggle {
+                checked: ipc.ui.runInBackground === true
+                onToggled: (v) => ipc.setUi("runInBackground", v)
+            }
+        }
+        SettingRow {
+            heading: section.t("VoiceWakePilot", "Use the computer when asked")
+            help: section.t("VoiceWakePilotHelp", "When a request needs the screen, mouse or keyboard (“Hey Serika, open my downloads folder”), Serika Pilot turns on and does it. Questions stay in the chat.")
+            Tag { text: section.t("VoiceAutomatic", "Automatic") }
+        }
+    }
+
+    // ---- Spoken replies -------------------------------------------------------------------------
+    SettingsCard {
+        title: section.t("SpeechSection", "Spoken replies")
+        description: section.t("SpeechHelp", "Serika reads her answers aloud, a sentence at a time as they arrive. She stops when you start talking or press Stop. Headphones keep her voice out of the microphone.")
+        SettingRow {
+            heading: section.t("SpeechOn", "Speak replies")
+            help: speech.error.length > 0 ? speech.error
+                  : speech.engine === "fish" ? section.t("SpeechFishNote", "With Fish Audio (cloud): the reply's text is sent to Fish Audio to be spoken.")
+                  : speech.engine === "serika" ? section.t("SpeechSerikaNote", "With Fish Audio, included with Serika+ (cloud): the reply's text goes through serika.dev to Fish Audio and counts toward your allowance.")
+                  : section.t("SpeechLocalNote", "With this computer's own voice. Nothing leaves the computer.")
+            RowLayout {
+                spacing: 8
+                ChipButton {
+                    visible: speech.speaking
+                    iconName: "square"
+                    text: section.t("SpeechStop", "Stop")
+                    onClicked: speech.stop()
+                }
+                Toggle {
+                    checked: ipc.ui.speakReplies === true
+                    onToggled: (v) => ipc.setUi("speakReplies", v)
+                }
+            }
+        }
+        SettingRow {
+            heading: section.t("SpeechEngine", "Voice")
+            help: section.t("SpeechEngineHelp", "Automatic uses your Fish Audio key when one is saved below, then Fish Audio included with Serika+, otherwise this computer's voice.")
+            Select {
+                options: [
+                    { value: "auto", label: section.t("SpeechAuto", "Automatic") },
+                    { value: "serika", label: section.t("SpeechSerika", "Serika+ (Fish Audio, included)") },
+                    { value: "fish", label: section.t("SpeechFish", "Fish Audio (your key)") },
+                    { value: "local", label: section.t("SpeechLocal", "This computer's voice") }
+                ]
+                value: ipc.ui.speechEngine || "auto"
+                implicitWidth: 240
+                menuWidth: 300
+                onPicked: (v) => ipc.setUi("speechEngine", v)
+            }
+        }
+        SettingRow {
+            visible: speech.engine !== "local"
+            heading: section.t("SpeechFishVoice", "Fish Audio voice")
+            help: section.t("SpeechFishVoiceHelp", "Fish Audio's voices, your serika.dev voices and public serika.dev voices, or paste a Fish voice ID. Also used for calls. Your own serika.dev voices play through Serika+.")
+            RowLayout {
+                spacing: 8
+                Select {
+                    id: voicePick
+                    // Fish Audio's voices, then serika.dev's (yours first), then a pasted ID.
+                    readonly property var known: speech.fishVoices.map(function (v) { return { value: v.id, label: v.name } })
+                        .concat(speech.serikaVoices.map(function (v) {
+                            return { value: v.id, label: v.name + "  ·  " + (v.own ? section.t("SpeechYourVoice", "your voice") : "serika.dev") }
+                        }))
+                    readonly property string chosen: speech.fishVoice
+                    readonly property bool listed: chosen.length === 0 || known.some(function (o) { return o.value === chosen })
+                    options: known.concat([{ value: "custom", label: section.t("SpeechCustomVoice", "Voice ID…") }])
+                    value: listed ? chosen : "custom"
+                    implicitWidth: 200
+                    menuWidth: 300
+                    onPicked: (v) => { if (v !== "custom") ipc.setUi("speechFishVoice", v); else customVoice.visible = true }
+                }
+                Cell {
+                    id: customVoice
+                    visible: !voicePick.listed
+                    Layout.preferredWidth: 200
+                    value: visible ? speech.fishVoice : ""
+                    placeholder: section.t("SpeechVoiceIdHint", "voice ID")
+                    onCommitted: (v) => ipc.setUi("speechFishVoice", v)
+                }
+            }
+        }
+        SettingRow {
+            visible: speech.engine === "fish"
+            heading: section.t("SpeechFishModel", "Fish Audio model")
+            help: section.t("SpeechFishModelHelp", "S3 Pro costs about $15 per million characters spoken. The free tier has fair-use limits.")
+            Select {
+                options: speech.fishModels.map(function (m) { return { value: m.id, label: m.label } })
+                value: ipc.ui.speechFishModel || "s3-pro"
+                implicitWidth: 240
+                menuWidth: 280
+                onPicked: (v) => ipc.setUi("speechFishModel", v)
+            }
+        }
+        SettingRow {
+            visible: speech.engine === "local"
+            heading: section.t("SpeechLocalVoice", "System voice")
+            help: speech.localSupported ? section.t("SpeechLocalVoiceHelp", "The voices installed on this computer.")
+                  : section.t("SpeechNoLocal", "No system voice was found. On Linux, install speech-dispatcher or eSpeak NG.")
+            Select {
+                options: [{ value: "", label: section.t("SpeechDefaultVoice", "Default") }].concat(speech.localVoices.map(function (n) { return { value: n, label: n } }))
+                value: ipc.ui.speechLocalVoice || ""
+                implicitWidth: 240
+                menuWidth: 320
+                onPicked: (v) => ipc.setUi("speechLocalVoice", v)
+            }
+        }
+        SettingRow {
+            heading: section.t("SpeechPreview", "Hear it")
+            help: section.t("SpeechPreviewHelp", "Speaks one sentence with the voice above.")
+            ChipButton {
+                iconName: "play"
+                text: section.t("SpeechPreviewButton", "Preview")
+                enabled: speech.engine === "local" ? speech.localSupported : (speech.engine === "serika" ? speech.included : speech.keySet)
+                onClicked: speech.preview()
+            }
+        }
+    }
+
+    // ---- Fish Audio (cloud) -------------------------------------------------------------------
+    SettingsCard {
+        title: section.t("FishSection", "Fish Audio (cloud audio)")
+        description: section.t("FishHelp", "Optional. With Fish Audio, Serika speaks with natural voices and you can talk with her like a phone call. Audio and text then go to Fish Audio (fish.audio); the speech model above stays on this computer and is used otherwise.")
+        SettingRow {
+            heading: section.t("FishSerikaPlus", "Included with Serika+")
+            help: speech.included ? section.t("FishSerikaPlusOn", "Your Serika+ plan includes Fish Audio voices and calls, no key needed. They count toward your plan's allowance.")
+                  : section.t("FishSerikaPlusOff", "Serika+ includes Fish Audio voices and calls, no key needed. Or use your own Fish Audio key below.")
+            Tag {
+                accent: speech.included
+                text: speech.included ? section.t("FishIncluded", "Included") : "Serika+"
+            }
+        }
+        SettingRow {
+            heading: section.t("FishKey", "API key")
+            help: speech.savingKey ? section.t("FishKeySaving", "Saving…")
+                  : speech.keySet ? section.t("FishKeySet", "Saved in the system credential store. It is never shown again.")
+                  : section.t("FishKeyHelp", "Your own key is used before Serika+. It is kept in the system credential store.")
+            RowLayout {
+                spacing: 8
+                ChipButton {
+                    visible: !speech.keySet
+                    text: section.t("FishGetKey", "Get a key")
+                    onClicked: Qt.openUrlExternally(speech.signupUrl)
+                }
+                Rectangle {
+                    visible: !speech.keySet
+                    implicitWidth: 220
+                    implicitHeight: 30
+                    radius: 7
+                    color: Theme.input
+                    border.width: 1
+                    border.color: keyInput.activeFocus ? Theme.accent : Theme.borderSubtle
+                    TextField {
+                        id: keyInput
+                        anchors.fill: parent
+                        leftPadding: 8
+                        rightPadding: 8
+                        echoMode: TextInput.Password
+                        placeholderText: section.t("FishKeyHint", "Paste your API key")
+                        placeholderTextColor: Theme.textDim
+                        color: Theme.text
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        background: null
+                        verticalAlignment: TextInput.AlignVCenter
+                        onAccepted: { speech.setKey(text); text = "" }
+                    }
+                }
+                ChipButton {
+                    visible: !speech.keySet
+                    primary: true
+                    iconName: "key"
+                    text: section.t("Save", "Save")
+                    enabled: keyInput.text.trim().length > 0 && !speech.savingKey
+                    onClicked: { speech.setKey(keyInput.text); keyInput.text = "" }
+                }
+                ChipButton {
+                    visible: speech.keySet
+                    iconName: "trash-2"
+                    text: section.t("FishKeyRemove", "Remove key")
+                    onClicked: speech.clearKey()
+                }
+            }
+        }
+        SettingRow {
+            heading: section.t("VoiceEngine", "When you talk")
+            help: ipc.ui.voiceEngine === "fish"
+                  ? section.t("VoiceEngineFishHelp", "Phone call: the microphone button starts a call. Your voice streams to Fish Audio, which hears when you have finished, speaks Serika's reply, and stops the moment you talk over her. About $1 per hour of call; it hangs up after five quiet minutes.")
+                  : section.t("VoiceEngineLocalHelp", "Your speech is recognised on this computer with the model above.")
+            RowLayout {
+                spacing: 8
+                Tag {
+                    visible: ipc.ui.voiceEngine === "fish"
+                    accent: true
+                    text: section.t("CloudAudio", "Cloud audio")
+                }
+                Segmented {
+                    options: [{ value: "local", label: section.t("VoiceEngineLocal", "On this computer") },
+                              { value: "fish", label: section.t("VoiceEngineFish", "Fish Audio call") }]
+                    value: ipc.ui.voiceEngine === "fish" ? "fish" : "local"
+                    onPicked: (v) => ipc.setUi("voiceEngine", v)
+                }
+            }
+        }
+        SettingRow {
+            visible: ipc.ui.voiceEngine === "fish"
+            heading: section.t("VoiceCallLanguage", "Language Serika speaks on calls")
+            help: section.t("VoiceCallLanguageHelp", "You can speak any language; this is the one she answers in.")
+            Select {
+                options: speech.callLanguages.map(function (code) {
+                    const names = { en: "English", zh: "中文", ja: "日本語", es: "Español", pt: "Português", fr: "Français", de: "Deutsch", ko: "한국어" }
+                    return { value: code, label: names[code] || code }
+                })
+                value: ipc.ui.voiceCallLanguage || "en"
+                implicitWidth: 160
+                onPicked: (v) => ipc.setUi("voiceCallLanguage", v)
             }
         }
     }
