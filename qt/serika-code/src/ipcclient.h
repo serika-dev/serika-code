@@ -393,6 +393,16 @@ public:
     Q_INVOKABLE void mcpToggle(const QString &name, bool enabled);
     Q_INVOKABLE void mcpSave(const QString &name, const QString &definition);
     Q_INVOKABLE void mcpRemove(const QString &name);
+    // Connectors (Settings → Connectors): the gallery, sign-in, tools, custom servers, import.
+    Q_INVOKABLE void connectorAdd(const QString &id, const QString &token);
+    Q_INVOKABLE void connectorAddClient(const QString &id, const QString &clientId, const QString &clientSecret);
+    Q_INVOKABLE void connectorAddCustom(const QVariantMap &spec);
+    Q_INVOKABLE void connectorSignIn(const QString &name);
+    Q_INVOKABLE void connectorSignOut(const QString &name);
+    Q_INVOKABLE void connectorSetToken(const QString &name, const QString &value);
+    Q_INVOKABLE void connectorToggleTool(const QString &name, const QString &tool, bool enabled);
+    Q_INVOKABLE void connectorImportScan();
+    Q_INVOKABLE void connectorImport(const QStringList &keys);
     Q_INVOKABLE void skillsRefresh();
     Q_INVOKABLE void skillsToggle(const QString &name, bool enabled);
     Q_INVOKABLE void deleteProject(const QString &path);
@@ -465,6 +475,8 @@ signals:
     void terminalOutput(const QString &id, const QString &text, bool error);
     void terminalDone(const QString &id, int code);
     void mcpChanged();
+    // kind: auth (the browser opened for a sign-in), signedIn, error, done, imports.
+    void connectorEvent(const QVariantMap &event);
     void skillsChanged();
     void browserImageChanged();
     void browserLoadChanged();
@@ -491,6 +503,7 @@ signals:
 private:
     void startProcess();
     void loadDemo();
+    QVariantList demoConnectors() const;
     void request(const QString &method, const QJsonObject &params, const QString &tag);
     void onReadyRead();
     void handleLine(const QByteArray &line);

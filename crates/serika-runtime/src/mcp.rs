@@ -114,6 +114,8 @@ pub struct McpTool {
     pub title: Option<String>,
     pub description: String,
     pub input_schema: Value,
+    /// The tool's `annotations` (`readOnlyHint`, `destructiveHint`, ...), or null.
+    pub annotations: Value,
 }
 
 /// A tool call's outcome, flattened for the model.
@@ -286,6 +288,7 @@ impl McpConnection {
                             .unwrap_or_default()
                             .to_string(),
                         input_schema,
+                        annotations: tool.get("annotations").cloned().unwrap_or(Value::Null),
                     });
                 }
             }

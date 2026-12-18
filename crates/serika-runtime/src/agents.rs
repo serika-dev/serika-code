@@ -1125,11 +1125,29 @@ impl Runtime {
     }
 
     /// One tiny Claude request to read the subscription windows. It costs a few tokens.
-    /// An `--mcp-config` file for Claude Code: Serika's browser endpoint and servers the user
-    /// added in Serika. None when there is nothing to add.
-    fn claude_mcp_config(&self, project: &Path, config: &Config, computer: bool) -> Option<PathBuf> {
+    /// An `--mcp-config` file for Claude Code: Serika's browser endpoint, and the user's
+    /// connectors and servers through Serika for this run. Also returns the connector servers
+    /// Claude Code may call without asking (Serika asks itself). None when there is nothing.
+    fn claude_mcp_config(&self, project: &Path, config: &Config, computer: bool, run: &crate::connectors::RunGuard) -> Option<(PathBuf, Vec<String>)> {
         let mut servers = serde_json::Map::new();
         let own = self.own_mcp.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut connectors = Vec::new();
+        for entry in crate::connectors::proxied_servers(&self.paths.data_dir, project, "claude") {
+            let key = crate::mcp_hub::tool_prefix(&entry.name);
+            match &own {
+                Some(endpoint) if key != crate::mcp_server::SERVER_NAME => {
+                    let url = crate::connectors::proxy_url(&endpoint.url, &entry.name, &run.id);
+                    servers.insert(key.clone(), serde_json::json!({"type": "http", "url": url, "headers": {"Authorization": format!("Bearer {}", endpoint.token)}}));
+                    connectors.push(format!("mcp__{key}"));
+                }
+                // Without Serika's endpoint (the command line), Serika's own plain servers go
+                // straight to Claude Code; ones with stored secrets cannot.
+                None if entry.source == "Serika" && entry.secret_headers.is_empty() && entry.url().is_none_or(|u| !crate::mcp_oauth::signed_in(&self.paths.data_dir, &entry.name, u)) => {
+                    servers.insert(entry.name.clone(), crate::mcp_hub::claude_json(&entry.transport));
+                }
+                _ => {}
+            }
+        }
         // Serika's own server carries the browser and, for a chat with computer control on,
         // Serika Pilot.
         if let Some(endpoint) = own.filter(|_| config.browser_enabled || computer) {
@@ -1146,10 +1164,13 @@ impl Runtime {
         if servers.is_empty() {
             return None;
         }
-        let path = self.paths.data_dir.join("claude-mcp.json");
+        // One file per run: two chats at once must not share connector addresses.
+        let path = self.paths.data_dir.join("scratch").join(format!("claude-mcp-{}.json", run.id));
+        std::fs::create_dir_all(path.parent()?).ok()?;
         let body = serde_json::json!({ "mcpServers": servers });
         std::fs::write(&path, serde_json::to_string_pretty(&body).ok()?).ok()?;
-        Some(path)
+        run.remove_on_drop(path.clone());
+        Some((path, connectors))
     }
 
     /// The saved effort level, when the chosen model is known to accept it.
@@ -1295,6 +1316,15 @@ impl Runtime {
         let persona = self.sessions.persona(&session_id).unwrap_or_default();
         let serika_note = serika_note(&cli_model_label(&self.paths.data_dir, agent, model), agent, persona.as_ref(), request.computer);
 
+        // Connectors reach Claude Code and Codex through Serika's endpoint, for this run only.
+        let connector_run = crate::connectors::register_run(crate::connectors::ProxyRun {
+            mode: permission,
+            yes: request.yes,
+            events: request.events.clone(),
+            cancel: request.cancel.clone(),
+            project: project.to_path_buf(),
+            data_dir: self.paths.data_dir.clone(),
+        });
         let mut command = command_for(&binary);
         match agent {
             CliAgent::Claude => {
@@ -1321,7 +1351,7 @@ impl Runtime {
                 }
                 // Serika's browser (and servers added in Serika) as MCP servers. Claude Code reads
                 // its own MCP setup itself.
-                if let Some(file) = self.claude_mcp_config(project, &config, request.computer) {
+                if let Some((file, connectors)) = self.claude_mcp_config(project, &config, request.computer, &connector_run) {
                     command.arg("--mcp-config").arg(file);
                     let mut allowed: Vec<String> = crate::mcp_server::tool_names()
                         .into_iter()
@@ -1334,9 +1364,13 @@ impl Runtime {
                     // so Claude Code may call its tools without a second prompt.
                     if request.computer {
                         allowed.extend(crate::mcp_server::computer_tool_names());
-                        // Pilot's consent and reviews wait for the user; give them time.
+                    }
+                    // Connectors ask in Serika (by the permission mode), not again in Claude Code.
+                    if request.computer || !connectors.is_empty() {
+                        // Pilot's consent, reviews and connector approvals wait for the user.
                         command.env("MCP_TOOL_TIMEOUT", "900000");
                     }
+                    allowed.extend(connectors);
                     if !allowed.is_empty() {
                         command.arg("--allowedTools").arg(allowed.join(","));
                     }
@@ -1391,6 +1425,24 @@ impl Runtime {
                         command.arg("-c").arg("mcp_servers.serika.tool_timeout_sec=900");
                     }
                     command.env("SERIKA_MCP_TOKEN", &endpoint.token);
+                }
+                // The user's connectors and servers, through Serika (Codex reads its own).
+                if let Some(endpoint) = self.own_mcp.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    let mut any = false;
+                    for entry in crate::connectors::proxied_servers(&self.paths.data_dir, project, "codex") {
+                        let key = crate::mcp_hub::tool_prefix(&entry.name);
+                        if key == crate::mcp_server::SERVER_NAME {
+                            continue;
+                        }
+                        let url = crate::connectors::proxy_url(&endpoint.url, &entry.name, &connector_run.id);
+                        command.arg("-c").arg(format!("mcp_servers.{key}.url=\"{url}\""));
+                        command.arg("-c").arg(format!("mcp_servers.{key}.bearer_token_env_var=\"SERIKA_MCP_TOKEN\""));
+                        command.arg("-c").arg(format!("mcp_servers.{key}.tool_timeout_sec=900"));
+                        any = true;
+                    }
+                    if any {
+                        command.env("SERIKA_MCP_TOKEN", &endpoint.token);
+                    }
                 }
                 for image in attachments
                     .iter()

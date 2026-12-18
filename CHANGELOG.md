@@ -14,6 +14,29 @@ All notable changes to Serika Code are documented in this file.
   (forks too), and new chats start with the one you picked last. This works with Serika's own
   models, Claude Code and Codex alike. When spoken replies are on and the character has a
   serika.dev voice, the replies use that voice. Public characters marked NSFW are not listed.
+- **Connectors** (Settings › Connectors, which replaces "MCP servers"). A gallery of ready apps as
+  remote MCP servers. Notion, Linear, Figma, Atlassian, Sentry, Vercel, Supabase, Cloudflare,
+  Stripe, Hugging Face, Canva and Zapier sign in in your browser with one click. Gmail, Google
+  Calendar, Google Drive, Slack, Asana and Box sign in only apps registered with them, so they
+  take the client ID (and secret) of an OAuth app you create, with the redirect address
+  `http://127.0.0.1:33418/callback`. GitHub takes a personal access token. Each
+  connector and server can be switched on or off, lists its tools with a switch per tool, shows
+  its status or error, and can be reconnected, signed out or removed.
+- **OAuth for remote MCP servers**, as the MCP authorization spec describes: discovery from the
+  401 challenge or the well-known protected-resource and authorization-server metadata, dynamic
+  client registration (or a client ID you give), PKCE with a loopback callback, the resource
+  indicator, and token refresh, including after a server rejects an expired token mid-chat.
+  Access and refresh tokens, client secrets and header values live in the system credential
+  store; they are never written to a file, logged or shown in the app.
+- **Add a custom MCP server**: a remote address with OAuth, a header, or nothing; or a local
+  command with environment variables.
+- **Import from other apps**: Serika lists the MCP servers set up in Claude Desktop, Claude Code,
+  Cursor, VS Code, Windsurf and Codex (and the project's `.mcp.json`, `.cursor/mcp.json` and
+  `.vscode/mcp.json`), and copies only the ones you pick. Literal tokens in headers move to the
+  credential store; `${VAR}` references stay references.
+- Connectors work in every route. Claude Code and Codex chats reach them through Serika's local
+  MCP endpoint, one server per connector and per chat, so tokens never go into their config
+  files and switched-off tools stay hidden.
 - **"Hey Serika."** An opt-in wake word (Settings › Voice). While it is on, the microphone stays
   open, but speech is recognised on this computer and nothing is shown, kept or sent until
   Serika hears her name. Say "Hey Serika, open my downloads folder" and Pilot turns on and does it;
@@ -57,6 +80,11 @@ All notable changes to Serika Code are documented in this file.
   straight to its target, clicks land at once, and text and keys go in without pauses.
 
 ### Changed
+- MCP tools now ask by what they do. Tools that only read (by their `readOnlyHint`, or a reading
+  verb in their name) run on their own. Tools that write or send ask in Standard and Restricted
+  mode, run in Full access, and are blocked in Read-only. Tools that delete always ask. This
+  applies in Serika's own chats and, through Serika, in Claude Code and Codex. Before, Claude Code
+  refused MCP servers added in Serika unless the chat had Full access.
 - The agent now knows who it is: it introduces itself as Serika, running on the model you picked
   (by its catalog name, such as "Claude Opus 5.5"), instead of as the model maker's assistant.
   This now holds with your Claude Code and Codex subscriptions too: they are told they are Serika

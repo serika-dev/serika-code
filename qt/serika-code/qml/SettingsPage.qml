@@ -22,7 +22,7 @@ Rectangle {
             { id: "agent", label: t("Agent", "Agent"), icon: "zap", sub: t("AgentSub", "Permissions and limits") },
             { id: "browser", label: t("Browser", "Browser"), icon: "globe", sub: t("BrowserSub", "Let Serika browse the web") },
             { id: "voice", label: t("VoiceNav", "Voice"), icon: "mic", sub: t("VoiceSub", "Talk with Serika and Pilot: on this computer, or over Fish Audio") },
-            { id: "mcp", label: t("McpNav", "MCP servers"), icon: "server", sub: t("McpSub", "Tools from Claude Code, Codex and your own servers") },
+            { id: "connectors", label: t("ConnectorsNav", "Connectors"), icon: "link", sub: t("ConnectorsSub", "Your apps and MCP servers as tools") },
             { id: "skills", label: t("SkillsNav", "Skills"), icon: "package", sub: t("SkillsSub", "Reusable instructions Serika can load") },
             { id: "gitaccounts", label: t("GitAccountsNav", "Git accounts"), icon: "users", sub: t("GitAccountsSub", "Who you commit and sign in as, per project") }
         ] },
@@ -37,9 +37,10 @@ Rectangle {
         ] }
     ]
     readonly property var current: {
+        var wanted = tab === "mcp" ? "connectors" : tab
         for (var g = 0; g < groups.length; ++g)
             for (var i = 0; i < groups[g].items.length; ++i)
-                if (groups[g].items[i].id === tab) return groups[g].items[i]
+                if (groups[g].items[i].id === wanted) return groups[g].items[i]
         return groups[0].items[0]
     }
 
@@ -231,7 +232,8 @@ Rectangle {
                             case "agent": return agent
                             case "browser": return browser
                             case "voice": return voiceSection
-                            case "mcp": return mcpSection
+                            case "connectors":
+                            case "mcp": return connectorsSection
                             case "skills": return skillsSection
                             case "gitaccounts": return gitAccountsSection
                             case "keys": return keys
@@ -251,7 +253,7 @@ Rectangle {
             Component { id: agent; SettingsAgent {} }
             Component { id: browser; SettingsBrowser {} }
             Component { id: voiceSection; SettingsVoice {} }
-            Component { id: mcpSection; SettingsMcp {} }
+            Component { id: connectorsSection; SettingsConnectors {} }
             Component { id: skillsSection; SettingsSkills {} }
             Component { id: gitAccountsSection; SettingsGitAccounts {} }
             Component { id: keys; SettingsKeys {} }

@@ -18,7 +18,7 @@ Popup {
         { id: "agents", label: Format.tr(dict, "ShowSubagents", "Show sub-agents"), icon: "users", keys: "Ctrl Shift A" },
         { id: "terminal", label: Format.tr(dict, "ShowTerminal", "Show terminal"), icon: "terminal", keys: "Ctrl `" },
         { id: "git", label: Format.tr(dict, "ShowGit", "Git: stashes, incoming, history"), icon: "git-commit", keys: "Ctrl Shift G" },
-        { id: "mcp", label: Format.tr(dict, "ManageMcp", "MCP servers"), icon: "server", keys: "" },
+        { id: "mcp", label: Format.tr(dict, "ManageConnectors", "Connectors and MCP servers"), icon: "link", keys: "" },
         { id: "skills", label: Format.tr(dict, "ManageSkills", "Skills"), icon: "package", keys: "" },
         { id: "sidebar", label: Format.tr(dict, "ToggleSidebar", "Toggle sidebar"), icon: "sidebar", keys: "Ctrl Shift S" },
         { id: "project", label: Format.tr(dict, "AddProject", "Add project folder"), icon: "folder-plus", keys: "" },

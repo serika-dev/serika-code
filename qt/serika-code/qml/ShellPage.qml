@@ -786,7 +786,7 @@ Item {
             if (id === "new") shell.newChat()
             else if (id === "model") header.openModels()
             else if (id === "changes" || id === "browser" || id === "agents" || id === "terminal" || id === "git") shell.showPanel(id)
-            else if (id === "mcp") shell.openSettings("mcp")
+            else if (id === "mcp") shell.openSettings("connectors")
             else if (id === "skills") shell.openSettings("skills")
             else if (id === "sidebar") shell.toggleSidebar()
             else if (id === "project") projectPicker.openView("list")

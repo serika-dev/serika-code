@@ -125,10 +125,23 @@ async fn dispatch(name: &str, args: &Value, ctx: &ToolContext<'_>, id: &str) -> 
     }
 }
 
-/// A tool from one of the user's MCP servers. It can do anything, so it asks like a command.
+/// A tool from one of the user's MCP servers or connectors. Reading runs; writing, sending
+/// and deleting ask as the permission mode says (`connectors::risk`).
 async fn mcp_tool(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Result<Done, Error> {
-    let detail = format!("{name} {}", args);
-    ensure(ctx, ActionKind::CommandDev, &detail, "use an MCP tool", false).await?;
+    match ctx.mcp.lookup(name).await {
+        Some((server, tool)) => {
+            if ctx.mcp.is_off(&server, &tool.name) {
+                return Ok((format!("{} is switched off for {server} in Settings → Connectors.", tool.name), false, None));
+            }
+            crate::connectors::approve(ctx.mode, ctx.yes, ctx.events, ctx.approvals, ctx.cancel, &server, &tool, args)
+                .await
+                .map_err(|reason| if reason == "cancelled" { Error::Cancelled } else { Error::msg(reason) })?;
+        }
+        None => {
+            let detail = format!("{name} {}", args);
+            ensure(ctx, ActionKind::Command, &detail, "use an MCP tool", false).await?;
+        }
+    }
     let result = tokio::select! {
         _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
         result = ctx.mcp.call(name, args.clone(), ctx.timeout) => result,

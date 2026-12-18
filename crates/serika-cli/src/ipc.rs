@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 use std::collections::HashMap;
 
+mod connectors;
+
 struct Run {
     cancel: CancellationToken,
     session_id: Option<String>,
@@ -1093,6 +1095,7 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             serika_runtime::mcp_hub::save_server(&runtime.paths.data_dir, &text(&params, "name"), &definition).map_err(|err| err.to_string())?;
             Ok(mcp_list(&host))
         }
+        m if m.starts_with("connectors.") => connectors::handle(&host, m, &params).await,
         "mcp.remove" => {
             serika_runtime::mcp_hub::remove_server(&runtime.paths.data_dir, &text(&params, "name")).map_err(|err| err.to_string())?;
             Ok(mcp_list(&host))
@@ -1171,18 +1174,25 @@ fn mcp_list(host: &Host) -> Value {
                 serika_runtime::mcp::Transport::Http { .. } => ("http", definition.get("url").and_then(Value::as_str).unwrap_or("").to_string()),
                 serika_runtime::mcp::Transport::Sse { .. } => ("sse", definition.get("url").and_then(Value::as_str).unwrap_or("").to_string()),
             };
-            json!({
+            let extra = connectors::describe(entry, &status);
+            let mut row = json!({
                 "name": entry.name, "source": entry.source, "enabled": entry.enabled, "editable": entry.editable,
                 "transport": kind, "target": target,
                 "definition": definition,
                 "state": if status.state.is_empty() { "idle".to_string() } else { status.state },
                 "error": status.error, "protocol": status.protocol, "era": status.era,
                 "serverName": status.server_name, "tools": status.tools,
-            })
+            });
+            // Connector fields: sign-in, and each tool with its risk and switch.
+            if let (Some(row), Value::Object(extra)) = (row.as_object_mut(), extra) {
+                row.extend(extra);
+            }
+            row
         })
         .collect();
     let own = runtime.own_mcp.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| e.url.clone());
-    json!({"servers": servers, "ownEndpoint": own, "latestVersion": serika_runtime::mcp::MODERN_VERSION})
+    json!({"servers": servers, "ownEndpoint": own, "latestVersion": serika_runtime::mcp::MODERN_VERSION,
+           "catalog": serika_runtime::connectors::catalog()})
 }
 
 /// Hide env values, headers, header-like arguments and secret-looking query parameters.

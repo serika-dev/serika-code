@@ -11,6 +11,7 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QJsonArray>
+#include <cstring>
 #include <QJsonDocument>
 #include <QDesktopServices>
 #include <QMimeData>
@@ -267,6 +268,10 @@ void IpcClient::handleLine(const QByteArray &line) {
         // A newer action is waiting; its answer will describe the browser.
         if (!m_browserQueue.isEmpty() && obj.value(QStringLiteral("ok")).toBool())
             return;
+    } else if ((tag == QLatin1String("connectors") || tag == QLatin1String("connectorImports")) && !obj.value(QStringLiteral("ok")).toBool()) {
+        emit connectorEvent({{QStringLiteral("kind"), QStringLiteral("error")},
+                             {QStringLiteral("message"), obj.value(QStringLiteral("error")).toString()}});
+        return;
     } else if (tag == QLatin1String("uiSet")) {
         // Local preferences already hold the change; a late answer could undo a newer one.
         if (!obj.value(QStringLiteral("ok")).toBool())
@@ -511,9 +516,18 @@ void IpcClient::handleResponse(const QString &tag, const QJsonObject &result) {
         row.insert(QStringLiteral("exited"), false);
         m_terminals.append(row);
         emit terminalsChanged();
-    } else if (tag == QLatin1String("mcp")) {
+    } else if (tag == QLatin1String("mcp") || tag == QLatin1String("connectors")) {
         m_mcp = result.toVariantMap();
+        if (m_demo)
+            m_mcp.insert(QStringLiteral("servers"), demoConnectors());
         emit mcpChanged();
+        if (tag == QLatin1String("connectors"))
+            emit connectorEvent({{QStringLiteral("kind"), QStringLiteral("done")},
+                                 {QStringLiteral("focus"), m_mcp.value(QStringLiteral("focus"))},
+                                 {QStringLiteral("imported"), m_mcp.value(QStringLiteral("imported"))}});
+    } else if (tag == QLatin1String("connectorImports")) {
+        emit connectorEvent({{QStringLiteral("kind"), QStringLiteral("imports")},
+                             {QStringLiteral("candidates"), result.value(QStringLiteral("candidates")).toArray().toVariantList()}});
     } else if (tag == QLatin1String("skills")) {
         m_skills = result.value(QStringLiteral("skills")).toArray().toVariantList();
         emit skillsChanged();
@@ -818,6 +832,20 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
                            {QStringLiteral("percent"), obj.value(QStringLiteral("percent")).toInt(-1)},
                            {QStringLiteral("overall"), obj.value(QStringLiteral("overall")).toDouble()},
                            {QStringLiteral("line"), obj.value(QStringLiteral("line")).toString()}});
+        return;
+    }
+    // A connector's sign-in: open the provider's page in the user's own browser.
+    if (event == QLatin1String("connectorAuth")) {
+        const QUrl url(obj.value(QStringLiteral("url")).toString());
+        if (url.scheme() == QLatin1String("https") || url.scheme() == QLatin1String("http"))
+            QDesktopServices::openUrl(url);
+        emit connectorEvent({{QStringLiteral("kind"), QStringLiteral("auth")}, {QStringLiteral("name"), obj.value(QStringLiteral("name")).toString()}});
+        mcpRefresh();
+        return;
+    }
+    if (event == QLatin1String("connectors")) {
+        emit connectorEvent(obj.toVariantMap());
+        mcpRefresh();
         return;
     }
     if (event == QLatin1String("gitAccounts")) {
@@ -2856,6 +2884,73 @@ void IpcClient::mcpSave(const QString &name, const QString &definition) {
     request(QStringLiteral("mcp.save"), {{QStringLiteral("name"), name}, {QStringLiteral("definition"), definition}}, QStringLiteral("mcp"));
 }
 void IpcClient::mcpRemove(const QString &name) { request(QStringLiteral("mcp.remove"), {{QStringLiteral("name"), name}}, QStringLiteral("mcp")); }
+void IpcClient::connectorAdd(const QString &id, const QString &token) {
+    QJsonObject params{{QStringLiteral("id"), id}};
+    if (!token.isEmpty())
+        params.insert(QStringLiteral("token"), token);
+    request(QStringLiteral("connectors.add"), params, QStringLiteral("connectors"));
+}
+void IpcClient::connectorAddClient(const QString &id, const QString &clientId, const QString &clientSecret) {
+    QJsonObject params{{QStringLiteral("id"), id}, {QStringLiteral("clientId"), clientId}};
+    if (!clientSecret.isEmpty())
+        params.insert(QStringLiteral("clientSecret"), clientSecret);
+    request(QStringLiteral("connectors.add"), params, QStringLiteral("connectors"));
+}
+void IpcClient::connectorAddCustom(const QVariantMap &spec) {
+    request(QStringLiteral("connectors.addCustom"), QJsonObject::fromVariantMap(spec), QStringLiteral("connectors"));
+}
+void IpcClient::connectorSignIn(const QString &name) {
+    request(QStringLiteral("connectors.signIn"), {{QStringLiteral("name"), name}}, QStringLiteral("connectors"));
+}
+void IpcClient::connectorSignOut(const QString &name) {
+    request(QStringLiteral("connectors.signOut"), {{QStringLiteral("name"), name}}, QStringLiteral("connectors"));
+}
+void IpcClient::connectorSetToken(const QString &name, const QString &value) {
+    request(QStringLiteral("connectors.setToken"), {{QStringLiteral("name"), name}, {QStringLiteral("value"), value}}, QStringLiteral("connectors"));
+}
+void IpcClient::connectorToggleTool(const QString &name, const QString &tool, bool enabled) {
+    request(QStringLiteral("connectors.toggleTool"),
+            {{QStringLiteral("name"), name}, {QStringLiteral("tool"), tool}, {QStringLiteral("enabled"), enabled}}, QStringLiteral("connectors"));
+}
+void IpcClient::connectorImportScan() { request(QStringLiteral("connectors.importScan"), {}, QStringLiteral("connectorImports")); }
+void IpcClient::connectorImport(const QStringList &keys) {
+    request(QStringLiteral("connectors.import"), {{QStringLiteral("keys"), QJsonArray::fromStringList(keys)}}, QStringLiteral("connectors"));
+}
+
+// Connectors for screenshots: one signed in, one waiting for a sign-in, a token one, a local one.
+QVariantList IpcClient::demoConnectors() const {
+    auto tool = [](const char *name, const char *description, const char *risk, bool enabled = true) {
+        return QVariantMap{{QStringLiteral("name"), QString::fromLatin1(name)}, {QStringLiteral("description"), QString::fromLatin1(description)},
+                           {QStringLiteral("risk"), QString::fromLatin1(risk)}, {QStringLiteral("enabled"), enabled}};
+    };
+    auto server = [](const char *name, const char *connector, const char *title, const char *color, const char *state, const char *auth,
+                     const char *transport, const char *target, const QVariantList &tools) {
+        return QVariantMap{{QStringLiteral("name"), QString::fromLatin1(name)}, {QStringLiteral("connector"), QString::fromLatin1(connector)},
+                           {QStringLiteral("title"), QString::fromLatin1(title)}, {QStringLiteral("color"), QString::fromLatin1(color)},
+                           {QStringLiteral("source"), QStringLiteral("Serika")}, {QStringLiteral("enabled"), true}, {QStringLiteral("editable"), true},
+                           {QStringLiteral("state"), QString::fromLatin1(state)}, {QStringLiteral("auth"), QString::fromLatin1(auth)},
+                           {QStringLiteral("transport"), QString::fromLatin1(transport)}, {QStringLiteral("target"), QString::fromLatin1(target)},
+                           {QStringLiteral("protocol"), QStringLiteral("2025-06-18")}, {QStringLiteral("era"), QStringLiteral("legacy")},
+                           {QStringLiteral("signedInTo"), QString::fromLatin1(std::strcmp(auth, "oauth") == 0 ? "https://mcp.linear.app" : "")},
+                           {QStringLiteral("tools"), tools}};
+    };
+    QVariantMap notion = server("notion", "notion", "Notion", "#191919", "auth", "needed", "http", "https://mcp.notion.com/mcp", {});
+    notion.insert(QStringLiteral("error"), QStringLiteral("notion needs you to sign in."));
+    QVariantMap files = server("files", "", "files", "", "ready", "none", "stdio", "npx -y @modelcontextprotocol/server-filesystem .",
+                               {tool("read_text_file", "Read a file", "read"), tool("write_file", "Write a file", "write")});
+    files.insert(QStringLiteral("connector"), QVariant());
+    files.insert(QStringLiteral("title"), QStringLiteral("files"));
+    return {
+        server("linear", "linear", "Linear", "#5e6ad2", "ready", "oauth", "http", "https://mcp.linear.app/mcp",
+               {tool("list_issues", "List issues", "read"), tool("get_issue", "Get an issue", "read"), tool("create_issue", "Create an issue", "write"),
+                tool("create_comment", "Comment on an issue", "write"), tool("delete_comment", "Delete a comment", "destructive", false)}),
+        server("github", "github", "GitHub", "#24292f", "ready", "token", "http", "https://api.githubcopilot.com/mcp/",
+               {tool("search_code", "Search code", "read"), tool("get_pull_request", "Read a pull request", "read"), tool("create_pull_request", "Open a pull request", "write")}),
+        notion,
+        files,
+    };
+}
+
 void IpcClient::skillsRefresh() { request(QStringLiteral("skills.list"), {}, QStringLiteral("skills")); }
 void IpcClient::skillsToggle(const QString &name, bool enabled) {
     request(QStringLiteral("skills.toggle"), {{QStringLiteral("name"), name}, {QStringLiteral("enabled"), enabled}}, QStringLiteral("skills"));

@@ -8,6 +8,10 @@
 //! The server speaks both protocol eras: the stateless 2026-07-28 revision (per-request
 //! `_meta`, `server/discover`) and the `initialize` handshake of 2025-11-25 and earlier.
 //! It never mints sessions and answers every POST with a single JSON object.
+//!
+//! The same endpoint also serves the user's connectors to a running Claude Code or Codex
+//! chat, one MCP server per connector at `/mcp/c/<connector>/<run>`: tokens stay in Serika,
+//! switched-off tools stay hidden, and writes ask for approval in Serika's permission mode.
 
 use std::sync::Arc;
 
@@ -129,9 +133,16 @@ async fn serve_connection(mut stream: TcpStream, runtime: &Runtime, on_frame: &F
             return respond(&mut stream, "403 Forbidden", None).await;
         }
     }
-    if request.path.split('?').next() != Some("/mcp") {
-        return respond(&mut stream, "404 Not Found", None).await;
-    }
+    let path = request.path.split('?').next().unwrap_or("");
+    // A connector for one Claude Code / Codex run: /mcp/c/<connector>/<run>.
+    let connector = match path.strip_prefix("/mcp/c/").and_then(|rest| rest.split_once('/')) {
+        Some((server, run)) => match crate::connectors::find_run(run) {
+            Some(run) => Some((server.to_string(), run)),
+            None => return respond(&mut stream, "404 Not Found", None).await,
+        },
+        None if path == "/mcp" => None,
+        None => return respond(&mut stream, "404 Not Found", None).await,
+    };
     match request.method.as_str() {
         "POST" => {}
         "DELETE" => return respond(&mut stream, "200 OK", None).await,
@@ -160,7 +171,11 @@ async fn serve_connection(mut stream: TcpStream, runtime: &Runtime, on_frame: &F
             return respond(&mut stream, "400 Bad Request", Some(&error)).await;
         }
     }
-    let reply = match handle(method, &params, runtime, on_frame).await {
+    let handled = match &connector {
+        Some((server, run)) => handle_connector(method, &params, runtime, server, run).await,
+        None => handle(method, &params, runtime, on_frame).await,
+    };
+    let reply = match handled {
         Ok(mut result) => {
             if modern.is_some() {
                 result["resultType"] = json!("complete");
@@ -231,6 +246,90 @@ async fn handle(method: &str, params: &Value, runtime: &Runtime, on_frame: &Fram
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             Ok(call_tool(runtime, on_frame, name, &args).await)
+        }
+        "resources/list" => Ok(json!({"resources": []})),
+        "prompts/list" => Ok(json!({"prompts": []})),
+        other => Err((-32601, format!("method not found: {other}"))),
+    }
+}
+
+/// One of the user's connectors, served to a Claude Code or Codex run.
+async fn handle_connector(
+    method: &str,
+    params: &Value,
+    runtime: &Runtime,
+    server: &str,
+    run: &crate::connectors::ProxyRun,
+) -> Result<Value, (i64, String)> {
+    let entries = crate::mcp_hub::load_servers(&run.data_dir, &run.project);
+    let Some(entry) = entries.into_iter().find(|e| e.enabled && crate::mcp_hub::tool_prefix(&e.name) == server) else {
+        return Err((-32001, format!("the connector {server} is not set up or is switched off in Serika")));
+    };
+    let info = json!({"name": entry.name, "title": entry.name, "version": crate::client::VERSION});
+    let note = format!("{} through Serika Code. Serika asks the user before tools that write, send or delete.", entry.name);
+    match method {
+        "initialize" => {
+            let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-11-25");
+            let version = if LEGACY.contains(&asked) { asked } else { "2025-11-25" };
+            Ok(json!({"protocolVersion": version, "capabilities": {"tools": {"listChanged": false}}, "serverInfo": info, "instructions": note}))
+        }
+        "server/discover" => Ok(json!({
+            "supportedVersions": supported(),
+            "capabilities": {"tools": {}},
+            "_meta": {"io.modelcontextprotocol/serverInfo": info},
+            "instructions": note,
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => {
+            let tools = runtime.mcp.ensure_some(std::slice::from_ref(&entry), &run.project).await;
+            if tools.is_empty() {
+                if let Some(status) = runtime.mcp.statuses().get(&entry.name).filter(|s| s.state == "auth" || s.state == "error") {
+                    let why = status.error.clone().unwrap_or_else(|| "it could not connect".into());
+                    return Err((-32002, format!("{}: {why} (Serika Code → Settings → Connectors)", entry.name)));
+                }
+            }
+            let list: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    let mut tool = json!({"name": t.tool.name, "description": t.tool.description, "inputSchema": t.tool.input_schema});
+                    if let Some(title) = &t.tool.title {
+                        tool["title"] = json!(title);
+                    }
+                    if !t.tool.annotations.is_null() {
+                        tool["annotations"] = t.tool.annotations.clone();
+                    }
+                    tool
+                })
+                .collect();
+            Ok(json!({ "tools": list }))
+        }
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let full = format!("mcp__{server}__{name}");
+            let text_error = |message: String| json!({"content": [{"type": "text", "text": message}], "isError": true});
+            if runtime.mcp.lookup(&full).await.is_none() {
+                runtime.mcp.ensure_some(std::slice::from_ref(&entry), &run.project).await;
+            }
+            let Some((server_name, tool)) = runtime.mcp.lookup(&full).await else {
+                return Ok(text_error(format!("{} has no tool called {name}", entry.name)));
+            };
+            if !entry.tool_enabled(&tool.name) {
+                return Ok(text_error(format!("{name} is switched off for {} in Serika's settings", entry.name)));
+            }
+            if let Err(reason) = crate::connectors::approve(run.mode, run.yes, &run.events, &runtime.approvals, &run.cancel, &server_name, &tool, &args).await {
+                return Ok(text_error(reason));
+            }
+            match runtime.mcp.call(&full, args, std::time::Duration::from_secs(600)).await {
+                Ok(result) => {
+                    let mut content = vec![json!({"type": "text", "text": result.text})];
+                    for (mime, data) in &result.images {
+                        content.push(json!({"type": "image", "data": data, "mimeType": mime}));
+                    }
+                    Ok(json!({"content": content, "isError": result.is_error}))
+                }
+                Err(message) => Ok(text_error(message)),
+            }
         }
         "resources/list" => Ok(json!({"resources": []})),
         "prompts/list" => Ok(json!({"prompts": []})),
@@ -453,6 +552,87 @@ mod tests {
             "params": {"name": "computer_click", "arguments": {"x": 10, "y": 10}}})).await;
         assert_eq!(click["result"]["isError"], true);
         println!("read-only click: {}", click["result"]["content"][0]["text"]);
+    }
+
+    /// A connector behind OAuth, served to a Claude Code / Codex run through this endpoint:
+    /// tools listed (minus a switched-off one), reads run, writes ask, an expired token renews.
+    #[tokio::test]
+    async fn serves_an_oauth_connector_to_a_cli_run() {
+        let mock = crate::mcp_oauth::mock::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(test_runtime(dir.path()));
+        let data = runtime.paths.data_dir.clone();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let url = format!("{}/mcp", mock.base);
+        crate::mcp_hub::save_server(&data, "notes-e2e", &json!({"type": "http", "url": url})).unwrap();
+        crate::mcp_hub::set_tool_enabled(&data, "notes-e2e", "delete_note", false).unwrap();
+
+        // Before signing in the server asks for it.
+        let entries = crate::mcp_hub::load_servers(&data, &project);
+        runtime.mcp.ensure(&entries, &project).await;
+        assert_eq!(runtime.mcp.statuses()["notes-e2e"].state, "auth");
+        crate::mcp_oauth::sign_in(&data, "notes-e2e", &url, &Default::default(), crate::mcp_oauth::mock::browser()).await.unwrap();
+        runtime.mcp.clear_status("notes-e2e");
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let run = crate::connectors::register_run(crate::connectors::ProxyRun {
+            mode: crate::PermissionMode::Standard,
+            yes: false,
+            events: tx,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            project: project.clone(),
+            data_dir: data.clone(),
+        });
+        let endpoint = start(runtime.clone(), Arc::new(|_| {})).await.unwrap();
+        let connector = Endpoint { url: crate::connectors::proxy_url(&endpoint.url, "notes-e2e", &run.id), token: endpoint.token.clone() };
+        let list = post(&connector, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["search_notes", "create_note"]);
+        assert_eq!(list["result"]["tools"][0]["annotations"]["readOnlyHint"], true);
+
+        // Reading runs without asking.
+        let call = |id: u64, name: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": {"q": "x"}}});
+        let read = post(&connector, call(2, "search_notes")).await;
+        assert_eq!(read["result"]["content"][0]["text"], "ran search_notes");
+        // Writing asks; the user allows it.
+        let approvals = runtime.clone();
+        let answer = tokio::spawn(async move {
+            let mut asked = 0;
+            while let Some(event) = rx.recv().await {
+                if let crate::AgentEvent::ApprovalRequired { id, .. } = event {
+                    asked += 1;
+                    approvals.approvals.resolve(&id, true);
+                }
+            }
+            asked
+        });
+        let write = post(&connector, call(3, "create_note")).await;
+        assert_eq!(write["result"]["isError"], false, "{write}");
+        // A switched-off tool does not run.
+        let off = post(&connector, call(4, "delete_note")).await;
+        assert_eq!(off["result"]["isError"], true);
+        assert_eq!(mock.state.lock().unwrap().calls, vec!["search_notes", "create_note"]);
+
+        // The server stops taking the token: Serika renews it and the call goes through.
+        mock.state.lock().unwrap().access.clear();
+        let again = post(&connector, call(5, "search_notes")).await;
+        assert_eq!(again["result"]["isError"], false, "{again}");
+        assert_eq!(mock.state.lock().unwrap().refreshed, 1);
+
+        // A finished run's address stops working.
+        let id = run.id.clone();
+        drop(run);
+        let gone = reqwest::Client::new()
+            .post(crate::connectors::proxy_url(&endpoint.url, "notes-e2e", &id))
+            .header("Authorization", format!("Bearer {}", endpoint.token))
+            .json(&json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone.status().as_u16(), 404);
+        assert_eq!(answer.await.unwrap(), 1);
+        crate::mcp_oauth::sign_out(&data, "notes-e2e");
     }
 
     #[test]

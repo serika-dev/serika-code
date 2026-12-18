@@ -524,7 +524,7 @@ Popup {
                     Layout.fillWidth: true
                     spacing: 8
                     ChipButton { text: sheet.t("SkillsNav", "Skills"); iconName: "package"; onClicked: { sheet.close(); ipc.panelRequested("settings:skills") } }
-                    ChipButton { text: sheet.t("McpNav", "MCP servers"); iconName: "server"; onClicked: { sheet.close(); ipc.panelRequested("settings:mcp") } }
+                    ChipButton { text: sheet.t("ConnectorsNav", "Connectors"); iconName: "link"; onClicked: { sheet.close(); ipc.panelRequested("settings:connectors") } }
                 }
             }
         }
