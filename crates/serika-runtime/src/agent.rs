@@ -1179,23 +1179,8 @@ fn message_parts(message: &crate::sessions::StoredMessage) -> (String, Vec<Strin
 
 /// The catalog name of a model ("Claude Opus 5.5") from the model list the app saved last, or
 /// "" when it is not there.
-fn model_label(data_dir: &std::path::Path, model: &str) -> String {
-    let Some(cache) = std::fs::read_to_string(data_dir.join("models-cache.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    else {
-        return String::new();
-    };
-    let serika = ["free", "premium"].into_iter().filter_map(|k| cache[k].as_array()).flatten();
-    let providers = cache["providers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p["models"].as_array())
-        .flatten();
-    serika
-        .chain(providers)
-        .find(|m| m["id"].as_str() == Some(model))
+pub(crate) fn model_label(data_dir: &std::path::Path, model: &str) -> String {
+    catalog_entry(data_dir, model)
         .map(|m| {
             let name = m["name"].as_str().unwrap_or("").trim();
             // "Mistral Nemo (openrouter)": the route is not part of the model's name.
@@ -1203,6 +1188,22 @@ fn model_label(data_dir: &std::path::Path, model: &str) -> String {
             name.strip_suffix(route.as_str()).unwrap_or(name).to_string()
         })
         .unwrap_or_default()
+}
+
+/// A model's entry in the model list the app saved last (Serika's models and the Claude Code
+/// and Codex ones).
+pub(crate) fn catalog_entry(data_dir: &std::path::Path, model: &str) -> Option<serde_json::Value> {
+    let cache = std::fs::read_to_string(data_dir.join("models-cache.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())?;
+    let serika = ["free", "premium"].into_iter().filter_map(|k| cache[k].as_array()).flatten();
+    let providers = cache["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["models"].as_array())
+        .flatten();
+    serika.chain(providers).find(|m| m["id"].as_str() == Some(model)).cloned()
 }
 
 fn pack_history(

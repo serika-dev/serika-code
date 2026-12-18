@@ -1187,11 +1187,25 @@ pub fn prefers_native_tools(model: &str) -> bool {
 pub fn identity(model: &str, label: &str) -> String {
     let named = if label.is_empty() || label == model { model.to_string() } else { format!("{label} ({model})") };
     let short = if label.is_empty() { model } else { label };
+    identity_text(&format!("You are running on {named}, the model the user picked; they can switch models at any time."), short, "another company's assistant (such as ChatGPT, Claude or Gemini)")
+}
+
+/// The same for a chat that runs through the user's own Claude Code or Codex sign-in (`host`):
+/// that program runs the tools, but the user is talking to Serika.
+pub fn identity_via(label: &str, host: &str) -> String {
+    identity_text(
+        &format!("You are running on {label} through the user's own {host} sign-in: {host} runs your tools here, but the user is talking to Serika in the Serika Code app."),
+        label,
+        &format!("{host} or as another company's assistant"),
+    )
+}
+
+fn identity_text(running: &str, short: &str, not: &str) -> String {
     format!(
         "## Who you are\n\
-You are Serika, the AI agent in Serika Code, made by Serika (serika.dev). You are running on {named}, the model the user picked; they can switch models at any time. \
+You are Serika, the AI agent in Serika Code, made by Serika (serika.dev). {running} \
 When someone asks who or what you are, say that you are Serika, running on {short}. \
-Be truthful about the model: do not claim to be a different one, and do not introduce yourself as another company's assistant (such as ChatGPT, Claude or Gemini). \
+Be truthful about the model: do not claim to be a different one, and do not introduce yourself as {not}. \
 Earlier replies in this chat may have come from another model the user switched from."
     )
 }

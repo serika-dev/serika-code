@@ -767,12 +767,58 @@ fn expand_percent_vars(text: &str) -> String {
     out
 }
 
-fn command_for(binary: &Path) -> Command {
-    let shim = binary
+/// A Windows batch shim (npm installs these), which has to run through cmd.exe.
+fn is_shim(binary: &Path) -> bool {
+    binary
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+/// A TOML basic string, for `-c key=value` overrides.
+fn toml_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The model's name as the user sees it ("Claude Opus 5.5", "GPT-6-Luna"). The default entry
+/// ("Default (recommended)") names the model it stands for in its description ("Opus 5.5 · …").
+fn cli_model_label(data_dir: &Path, agent: CliAgent, model: &str) -> String {
+    let entry = crate::agent::catalog_entry(data_dir, model);
+    let name = entry.as_ref().and_then(|m| m["name"].as_str()).unwrap_or("").trim().to_string();
+    let name = if name.is_empty() || name.starts_with("Default") {
+        entry
+            .as_ref()
+            .and_then(|m| m["description"].as_str())
+            .and_then(|d| d.split_once(" · ").map(|(first, _)| first.trim().to_string()))
+            .unwrap_or_default()
+    } else {
+        name
+    };
+    match agent {
+        CliAgent::Claude if name.is_empty() => "Claude (the model chosen in Claude Code)".into(),
+        CliAgent::Claude if !name.starts_with("Claude") => format!("Claude {name}"),
+        CliAgent::Codex if name.is_empty() => "Codex's default model".into(),
+        _ => name,
+    }
+}
+
+fn command_for(binary: &Path) -> Command {
+    let shim = is_shim(binary);
     let mut command = if shim {
         let mut c = Command::new("cmd");
         c.arg("/C").arg(binary);
@@ -1229,7 +1275,16 @@ impl Runtime {
                 );
             }
         }
-        let prompt_text = crate::handoff::wrap(&handoff, resume.is_none(), &prompt_text);
+        let mut prompt_text = crate::handoff::wrap(&handoff, resume.is_none(), &prompt_text);
+
+        // Serika's own instructions on top of the program's: who the agent is, and with Pilot
+        // on, how to use the computer.
+        let mut serika_note = crate::protocol::identity_via(&cli_model_label(&self.paths.data_dir, agent, model), agent.label());
+        if request.computer {
+            serika_note.push_str("\n\n");
+            serika_note.push_str(&crate::computer::instructions(crate::computer::CallStyle::Args));
+            serika_note.push_str("\n\nHere the Pilot tools come from the serika MCP server (for example mcp__serika__computer_screenshot).");
+        }
 
         let mut command = command_for(&binary);
         match agent {
@@ -1286,6 +1341,14 @@ impl Runtime {
                 if let Some(dir) = &config.claude_config_dir {
                     command.env("CLAUDE_CONFIG_DIR", dir);
                 }
+                // A file, not an argument: the text has quotes and newlines that a .cmd shim
+                // would mangle.
+                let note = self.paths.data_dir.join("scratch").join(format!("serika-prompt-{session_id}.md"));
+                let written = note.parent().map(std::fs::create_dir_all).transpose().is_ok()
+                    && std::fs::write(&note, &serika_note).is_ok();
+                if written {
+                    command.arg("--append-system-prompt-file").arg(&note);
+                }
             }
             CliAgent::Codex => {
                 let sandbox = match permission {
@@ -1294,6 +1357,13 @@ impl Runtime {
                     PermissionMode::Full => "danger-full-access",
                 };
                 command.args(["exec", "--json", "--skip-git-repo-check", "-s", sandbox]);
+                // Developer instructions as a TOML string. Through a .cmd shim cmd.exe would
+                // reparse the quotes, so there the note leads the prompt instead.
+                if is_shim(&binary) {
+                    prompt_text = format!("<serika-instructions>\n{serika_note}\n</serika-instructions>\n\n{prompt_text}");
+                } else {
+                    command.arg("-c").arg(format!("developer_instructions={}", toml_string(&serika_note)));
+                }
                 command.arg("-C").arg(project);
                 if let Some(model) = agent.model_arg(model) {
                     command.args(["-m", &model]);
@@ -1827,6 +1897,35 @@ fn claude_edit_diff(name: &str, input: &Value, request: &TaskRequest) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serika_instructions_survive_as_a_toml_string() {
+        let text = "## Who you are\nSay \"Serika\" \\ ok\ttab";
+        let parsed: toml::Value = toml::from_str(&format!("developer_instructions={}", toml_string(text))).unwrap();
+        assert_eq!(parsed["developer_instructions"].as_str(), Some(text));
+    }
+
+    #[test]
+    fn cli_models_are_named_like_the_picker() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(cli_model_label(dir.path(), CliAgent::Claude, "claude-code/default"), "Claude (the model chosen in Claude Code)");
+        std::fs::write(
+            dir.path().join("models-cache.json"),
+            r#"{"providers":[{"id":"claude","models":[
+                {"id":"claude-code/default","name":"Default (recommended)","description":"Opus 5.5 · Best for everyday tasks"},
+                {"id":"claude-code/sonnet","name":"Sonnet 5.5","description":"Efficient"}]},
+              {"id":"codex","models":[{"id":"codex/gpt-6-luna","name":"GPT-6-Luna"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cli_model_label(dir.path(), CliAgent::Claude, "claude-code/default"), "Claude Opus 5.5");
+        assert_eq!(cli_model_label(dir.path(), CliAgent::Claude, "claude-code/sonnet"), "Claude Sonnet 5.5");
+        assert_eq!(cli_model_label(dir.path(), CliAgent::Codex, "codex/gpt-6-luna"), "GPT-6-Luna");
+        assert_eq!(cli_model_label(dir.path(), CliAgent::Codex, "codex/default"), "Codex's default model");
+        let note = crate::protocol::identity_via("Claude Opus 5.5", "Claude Code");
+        assert!(note.contains("You are Serika"));
+        assert!(note.contains("Serika, running on Claude Opus 5.5."));
+        assert!(note.contains("introduce yourself as Claude Code"));
+    }
 
     #[test]
     fn model_ids_pick_the_provider() {
