@@ -124,6 +124,32 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 4
 
+        // Remote sessions: this chat shared to serika.dev, and how many watch it there. A click
+        // shares or unshares it. Shown once remote access is on (Settings › Remote).
+        Tag {
+            id: sharedTag
+            readonly property var session: {
+                for (let i = 0; i < ipc.sessions.length; ++i)
+                    if (ipc.sessions[i].id === ipc.activeSession) return ipc.sessions[i]
+                return null
+            }
+            readonly property int watching: ((ipc.remote || {}).watched || {})[ipc.activeSession] || 0
+            visible: session !== null && session.shared === true && !header.toolsCollapsed
+            accent: true
+            anchors.verticalCenter: parent.verticalCenter
+            text: watching > 0 ? Format.tr(header.dict, "SharedWatching", "Shared · {n} watching", { n: watching })
+                               : Format.tr(header.dict, "Shared", "Shared")
+        }
+        IconButton {
+            readonly property bool shared: sharedTag.session !== null && sharedTag.session.shared === true
+            visible: sharedTag.session !== null && (ipc.remote || {}).enabled === true
+            icon: "radio"
+            active: shared
+            tip: shared ? Format.tr(header.dict, "Unshare", "Stop sharing to serika.dev")
+                        : Format.tr(header.dict, "ShareToWeb", "Share to serika.dev")
+            onClicked: ipc.shareSession(ipc.activeSession, !shared)
+        }
+
         // Settle this thread (done): it goes to the settled shelf and the next thread opens.
         // A settled thread shows a Reopen button instead.
         IconButton {

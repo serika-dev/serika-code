@@ -17,6 +17,7 @@ Rectangle {
     property bool unsent: false          // text typed but not sent
     property string state: "active"      // active, working, settled or snoozed (Format.threadState)
     property bool pinned: false
+    property bool shared: false          // shared to serika.dev (Settings › Remote)
     property int snoozedUntil: 0         // unix seconds
     property bool unread: false          // a reply came in since you last had it open
     property string snippet: ""          // where a search matched inside the chat
@@ -89,12 +90,23 @@ Rectangle {
         size: 12
         color: Theme.accentSecondary
     }
+    // Shared to serika.dev: watched and answered from the web
+    Icon {
+        id: sharedMark
+        visible: row.shared && !row.editing
+        anchors.left: parent.left
+        anchors.leftMargin: 9 + row.indent + (row.pinned ? 16 : 0)
+        anchors.verticalCenter: titleText.verticalCenter
+        name: "radio"
+        size: 12
+        color: Theme.accentSecondary
+    }
     // Normal row
     Text {
         id: titleText
         visible: !row.editing
         anchors.left: parent.left
-        anchors.leftMargin: 10 + row.indent + (row.pinned ? 16 : 0)
+        anchors.leftMargin: 10 + row.indent + (row.pinned ? 16 : 0) + (row.shared ? 16 : 0)
         anchors.right: parent.right
         anchors.rightMargin: row.hot ? (settleButton.visible || stopButton.visible ? 64 : 36)
                            : (row.live.length > 0 || unreadDot.visible ? 32 : (draftTag.visible ? draftTag.width + 14 : (timeLabel.visible ? timeLabel.implicitWidth + 18 : 10)))

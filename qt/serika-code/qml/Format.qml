@@ -228,7 +228,7 @@ QtObject {
     }
     function threadRow(s, path, state, extra) {
         var row = { kind: "session", id: s.id, title: s.title || "", updatedAt: s.updatedAt, project: path,
-                    state: state, pinned: !!s.pinnedAt, snoozedUntil: s.snoozedUntil || 0,
+                    state: state, pinned: !!s.pinnedAt, shared: s.shared === true, snoozedUntil: s.snoozedUntil || 0,
                     unread: (s.updatedAt || 0) > (s.seenAt || 0) + 1 && !s.draft }
         for (var k in extra) row[k] = extra[k]
         return row

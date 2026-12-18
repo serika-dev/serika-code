@@ -40,6 +40,7 @@ pub mod permissions;
 pub mod persona;
 pub mod protocol;
 pub mod providers;
+pub mod remote;
 pub mod search;
 pub mod sessions;
 pub mod terminal;

@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use std::collections::HashMap;
 
 mod connectors;
+mod remote;
 
 struct Run {
     cancel: CancellationToken,
@@ -42,6 +43,8 @@ struct Host {
     voice: serika_runtime::voice::VoiceHost,
     /// Spoken replies and the Fish Audio call (speech.rs).
     speech: serika_runtime::speech::SpeechHost,
+    /// Remote sessions: shared chats, watched and driven from serika.dev (ipc/remote.rs).
+    remote: Arc<remote::Remote>,
 }
 
 /// The project to open first: the folder the app was started in when it is a git checkout,
@@ -79,6 +82,7 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
     let _ = runtime.sessions.remember_project(&project);
     let voice = serika_runtime::voice::VoiceHost::new(runtime.paths.data_dir.clone());
     let host = Arc::new(Host {
+        remote: Arc::new(remote::Remote::new(runtime.paths.data_dir.clone())),
         voice,
         speech: serika_runtime::speech::SpeechHost::new(),
         runtime: Arc::new(runtime),
@@ -142,6 +146,7 @@ pub async fn serve(runtime: Runtime) -> serika_runtime::Result<i32> {
         host.voice.set_computer(host.runtime.computer.clone());
     }
     serika_runtime::git::warm_up(host.runtime.paths.data_dir.clone());
+    host.remote.start(&host);
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines
         .next_line()
@@ -203,6 +208,7 @@ impl Host {
             let _ = writeln!(out, "{value}");
             let _ = out.flush();
         }
+        self.remote.observe(self, value);
     }
 
     fn project(&self) -> PathBuf {
@@ -244,7 +250,9 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
                 )
                 .await
                 .map_err(|err| err.to_string())?;
-            login_result(&runtime, outcome).await
+            let result = login_result(&runtime, outcome).await;
+            host.remote.start(&host);
+            result
         }
         "auth.register" => {
             let outcome = runtime
@@ -256,7 +264,9 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
                 )
                 .await
                 .map_err(|err| err.to_string())?;
-            login_result(&runtime, outcome).await
+            let result = login_result(&runtime, outcome).await;
+            host.remote.start(&host);
+            result
         }
         "auth.magic" => {
             let message = runtime
@@ -273,10 +283,13 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
                 )
                 .await
                 .map_err(|err| err.to_string())?;
-            login_result(&runtime, outcome).await
+            let result = login_result(&runtime, outcome).await;
+            host.remote.start(&host);
+            result
         }
         "auth.logout" => {
             runtime.logout().await.map_err(|err| err.to_string())?;
+            host.remote.signed_out(&host);
             Ok(json!({"signedIn": false}))
         }
         "auth.background" => background(&runtime).await,
@@ -681,6 +694,12 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             Ok(json!({"cancelled": stopped}))
         }
         "chat.runs" => Ok(runs_json(&host)),
+        "remote.status" => Ok(host.remote.status()),
+        "remote.configure" => Ok(host.remote.configure(&host, &params)),
+        "remote.share" => {
+            let on = params.get("on").and_then(Value::as_bool).unwrap_or(true);
+            host.remote.share(&host, &text(&params, "sessionId"), on)
+        }
         "git.overview" => {
             let asked = optional_text(&params, "project");
             let project = asked.clone().map(PathBuf::from).unwrap_or_else(|| host.project());
@@ -953,6 +972,7 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
         "approval.resolve" => {
             let allow = params.get("allow").and_then(|item| item.as_bool()).unwrap_or(false);
             let found = runtime.approvals.resolve(&text(&params, "id"), allow);
+            host.remote.resolved(&text(&params, "id"), allow);
             Ok(json!({"resolved": found}))
         }
         // The panel's own actions answer as soon as the browser is under way; loading
@@ -1563,6 +1583,7 @@ fn spawn_chat(host: Arc<Host>, params: &Value) -> Result<String, String> {
     let computer = params.get("computer").and_then(|item| item.as_bool()).unwrap_or(false);
     // The serika.dev character the agent plays: absent keeps the chat's, null or {} drops it.
     let persona = params.get("persona").map(serika_runtime::persona::Persona::from_value);
+    let typed = prompt.clone();
     let prompt = if plan {
         format!(
             "[PLAN MODE] Inspect the relevant files and produce a clear, step-by-step engineering plan before making edits:\n\n{prompt}"
@@ -1574,6 +1595,7 @@ fn spawn_chat(host: Arc<Host>, params: &Value) -> Result<String, String> {
     // Each chat runs on its own, so several can run at once (in different projects too);
     // every event carries the run id so the app knows which chat it belongs to.
     let run_id = optional_text(params, "runId").unwrap_or_else(serika_runtime::sessions::new_id);
+    host.remote.note_prompt(&run_id, session_id.as_deref(), &typed);
     let project = optional_text(params, "project")
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
@@ -2207,6 +2229,7 @@ fn sessions(host: &Host) -> Result<Value, String> {
                 "pinnedAt": item.pinned_at,
                 "snoozedUntil": item.snoozed_until,
                 "seenAt": item.seen_at,
+                "shared": host.remote.is_shared(&item.id),
             })
         })
         .collect();

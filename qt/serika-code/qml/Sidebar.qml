@@ -890,6 +890,7 @@ Rectangle {
                         active: cell.modelData.id === ipc.activeSession || (cell.modelData.id === ipc.currentDraft && ipc.activeSession.length === 0)
                         state: cell.modelData.state || "active"
                         pinned: cell.modelData.pinned === true
+                        shared: cell.modelData.shared === true
                         snoozedUntil: cell.modelData.snoozedUntil || 0
                         unread: cell.modelData.unread === true
                         snippet: cell.modelData.snippet || ""

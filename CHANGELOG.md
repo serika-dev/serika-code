@@ -37,6 +37,22 @@ All notable changes to Serika Code are documented in this file.
 - Connectors work in every route. Claude Code and Codex chats reach them through Serika's local
   MCP endpoint, one server per connector and per chat, so tokens never go into their config
   files and switched-off tools stay hidden.
+- **Remote sessions (opt-in).** Follow and drive a chat running on your PC from serika.dev on
+  another computer or a phone, signed in to the same account. Turn it on in Settings › Remote.
+  Then share a chat from its header or menu, or share every new chat automatically.
+  - The app connects out to serika.dev, so no port opens on the PC.
+  - The web sees the shared chat's messages, tool runs, file changes and approvals. It can answer
+    approvals, send a message, and stop the chat or Serika Pilot.
+  - Letting Serika control the computer the first time can only be allowed at the PC.
+    Screenshots and the browser panel never leave the PC.
+  - Shared chats carry a Shared tag (with how many are watching) and a mark in the sidebar.
+  - If the connection drops, the app reconnects on its own, and approvals still waiting are shown
+    again. Turning remote access off disconnects at once.
+- **Chats between serika.dev and Serika Code.** With "Let serika.dev start chats on this PC" on,
+  you can start a Serika Code chat from serika.dev in a project folder the app already knows.
+  You can also continue a serika.dev conversation in Serika Code: its messages are copied into a
+  new chat in the folder you pick. This needs the `/api/code/remote` relay on serika.dev and the
+  Serika Code pages in chat-web.
 - **"Hey Serika."** An opt-in wake word (Settings › Voice). While it is on, the microphone stays
   open, but speech is recognised on this computer and nothing is shown, kept or sent until
   Serika hears her name. Say "Hey Serika, open my downloads folder" and Pilot turns on and does it;

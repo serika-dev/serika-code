@@ -27,6 +27,19 @@ Popover {
             enabledRow: ipc.turns.count > 0
             onTriggered: { menu.close(); menu.exportRequested() }
         }
+        // Remote sessions: share this chat to serika.dev (once remote access is on).
+        MenuRow {
+            readonly property bool shared: {
+                for (let i = 0; i < ipc.sessions.length; ++i)
+                    if (ipc.sessions[i].id === ipc.activeSession) return ipc.sessions[i].shared === true
+                return false
+            }
+            visible: ipc.activeSession.length > 0 && (ipc.remote || {}).enabled === true
+            icon: "radio"
+            label: shared ? Format.tr(menu.dict, "Unshare", "Stop sharing to serika.dev")
+                          : Format.tr(menu.dict, "ShareToWeb", "Share to serika.dev")
+            onTriggered: { menu.close(); ipc.shareSession(ipc.activeSession, !shared) }
+        }
         MenuDivider {}
         MenuRow {
             icon: "command"

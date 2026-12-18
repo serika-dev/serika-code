@@ -98,6 +98,8 @@ class IpcClient : public QObject {
     Q_PROPERTY(QString currentDraft READ currentDraft NOTIFY draftsChanged)
     Q_PROPERTY(QVariantMap gitAccounts READ gitAccounts NOTIFY gitAccountsChanged)
     Q_PROPERTY(QVariantMap mcp READ mcp NOTIFY mcpChanged)
+    // Remote sessions (Settings › Remote): state, viewers, which chats are shared.
+    Q_PROPERTY(QVariantMap remote READ remote NOTIFY remoteChanged)
     Q_PROPERTY(QVariantList skills READ skills NOTIFY skillsChanged)
     Q_PROPERTY(QString browserImage READ browserImage NOTIFY browserImageChanged)
     Q_PROPERTY(bool folderMissing READ folderMissing NOTIFY activeSessionChanged)
@@ -204,6 +206,10 @@ public:
     QString currentDraft() const { return m_draftKey; }
     QVariantMap gitAccounts() const { return m_gitAccounts; }
     QVariantMap mcp() const { return m_mcp; }
+    QVariantMap remote() const { return m_remote; }
+    // Remote sessions: turn on/off and change Settings › Remote; share one chat to serika.dev.
+    Q_INVOKABLE void configureRemote(const QVariantMap &changes);
+    Q_INVOKABLE void shareSession(const QString &id, bool on);
     QVariantList skills() const { return m_skills; }
     QString browserImage() const { return m_browserImage; }
     bool folderMissing() const { return m_folderMissing; }
@@ -450,6 +456,7 @@ signals:
     void statusChanged();
     void noticeChanged();
     void approvalChanged();
+    void remoteChanged();
     void planModeChanged();
     void pilotModeChanged();
     void personaChanged();
@@ -670,6 +677,9 @@ private:
     int m_roundsSeen = 0;
     QString m_status, m_notice;
     QVariantMap m_approval;
+    QVariantMap m_remote;
+    // A chat started from serika.dev (remote sessions): shown live like one sent here.
+    void adoptRemoteRun(const QJsonObject &obj);
     QString m_bridgeError;
     // Start-up progress (see startupStage).
     QString m_startupStage = QStringLiteral("bridge");

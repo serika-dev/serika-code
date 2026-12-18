@@ -158,6 +158,7 @@ void IpcClient::startProcess() {
     }
     request(QStringLiteral("settings.get"), {}, QStringLiteral("settings"));
     request(QStringLiteral("ui.get"), {}, QStringLiteral("ui"));
+    request(QStringLiteral("remote.status"), {}, QStringLiteral("remote"));
     request(QStringLiteral("auth.background"), {}, QStringLiteral("background"));
     if (m_demo) {
         loadDemo();
@@ -516,6 +517,11 @@ void IpcClient::handleResponse(const QString &tag, const QJsonObject &result) {
         row.insert(QStringLiteral("exited"), false);
         m_terminals.append(row);
         emit terminalsChanged();
+    } else if (tag == QLatin1String("remote")) {
+        if (m_demo)
+            return;
+        m_remote = result.toVariantMap();
+        emit remoteChanged();
     } else if (tag == QLatin1String("mcp") || tag == QLatin1String("connectors")) {
         m_mcp = result.toVariantMap();
         if (m_demo)
@@ -817,6 +823,36 @@ void IpcClient::handleEvent(const QJsonObject &obj) {
     }
     if (event == QLatin1String("voice")) {
         emit voiceEvent(obj.toVariantMap());
+        return;
+    }
+    // Remote sessions: the connection, chats the web started or stopped, approvals answered there.
+    if (event == QLatin1String("remote")) {
+        m_remote = obj.toVariantMap();
+        m_remote.remove(QStringLiteral("event"));
+        emit remoteChanged();
+        return;
+    }
+    if (event == QLatin1String("remoteRun")) {
+        adoptRemoteRun(obj);
+        return;
+    }
+    if (event == QLatin1String("remoteSession") || event == QLatin1String("remoteShared")
+        || event == QLatin1String("remoteStopped")) {
+        if (event == QLatin1String("remoteSession"))
+            setNotice(QStringLiteral("A chat from serika.dev is here: %1").arg(obj.value(QStringLiteral("title")).toString()));
+        request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
+        return;
+    }
+    if (event == QLatin1String("approvalResolved")) {
+        const QString id = obj.value(QStringLiteral("id")).toString();
+        if (m_approval.value(QStringLiteral("id")).toString() == id) {
+            m_approval.clear();
+            emit approvalChanged();
+        }
+        for (LiveRun &run : m_runs)
+            if (run.approval.value(QStringLiteral("id")).toString() == id)
+                run.approval.clear();
+        emit liveChatsChanged();
         return;
     }
     // Fresh lists that arrive after a quick answer from the saved ones.
@@ -1482,6 +1518,52 @@ void IpcClient::startSend(const QString &trimmed, const QVariantList &files) {
     params.insert(QStringLiteral("project"), m_projectPath);
     request(QStringLiteral("chat.send"), params, QStringLiteral("chat"));
     emit liveChatsChanged();
+}
+
+void IpcClient::configureRemote(const QVariantMap &changes) {
+    request(QStringLiteral("remote.configure"), QJsonObject::fromVariantMap(changes), QStringLiteral("remote"));
+}
+
+void IpcClient::shareSession(const QString &id, bool on) {
+    if (id.isEmpty())
+        return;
+    request(QStringLiteral("remote.share"), {{QStringLiteral("sessionId"), id}, {QStringLiteral("on"), on}}, QStringLiteral("remote"));
+    request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
+}
+
+void IpcClient::adoptRemoteRun(const QJsonObject &obj) {
+    const QString runId = obj.value(QStringLiteral("runId")).toString();
+    if (runId.isEmpty() || m_runs.contains(runId))
+        return;
+    LiveRun run;
+    run.runId = runId;
+    run.sessionId = obj.value(QStringLiteral("sessionId")).toString();
+    run.project = obj.value(QStringLiteral("project")).toString();
+    Turn user;
+    user.role = QStringLiteral("user");
+    user.raw = obj.value(QStringLiteral("prompt")).toString();
+    user.content = user.raw;
+    // The chat on screen, idle: the reply streams right here, as if it was sent here.
+    if (!run.sessionId.isEmpty() && run.sessionId == m_activeSession && m_viewRun.isEmpty() && !m_running) {
+        m_view->append(user);
+        run.model = m_view;
+        m_runs.insert(runId, run);
+        m_viewRun = runId;
+        m_stopping = false;
+        setRunning(true);
+    } else {
+        // Elsewhere: it runs in the background with the chat so far, ready to open live.
+        run.model = new TurnModel(this);
+        run.model->replaceAll(obj.value(QStringLiteral("turns")).toArray().toVariantList());
+        run.model->append(user);
+        Turn reply;
+        reply.role = QStringLiteral("assistant");
+        reply.streaming = true;
+        run.model->append(reply);
+        m_runs.insert(runId, run);
+    }
+    emit liveChatsChanged();
+    request(QStringLiteral("sessions.list"), {}, QStringLiteral("sessions"));
 }
 
 void IpcClient::detachView() {
@@ -3182,6 +3264,21 @@ void IpcClient::loadDemo() {
                                              "2. Duplicate model ids from different providers should keep the provider prefix so the picker can tell them apart.")}});
     m_view->replaceAll(turns);
     m_activeSession = QStringLiteral("a");
+    // Remote sessions: this chat is shared to serika.dev and watched from a phone.
+    for (QVariant &row : m_sessions) {
+        QVariantMap map = row.toMap();
+        if (map.value(QStringLiteral("id")).toString() == m_activeSession) {
+            map.insert(QStringLiteral("shared"), true);
+            row = map;
+        }
+    }
+    m_remote = {{QStringLiteral("enabled"), true}, {QStringLiteral("shareAll"), false},
+                {QStringLiteral("allowStart"), true}, {QStringLiteral("deviceName"), QStringLiteral("STUDIO-PC")},
+                {QStringLiteral("customName"), QString()}, {QStringLiteral("state"), QStringLiteral("connected")},
+                {QStringLiteral("viewers"), 1},
+                {QStringLiteral("watched"), QVariantMap{{m_activeSession, 1}}},
+                {QStringLiteral("shared"), QVariantList{m_activeSession}}};
+    emit remoteChanged();
     emit activeSessionChanged();
     m_diffs = {QVariantMap{{QStringLiteral("path"), QStringLiteral("src/providers.rs")},
                            {QStringLiteral("diff"), QStringLiteral("@@ -172,6 +172,12 @@ pub async fn discover_all_models(\n-    let models = builtin_static_models();\n+    let (ollama, openai, claude) = tokio::join!(\n+        fetch_ollama(http, cfg),\n+        fetch_openai(http, cfg),\n+        fetch_anthropic(http, cfg),\n+    );\n     report\n }")}}};

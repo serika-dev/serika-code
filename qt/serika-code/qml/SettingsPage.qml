@@ -22,6 +22,7 @@ Rectangle {
             { id: "agent", label: t("Agent", "Agent"), icon: "zap", sub: t("AgentSub", "Permissions and limits") },
             { id: "browser", label: t("Browser", "Browser"), icon: "globe", sub: t("BrowserSub", "Let Serika browse the web") },
             { id: "voice", label: t("VoiceNav", "Voice"), icon: "mic", sub: t("VoiceSub", "Talk with Serika and Pilot: on this computer, or over Fish Audio") },
+            { id: "remote", label: t("RemoteNav", "Remote"), icon: "radio", sub: t("RemoteSub", "Follow and answer chats from serika.dev") },
             { id: "connectors", label: t("ConnectorsNav", "Connectors"), icon: "link", sub: t("ConnectorsSub", "Your apps and MCP servers as tools") },
             { id: "skills", label: t("SkillsNav", "Skills"), icon: "package", sub: t("SkillsSub", "Reusable instructions Serika can load") },
             { id: "gitaccounts", label: t("GitAccountsNav", "Git accounts"), icon: "users", sub: t("GitAccountsSub", "Who you commit and sign in as, per project") }
@@ -232,6 +233,7 @@ Rectangle {
                             case "agent": return agent
                             case "browser": return browser
                             case "voice": return voiceSection
+                            case "remote": return remoteSection
                             case "connectors":
                             case "mcp": return connectorsSection
                             case "skills": return skillsSection
@@ -253,6 +255,7 @@ Rectangle {
             Component { id: agent; SettingsAgent {} }
             Component { id: browser; SettingsBrowser {} }
             Component { id: voiceSection; SettingsVoice {} }
+            Component { id: remoteSection; SettingsRemote {} }
             Component { id: connectorsSection; SettingsConnectors {} }
             Component { id: skillsSection; SettingsSkills {} }
             Component { id: gitAccountsSection; SettingsGitAccounts {} }
