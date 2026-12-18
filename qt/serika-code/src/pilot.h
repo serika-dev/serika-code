@@ -20,6 +20,10 @@ class PilotController : public QObject {
     Q_PROPERTY(bool active READ active NOTIFY stateChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY stateChanged)
     Q_PROPERTY(QString pausedReason READ pausedReason NOTIFY stateChanged)
+    // Who paused: "takeover" (the user moved the mouse), "user" (Pause) or "agent" (it handed over).
+    Q_PROPERTY(QString pausedBy READ pausedBy NOTIFY stateChanged)
+    // Drawings are on the screen. They stay after the run that drew them, until cleared.
+    Q_PROPERTY(bool hasInk READ hasInk NOTIFY overlayChanged)
     Q_PROPERTY(QString status READ status NOTIFY stateChanged)
     Q_PROPERTY(QString label READ label NOTIFY stateChanged)
     Q_PROPERTY(QString mode READ mode NOTIFY stateChanged)
@@ -60,6 +64,8 @@ public:
     bool active() const { return m_state.value(QStringLiteral("active")).toBool(); }
     bool paused() const { return m_state.value(QStringLiteral("paused")).toBool(); }
     QString pausedReason() const { return m_state.value(QStringLiteral("pausedReason")).toString(); }
+    QString pausedBy() const { return m_state.value(QStringLiteral("pausedBy")).toString(); }
+    bool hasInk() const { return !m_items.isEmpty() || !m_captions.isEmpty() || !m_caption.isEmpty(); }
     QString status() const { return m_status; }
     QString label() const { return m_state.value(QStringLiteral("label")).toString(); }
     QString mode() const { return m_state.value(QStringLiteral("mode")).toString(); }
@@ -84,6 +90,10 @@ public:
 
     Q_INVOKABLE void stop();
     Q_INVOKABLE void resume();
+    // Pause Pilot between steps; Resume hands control back.
+    Q_INVOKABLE void pause();
+    // Take Pilot's drawings off the screen.
+    Q_INVOKABLE void clearDrawings();
     Q_INVOKABLE void setSpeed(double value);
     Q_INVOKABLE void sendNote(const QString &text);
     // Answer the approval on screen (consent, a review, a supervised action).
@@ -138,6 +148,7 @@ private:
     QVariantMap m_display;
     QPointer<QScreen> m_fallbackScreen;
     bool m_recentlyStopped = false;
+    bool m_pauseNotice = false;
     bool m_excluded = true;
     int m_prepared = 0;
     QString m_demoScene;

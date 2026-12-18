@@ -35,6 +35,18 @@ All notable changes to Serika Code are documented in this file.
 - `serika voice say TEXT [--fish]`, `serika voice fish-key` (reads the key from stdin) and
   `serika voice listen --wake`.
 
+- **Pilot drawings stay on the screen** after the chat's turn ends, so you can follow a lesson at
+  your own pace. The Pilot bar shows "Clear drawings" while any are up; the agent can also replace
+  or clear them, and a later run is told they are still there.
+- **Pause and Resume at any time.** The Pilot bar has a Pause button while Pilot works; nothing
+  looks at or touches the screen until you press Resume. The agent can hand over too, with the
+  new `computer_pause` tool ("Sign in, then press Resume"), for passwords, sign-ins, CAPTCHAs or
+  choices that are yours, and picks up from a fresh screenshot when you resume.
+- **`computer_open`:** Pilot opens an app by name, a file, a folder or a web address in one step
+  instead of going through the Start menu or launcher. It does not run scripts or installers.
+- **Instant mouse speed.** The far end of the Pilot bar's speed slider is Instant: the cursor jumps
+  straight to its target, clicks land at once, and text and keys go in without pauses.
+
 ### Changed
 - The agent now knows who it is: it introduces itself as Serika, running on the model you picked
   (by its catalog name, such as "Claude Opus 5.5"), instead of as the model maker's assistant.

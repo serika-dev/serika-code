@@ -918,6 +918,14 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
             runtime.computer.resume();
             Ok(pilot_status(&runtime))
         }
+        "pilot.pause" => {
+            runtime.computer.pause_by_user();
+            Ok(pilot_status(&runtime))
+        }
+        "pilot.clearOverlay" => {
+            runtime.computer.clear_overlay();
+            Ok(json!({"ok": true}))
+        }
         "pilot.speed" => {
             runtime.computer.set_speed(params.get("value").and_then(Value::as_f64).unwrap_or(1.0));
             Ok(json!({"ok": true}))

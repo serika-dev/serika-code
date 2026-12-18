@@ -185,7 +185,8 @@ const INSTRUCTIONS: &str = "Serika's browser: a real browser with JavaScript tha
 Use browser_open to visit a page, then browser_snapshot for its text and numbered elements; click and type by element number. \
 When the user turns on computer control, Serika Pilot tools (computer_*, overlay_*) see the user's screen and use the mouse and keyboard: \
 start with computer_screenshot, use pixel coordinates from the latest screenshot, give clicks a label, call computer_confirm before sending, \
-submitting, buying or permanently deleting anything, never type passwords, and stop when a result says the user took over.";
+submitting, buying or permanently deleting anything, open apps, files and web pages with computer_open, never type passwords \
+(computer_pause hands the computer to the user for those), and stop when a result says the user stopped Pilot.";
 
 /// The server's instructions; with Pilot armed (a chat with computer control is running), the
 /// whole Pilot guide follows, as Serika's own agent gets it.

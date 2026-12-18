@@ -2,8 +2,9 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Serika Pilot's floating control pill: what Pilot is doing, Stop, mouse speed, a message box
-// to redirect it mid-task, and its approvals (consent, reviews before consequential steps).
+// Serika Pilot's floating control pill: what Pilot is doing, Pause/Resume, Stop, mouse speed, a
+// message box to redirect it mid-task, its approvals (consent, reviews before consequential
+// steps), and Clear for drawings left on the screen after a run.
 // Always on top, never steals focus (except while you type a message), and kept out of
 // screenshots like the overlay.
 Window {
@@ -156,6 +157,8 @@ Window {
                     Text {
                         Layout.fillWidth: true
                         text: pill.voiceOnly ? (voice.gameMode ? pill.tr("VoiceGameMode", "Game mode") : pill.tr("VoiceCommands", "Voice commands"))
+                              : (!pilot.armed && pilot.hasInk && !pill.asking) ? pill.tr("PilotDrawingsLeft", "Serika's drawings stay until you clear them")
+                              : pilot.paused && pilot.pausedBy === "agent" ? pill.tr("PilotYourTurn", "Your turn")
                               : pilot.paused ? pill.tr("PilotYouHaveControl", "You have control")
                               : pill.asking ? pill.tr("PilotWaitingForYou", "Waiting for you")
                               : (pilot.status.length > 0 ? pilot.status : pill.tr("PilotWorking", "Working…"))
@@ -184,7 +187,7 @@ Window {
                     onClicked: voice.toggle()
                 }
                 PillIcon {
-                    visible: !pill.voiceOnly
+                    visible: !pill.voiceOnly && pilot.armed
                     icon: "sliders"
                     tip: pill.tr("PilotMouseSpeed", "Mouse speed")
                     on: pill.showSpeed
@@ -200,6 +203,26 @@ Window {
                         pilot.setActivatable(pill, pill.typing)
                         if (pill.typing) noteField.forceActiveFocus()
                     }
+                }
+                // Drawings left from a run: clear them (also while Pilot works on something new).
+                PillIcon {
+                    icon: "x"
+                    tip: pill.tr("PilotClearDrawings", "Clear drawings")
+                    visible: pilot.hasInk && pilot.armed
+                    onClicked: pilot.clearDrawings()
+                }
+                PillButton {
+                    visible: pilot.hasInk && !pilot.armed && !pill.asking
+                    text: pill.tr("PilotClearDrawings", "Clear drawings")
+                    icon: "x"
+                    primary: true
+                    onClicked: pilot.clearDrawings()
+                }
+                PillButton {
+                    visible: pilot.armed && pilot.active && !pilot.paused && !pill.asking
+                    text: pill.tr("PilotPause", "Pause")
+                    icon: "pause"
+                    onClicked: pilot.pause()
                 }
                 PillButton {
                     visible: pilot.paused
@@ -293,7 +316,7 @@ Window {
                     id: speed
                     Layout.fillWidth: true
                     from: 0.25
-                    to: 3.0
+                    to: 4.0
                     stepSize: 0.05
                     value: pilot.speed
                     onMoved: pilot.setSpeed(value)
@@ -323,7 +346,14 @@ Window {
                     }
                 }
                 Text { text: pill.tr("PilotFaster", "Faster"); color: pill.inkDim; font.family: Theme.sans; font.pixelSize: 12 }
-                Text { text: pilot.speed.toFixed(1) + "×"; color: pill.ink; font.family: Theme.sans; font.pixelSize: 12; Layout.preferredWidth: 32 }
+                // The far end is Instant: the cursor jumps instead of gliding.
+                Text {
+                    text: pilot.speed >= 4 ? pill.tr("PilotInstant", "Instant") : pilot.speed.toFixed(1) + "×"
+                    color: pilot.speed >= 4 ? Qt.lighter(Theme.accent, 1.35) : pill.ink
+                    font.family: Theme.sans
+                    font.pixelSize: 12
+                    Layout.preferredWidth: 48
+                }
             }
 
             // ---- Redirect mid-task -----------------------------------------------------------

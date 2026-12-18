@@ -84,6 +84,9 @@ bool PilotController::overlaySupported() const {
 bool PilotController::showing() const {
     if (!m_approvals.isEmpty() || m_recentlyStopped)
         return true;
+    // Drawings outlive the run; the pill stays to clear them.
+    if (!armed() && hasInk())
+        return true;
     return armed() && (active() || paused());
 }
 
@@ -135,7 +138,14 @@ void PilotController::onEvent(const QVariantMap &event) {
             emit captureHiddenChanged();
         }
     } else if (kind == QLatin1String("paused")) {
-        setNotice(tr("Paused because you moved the mouse or typed. Press Resume to hand control back."), 0);
+        const QString by = str(event, "by");
+        if (by == QLatin1String("agent"))
+            setNotice(str(event, "reason"), 0);
+        else if (by == QLatin1String("user"))
+            setNotice(tr("Paused. Press Resume when you want Pilot to carry on."), 0);
+        else
+            setNotice(tr("Paused because you moved the mouse or typed. Press Resume to hand control back."), 0);
+        m_pauseNotice = true;
     } else if (kind == QLatin1String("escOnce")) {
         setNotice(tr("Press Esc again to stop Pilot"), 1200);
     } else if (kind == QLatin1String("stopped")) {
@@ -175,14 +185,20 @@ void PilotController::applyState(const QVariantMap &state) {
         emit screenChanged();
     }
     if (wasArmed && !armed()) {
+        // Drawings stay up after the run, for the user to read and then clear.
         m_approvals.clear();
         m_target.clear();
-        clearOverlay();
         emit approvalChanged();
         emit targetChanged();
     }
-    if (wasPaused && !paused() && m_notice.startsWith(tr("Paused because")))
+    // Another app (or the CLI) cleared the drawings while this one was away.
+    if (state.contains(QStringLiteral("ink")) && !state.value(QStringLiteral("ink")).toBool() && !armed() && hasInk()
+        && !m_overlayTimer.isActive())
+        clearOverlay();
+    if (wasPaused && !paused() && m_pauseNotice) {
+        m_pauseNotice = false;
         setNotice(QString(), 0);
+    }
     emit stateChanged();
 }
 
@@ -210,6 +226,7 @@ void PilotController::clearOverlay() {
     m_caption.clear();
     m_captions.clear();
     emit overlayChanged();
+    emit stateChanged();
 }
 
 void PilotController::showInk(const QVariantList &items, const QString &caption, const QVariantList &captions, bool append,
@@ -247,6 +264,7 @@ void PilotController::showInk(const QVariantList &items, const QString &caption,
     else if (m_caption.isEmpty() && !m_captions.isEmpty())
         m_caption = m_captions.first().toMap().value(QStringLiteral("text")).toString();
     emit overlayChanged();
+    emit stateChanged();
 }
 
 QScreen *PilotController::matchScreen() const {
@@ -302,12 +320,35 @@ void PilotController::stop() {
 }
 
 void PilotController::resume() {
+    m_pauseNotice = false;
     setNotice(QString(), 0);
+    if (demo()) {
+        m_state.insert(QStringLiteral("paused"), false);
+        emit stateChanged();
+        return;
+    }
     m_ipc->pilotCall(QStringLiteral("pilot.resume"));
 }
 
+void PilotController::pause() {
+    if (demo()) {
+        m_state.insert(QStringLiteral("paused"), true);
+        m_state.insert(QStringLiteral("pausedBy"), QStringLiteral("user"));
+        emit stateChanged();
+        return;
+    }
+    m_ipc->pilotCall(QStringLiteral("pilot.pause"));
+}
+
+void PilotController::clearDrawings() {
+    clearOverlay();
+    if (!demo())
+        m_ipc->pilotCall(QStringLiteral("pilot.clearOverlay"));
+}
+
 void PilotController::setSpeed(double value) {
-    value = qBound(0.25, value, 3.0);
+    // 4 is Instant: no cursor animation.
+    value = qBound(0.25, value, 4.0);
     if (qFuzzyCompare(value, m_speed))
         return;
     m_speed = value;
@@ -398,15 +439,20 @@ void PilotController::openUrl(const QString &url) {
 
 void PilotController::loadDemo(const QString &scene) {
     m_demoScene = scene;
-    QVariantMap state{{QStringLiteral("armed"), true},
-                      {QStringLiteral("active"), scene != QLatin1String("consent")},
-                      {QStringLiteral("paused"), scene == QLatin1String("paused")},
-                      {QStringLiteral("pausedReason"), scene == QLatin1String("paused") ? tr("You took over") : QString()},
+    // kept: a run has ended and its drawings are still up. handover: the agent paused for the user.
+    const bool kept = scene == QLatin1String("kept");
+    const bool handover = scene == QLatin1String("handover");
+    const QString handoverReason = QStringLiteral("Sign in to your account, then press Resume. I'll carry on from there.");
+    QVariantMap state{{QStringLiteral("armed"), !kept},
+                      {QStringLiteral("active"), scene != QLatin1String("consent") && !kept},
+                      {QStringLiteral("paused"), scene == QLatin1String("paused") || handover},
+                      {QStringLiteral("pausedBy"), handover ? QStringLiteral("agent") : scene == QLatin1String("paused") ? QStringLiteral("takeover") : QString()},
+                      {QStringLiteral("pausedReason"), scene == QLatin1String("paused") ? tr("You took over") : handover ? handoverReason : QString()},
                       {QStringLiteral("label"), tr("Rename the quarterly report and save it")},
                       {QStringLiteral("mode"), QStringLiteral("standard")},
                       {QStringLiteral("overlay"), true}};
     m_state = state;
-    m_status = scene == QLatin1String("paused") ? QString()
+    m_status = scene == QLatin1String("paused") || handover || kept ? QString()
                : scene == QLatin1String("teach") || scene == QLatin1String("classic") || scene == QLatin1String("draw")
                        || scene == QLatin1String("spotlight")
                    ? QStringLiteral("Showing you something")
@@ -418,7 +464,7 @@ void PilotController::loadDemo(const QString &scene) {
     // Drawing scenes (teach, classic, draw, spotlight) start a moment after the window opens.
     m_demoBase = QDateTime::currentMSecsSinceEpoch() + 700;
     const auto pt = [](double x, double y) { return QVariant(QVariantList{x, y}); };
-    if (scene == QLatin1String("teach") || scene == QLatin1String("classic")) {
+    if (scene == QLatin1String("teach") || scene == QLatin1String("classic") || kept) {
         const QString style = scene == QLatin1String("classic") ? QStringLiteral("clean") : QStringLiteral("sketch");
         const QVariantList items = {
             QVariantMap{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("x"), 0.625}, {QStringLiteral("y"), 0.34},
@@ -499,6 +545,8 @@ void PilotController::loadDemo(const QString &scene) {
                                    {QStringLiteral("shownAt"), QDateTime::currentMSecsSinceEpoch()}}};
     } else if (scene == QLatin1String("paused")) {
         m_notice = tr("Paused because you moved the mouse or typed. Press Resume to hand control back.");
+    } else if (handover) {
+        m_notice = handoverReason;
     }
 }
 
