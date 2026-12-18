@@ -20,7 +20,7 @@ env:
 jobs:
   prepare-release:
     name: Create GitHub Release
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
@@ -54,19 +54,19 @@ jobs:
       matrix:
         include:
           - name: Linux (x86_64)
-            os: blacksmith-4vcpu-ubuntu-2404
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
           - name: macOS (Apple Silicon)
-            os: blacksmith-6vcpu-macos-latest
+            os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
           - name: macOS (Intel)
-            os: blacksmith-6vcpu-macos-latest
+            os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
           - name: Windows (x86_64)
-            os: blacksmith-4vcpu-windows-2025
+            os: windows-2025
             target: x86_64-pc-windows-msvc
             archive: zip
 
@@ -75,7 +75,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Install Linux system dependencies
-        if: startsWith(matrix.os, 'blacksmith-4vcpu-ubuntu')
+        if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -155,7 +155,7 @@ jobs:
   finalize-checksums:
     name: Publish SHA256SUMS
     needs: [prepare-release, build, desktop]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
