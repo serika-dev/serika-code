@@ -846,11 +846,21 @@ async fn speak_fish(
     Ok(())
 }
 
+/// `POST /api/code/voice/tts`'s body; `character` only when the voice is that character's own.
+fn serika_tts_body(text: &str, voice: &str, character: &str) -> Value {
+    let mut body = json!({"text": text, "voice": voice, "format": "pcm", "sampleRate": VOICE_RATE});
+    if !character.is_empty() && !voice.is_empty() {
+        body["character"] = json!(character);
+    }
+    body
+}
+
 /// Speak text pieces through serika.dev (Serika+): one streamed request per sentence, played
 /// as it arrives, while the next sentence is fetched.
 async fn speak_serika(
     auth: SerikaAuth,
     voice: &str,
+    character: &str,
     mut pieces: mpsc::UnboundedReceiver<String>,
     player: Arc<Player>,
     cancel: CancellationToken,
@@ -868,7 +878,7 @@ async fn speak_serika(
             let sent = client
                 .post(format!("{}/api/code/voice/tts", base.trim_end_matches('/')))
                 .header("x-auth-token", token.as_str())
-                .json(&json!({"text": text, "voice": voice, "format": "pcm", "sampleRate": VOICE_RATE}))
+                .json(&serika_tts_body(&text, voice, character))
                 .send();
             let response = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
@@ -1362,6 +1372,9 @@ pub struct SayRequest {
     pub model: String,
     /// System voice speed, -10..10.
     pub rate: i32,
+    /// The serika.dev character the agent plays, when `voice` is that character's own voice:
+    /// serika.dev lets a character's voice speak for everyone who chats with it.
+    pub character: String,
 }
 
 struct Job {
@@ -1527,7 +1540,7 @@ impl SpeechHost {
                         Err(err) => Err(err),
                     },
                     (None, Some(auth)) => match open_player().await {
-                        Ok(player) => speak_serika(auth, &request2.voice, rx, player, cancel.clone()).await,
+                        Ok(player) => speak_serika(auth, &request2.voice, &request2.character, rx, player, cancel.clone()).await,
                         Err(err) => Err(err),
                     },
                     (None, None) => speak_local(&request2.voice, request2.rate, rx, cancel.clone()).await,
@@ -1730,6 +1743,16 @@ pub fn serika_voice_list(body: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_persona_voice_names_its_character_to_serika_dev() {
+        let body = serika_tts_body("Hi.", "f2", "c1");
+        assert_eq!(body["voice"], "f2");
+        assert_eq!(body["character"], "c1");
+        assert!(serika_tts_body("Hi.", "f2", "").get("character").is_none());
+        let say: SayRequest = serde_json::from_value(json!({"id": "r", "text": "x", "voice": "f2", "character": "c1"})).unwrap();
+        assert_eq!(say.character, "c1");
+    }
 
     #[test]
     fn serika_voices_are_listed_yours_first_and_only_when_ready() {

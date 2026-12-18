@@ -20,6 +20,7 @@ Rectangle {
                         Format.tr(dict, "Browser", "Browser"), Format.tr(dict, "ControlComputer", "Control computer")]
         if (composer.efforts.length > 0)
             labels.push(composer.effort ? composer.effortLabel(composer.effort) : Format.tr(dict, "Effort", "Effort"))
+        labels.push(personaPicker.label)
         let w = 0
         for (let i = 0; i < labels.length; ++i)
             w += pillMetrics.advanceWidth(labels[i]) + 42 + 6   // a chip: icon, gap, label, padding; then row spacing
@@ -62,6 +63,7 @@ Rectangle {
     readonly property bool hasText: input.text.trim().length > 0 || ipc.attachments.length > 0
     function t(key) { return Format.t(dict, key) }
     function focusInput() { input.forceActiveFocus() }
+    function openPersonas() { personaPicker.open() }
     // Unsent text is kept per chat (and makes a new chat a draft in the sidebar).
     property bool filling: false
     Timer { id: draftTimer; interval: 250; onTriggered: ipc.setDraftText(input.text) }
@@ -491,6 +493,11 @@ Rectangle {
                 iconSize: 17
                 tip: Format.tr(composer.dict, "AddProject", "Add project folder")
                 onClicked: composer.folderRequested()
+            }
+            // The serika.dev character the agent plays in this chat.
+            PersonaPicker {
+                id: personaPicker
+                iconOnly: composer.tight
             }
             Pill {
                 id: modePill

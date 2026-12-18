@@ -344,6 +344,24 @@ Item {
             width: parent.width
             spacing: 12
 
+            // The serika.dev character the agent plays in this chat.
+            RowLayout {
+                visible: !item.isSwitch && (ipc.persona.name || "").length > 0
+                spacing: 8
+                Avatar {
+                    size: 24
+                    source: ipc.persona.avatar || ""
+                    name: ipc.persona.name || ""
+                }
+                Text {
+                    text: ipc.persona.name || ""
+                    color: Theme.text
+                    font.family: Theme.sans
+                    font.pixelSize: 13
+                    font.weight: Font.Medium
+                }
+            }
+
             ReasoningTrace {
                 Layout.fillWidth: true
                 visible: item.reasoning.length > 0

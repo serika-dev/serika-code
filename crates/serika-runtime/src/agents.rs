@@ -913,6 +913,19 @@ pub fn parse_rate_limit(info: &Value, message: Option<String>) -> ProviderUsage 
     }
 }
 
+/// Serika's instructions on top of Claude Code's or Codex's own: who the agent is (and the
+/// character it plays, if any), and with Pilot on, how to use the computer. Claude Code reads it
+/// from `--append-system-prompt-file`, Codex as `developer_instructions`.
+fn serika_note(label: &str, agent: CliAgent, persona: Option<&crate::persona::Persona>, computer: bool) -> String {
+    let mut note = crate::protocol::identity_via(label, agent.label(), persona);
+    if computer {
+        note.push_str("\n\n");
+        note.push_str(&crate::computer::instructions(crate::computer::CallStyle::Args));
+        note.push_str("\n\nHere the Pilot tools come from the serika MCP server (for example mcp__serika__computer_screenshot).");
+    }
+    note
+}
+
 pub async fn claude_status(config: &Config, data_dir: &Path, refresh: bool) -> ProviderStatus {
     let agent = CliAgent::Claude;
     let mut status = ProviderStatus {
@@ -1279,12 +1292,8 @@ impl Runtime {
 
         // Serika's own instructions on top of the program's: who the agent is, and with Pilot
         // on, how to use the computer.
-        let mut serika_note = crate::protocol::identity_via(&cli_model_label(&self.paths.data_dir, agent, model), agent.label());
-        if request.computer {
-            serika_note.push_str("\n\n");
-            serika_note.push_str(&crate::computer::instructions(crate::computer::CallStyle::Args));
-            serika_note.push_str("\n\nHere the Pilot tools come from the serika MCP server (for example mcp__serika__computer_screenshot).");
-        }
+        let persona = self.sessions.persona(&session_id).unwrap_or_default();
+        let serika_note = serika_note(&cli_model_label(&self.paths.data_dir, agent, model), agent, persona.as_ref(), request.computer);
 
         let mut command = command_for(&binary);
         match agent {
@@ -1921,10 +1930,34 @@ mod tests {
         assert_eq!(cli_model_label(dir.path(), CliAgent::Claude, "claude-code/sonnet"), "Claude Sonnet 5.5");
         assert_eq!(cli_model_label(dir.path(), CliAgent::Codex, "codex/gpt-6-luna"), "GPT-6-Luna");
         assert_eq!(cli_model_label(dir.path(), CliAgent::Codex, "codex/default"), "Codex's default model");
-        let note = crate::protocol::identity_via("Claude Opus 5.5", "Claude Code");
+        let note = serika_note("Claude Opus 5.5", CliAgent::Claude, None, false);
         assert!(note.contains("You are Serika"));
         assert!(note.contains("Serika, running on Claude Opus 5.5."));
         assert!(note.contains("introduce yourself as Claude Code"));
+        assert!(!note.contains("Your character"));
+    }
+
+    #[test]
+    fn claude_code_and_codex_play_the_persona_too() {
+        let mika = crate::persona::Persona {
+            name: "Mika".into(),
+            personality: "Mika says \"nya\" a lot.\nShe is ''smug''.".into(),
+            ..Default::default()
+        };
+        // Claude Code: the note goes to --append-system-prompt-file as it is.
+        let claude = serika_note("Claude Opus 5.5", CliAgent::Claude, Some(&mika), true);
+        assert!(claude.contains("## Your character: Mika"));
+        assert!(claude.contains("Serika Code's agent playing Mika, running on Claude Opus 5.5"));
+        assert!(claude.contains("If asked which model you run on, say Claude Opus 5.5, truthfully."));
+        assert!(claude.contains("Serika Pilot's rules"));
+        assert!(claude.contains("mcp__serika__computer_screenshot"));
+        // Codex: the same note as developer_instructions, which must survive TOML quoting.
+        let codex = serika_note("GPT-6-Luna", CliAgent::Codex, Some(&mika), false);
+        assert!(codex.contains("introduce yourself as Codex"));
+        assert!(codex.contains("say GPT-6-Luna, truthfully"));
+        let parsed: toml::Value = toml::from_str(&format!("developer_instructions={}", toml_string(&codex))).unwrap();
+        assert_eq!(parsed["developer_instructions"].as_str(), Some(codex.as_str()));
+        assert!(codex.contains("Mika says \"nya\" a lot."));
     }
 
     #[test]

@@ -52,6 +52,7 @@ fn request(task: &Task<'_>, events: serika_runtime::EventSender, cancel: Cancell
         cancel,
         attachments: Vec::new(),
         computer: false,
+        persona: None,
     }
 }
 

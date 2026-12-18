@@ -821,6 +821,7 @@ Item {
 
     Component.onCompleted: Qt.callLater(function () {
         if (startPopup === "models") header.openModels()
+        else if (startPopup === "persona") composer.openPersonas()
         else if (startPopup === "account") sidebar.openAccount()
         else if (startPopup === "chat") header.openChatMenu()
         else if (startPopup === "settings") shell.openSettings(startTab.length > 0 ? startTab : "general")

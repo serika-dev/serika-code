@@ -493,6 +493,7 @@ void IpcClient::handleResponse(const QString &tag, const QJsonObject &result) {
         m_view->replaceAll(result.value(QStringLiteral("turns")).toArray().toVariantList());
         m_diffs = result.value(QStringLiteral("diffs")).toArray().toVariantList();
         m_activeSession = result.value(QStringLiteral("id")).toString();
+        setPersona(result.value(QStringLiteral("persona")).toObject().toVariantMap());
         m_folderMissing = result.value(QStringLiteral("folderMissing")).toBool();
         m_folderMissingPath = m_folderMissing ? result.value(QStringLiteral("project")).toString() : QString();
         emit activeSessionChanged();
@@ -1289,6 +1290,13 @@ void IpcClient::setPilotMode(bool on) {
     emit pilotModeChanged();
 }
 
+void IpcClient::setPersona(const QVariantMap &persona) {
+    if (m_persona == persona)
+        return;
+    m_persona = persona;
+    emit personaChanged();
+}
+
 void IpcClient::confirmPilotMode(bool dontAskAgain) {
     if (dontAskAgain)
         setUi(QStringLiteral("pilotUsageAck"), true);
@@ -1424,6 +1432,8 @@ void IpcClient::startSend(const QString &trimmed, const QVariantList &files) {
         params.insert(QStringLiteral("mode"), QStringLiteral("plan"));
     if (m_pilotMode)
         params.insert(QStringLiteral("computer"), true);
+    // The character the agent plays here, or null to drop the chat's.
+    params.insert(QStringLiteral("persona"), m_persona.isEmpty() ? QJsonValue() : QJsonValue(QJsonObject::fromVariantMap(m_persona)));
     if (!files.isEmpty()) {
         QJsonArray list;
         for (const QVariant &item : files)

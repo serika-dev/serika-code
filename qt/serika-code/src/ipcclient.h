@@ -118,6 +118,9 @@ class IpcClient : public QObject {
     Q_PROPERTY(bool planMode READ planMode WRITE setPlanMode NOTIFY planModeChanged)
     // Serika Pilot (computer control) for the next message of this chat.
     Q_PROPERTY(bool pilotMode READ pilotMode WRITE setPilotMode NOTIFY pilotModeChanged)
+    // The serika.dev character the agent plays in this chat ({} for none), in full as
+    // persona.get returns it. Sent with every message; persona.cpp picks it.
+    Q_PROPERTY(QVariantMap persona READ persona NOTIFY personaChanged)
     Q_PROPERTY(QString bridgeError READ bridgeError NOTIFY bridgeErrorChanged)
     // Start-up, for the splash: "bridge", "account", "models", "projects", "sessions", "ready".
     Q_PROPERTY(QString startupStage READ startupStage NOTIFY startupChanged)
@@ -215,6 +218,9 @@ public:
     bool planMode() const { return m_planMode; }
     bool pilotMode() const { return m_pilotMode; }
     void setPilotMode(bool on);
+    QVariantMap persona() const { return m_persona; }
+    void setPersona(const QVariantMap &persona);
+    bool isDemo() const { return m_demo; }
     QString bridgeError() const { return m_bridgeError; }
     QString startupStage() const { return m_startupStage; }
     double startupProgress() const;
@@ -436,6 +442,7 @@ signals:
     void approvalChanged();
     void planModeChanged();
     void pilotModeChanged();
+    void personaChanged();
     // Pilot was asked to turn on and the usage warning should show first.
     void pilotUsageWarningRequested();
     void pilotEvent(const QVariantMap &event);
@@ -646,6 +653,7 @@ private:
     bool m_stopping = false;
     bool m_planMode = false;
     bool m_pilotMode = false;
+    QVariantMap m_persona;
     int m_roundsSeen = 0;
     QString m_status, m_notice;
     QVariantMap m_approval;

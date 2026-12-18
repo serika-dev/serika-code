@@ -35,6 +35,7 @@ pub mod model;
 pub mod patch;
 pub mod paths;
 pub mod permissions;
+pub mod persona;
 pub mod protocol;
 pub mod providers;
 pub mod search;

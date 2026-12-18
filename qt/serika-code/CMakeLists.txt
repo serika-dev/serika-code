@@ -71,6 +71,8 @@ qt_add_executable(serika-code
     src/voice.h
     src/speech.cpp
     src/speech.h
+    src/persona.cpp
+    src/persona.h
     src/background.cpp
     src/background.h
     src/turnmodel.cpp

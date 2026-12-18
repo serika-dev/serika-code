@@ -347,6 +347,7 @@ pub async fn run(runtime: &Runtime, raw: Vec<String>) -> serika_runtime::Result<
                 voice: args.value("--voice").unwrap_or("").to_string(),
                 model: args.value("--model").unwrap_or("").to_string(),
                 rate: 0,
+                ..Default::default()
             };
             speech.say(request).map_err(err)?;
             tokio::select! {

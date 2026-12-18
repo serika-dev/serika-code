@@ -5,6 +5,15 @@ All notable changes to Serika Code are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Characters from serika.dev.** A new Character pill in the message box gives the agent a
+  serika.dev character to play in a chat. Search your own characters, your favourites and public
+  ones, or pick "None (Serika)". The agent then talks with that character's name, personality and
+  tone, and its avatar and name sit on the agent's replies. It is still the same agent: tool rules,
+  safety rules, your permission mode and Pilot's rules come first, code and commands stay plain,
+  and asked which model it runs on it says so truthfully. Each chat keeps its own character
+  (forks too), and new chats start with the one you picked last. This works with Serika's own
+  models, Claude Code and Codex alike. When spoken replies are on and the character has a
+  serika.dev voice, the replies use that voice. Public characters marked NSFW are not listed.
 - **"Hey Serika."** An opt-in wake word (Settings › Voice). While it is on, the microphone stays
   open, but speech is recognised on this computer and nothing is shown, kept or sent until
   Serika hears her name. Say "Hey Serika, open my downloads folder" and Pilot turns on and does it;

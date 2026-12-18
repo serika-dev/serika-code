@@ -2,6 +2,7 @@
 #include "pilot.h"
 #include "voice.h"
 #include "speech.h"
+#include "persona.h"
 #include "background.h"
 #include "windowchrome.h"
 
@@ -300,6 +301,7 @@ int main(int argc, char *argv[]) {
     PilotController pilot(&ipc);
     VoiceController voice(&ipc, &pilot);
     SpeechController speech(&ipc);
+    PersonaController personas(&ipc);
     voice.setSpeech(&speech);
     // Talking (mic, push to talk, "Hey Serika") stops Serika speaking.
     QObject::connect(&voice, &VoiceController::talkStarted, &speech, &SpeechController::stop);
@@ -328,6 +330,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty(QStringLiteral("pilot"), &pilot);
     engine.rootContext()->setContextProperty(QStringLiteral("voice"), &voice);
     engine.rootContext()->setContextProperty(QStringLiteral("speech"), &speech);
+    engine.rootContext()->setContextProperty(QStringLiteral("personas"), &personas);
     engine.rootContext()->setContextProperty(QStringLiteral("keepAlive"), &background);
     engine.rootContext()->setContextProperty(QStringLiteral("startPage"), parser.value(QStringLiteral("page")));
     engine.rootContext()->setContextProperty(QStringLiteral("startPopup"), parser.value(QStringLiteral("popup")));

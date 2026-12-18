@@ -26,6 +26,9 @@ pub struct TaskRequest {
     pub attachments: Vec<crate::attachments::Attachment>,
     /// Serika Pilot: the user turned on computer control for this chat.
     pub computer: bool,
+    /// The serika.dev character the agent plays in this chat (see `persona`): `None` keeps the
+    /// one the chat has, `Some(None)` drops it.
+    pub persona: Option<Option<crate::persona::Persona>>,
 }
 
 pub struct TaskOutcome {
@@ -131,7 +134,8 @@ impl Runtime {
             .collect::<Vec<_>>()
             .join("\n");
         // Said first in every round: the model is Serika, on the model the user picked.
-        let identity = protocol::identity(&model, &model_label(&self.paths.data_dir, &model));
+        let persona = self.sessions.persona(&session_id).unwrap_or_default();
+        let identity = protocol::identity(&model, &model_label(&self.paths.data_dir, &model), persona.as_ref());
         let mut changed = Vec::new();
         let files = context::snapshot(&project, &exclusions).unwrap_or_default();
         let max_rounds = self.config.max_tool_rounds;
@@ -609,12 +613,18 @@ impl Runtime {
             if existing.model_id != model {
                 self.sessions.set_model(id, model)?;
             }
+            if let Some(persona) = &request.persona {
+                self.sessions.set_persona(id, persona.as_ref())?;
+            }
             return Ok(id.clone());
         }
         let id = Uuid::new_v4().simple().to_string();
         let title = title_from(&request.prompt);
         self.sessions
             .create(&id, project, &title, model, permission)?;
+        if let Some(Some(persona)) = &request.persona {
+            self.sessions.set_persona(&id, Some(persona))?;
+        }
         Ok(id)
     }
 
@@ -1398,6 +1408,78 @@ mod tests {
         assert_eq!(model_label(dir.path(), "someone/else"), "");
     }
     #[tokio::test]
+    async fn serikas_own_loop_plays_the_chats_persona() {
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        let (base, _task) = crate::testsupport::spawn(move |request| {
+            if request.path.ends_with("/api/chat/usage") {
+                return crate::testsupport::Response {
+                    status: 200,
+                    content_type: "application/json",
+                    body: r#"{"totalMessages":1,"dailyMessages":1,"plan":{"tier":{"key":"free","name":"Free"},"weekly":{"limit":10000,"used":1,"remaining":9999}}}"#.into(),
+                };
+            }
+            seen.lock().unwrap().push(request.body.clone());
+            crate::testsupport::Response {
+                status: 200,
+                content_type: "text/event-stream",
+                body: "data: {\"content\":\"Done, nya.\"}\n\ndata: [DONE]\n\n".into(),
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(dir.path().join("home")).unwrap();
+        let mut config = crate::config::Config::default();
+        config.api_base_url = base.clone();
+        config.accounts_base_url = base;
+        config.model = Some("deepseek/deepseek-v4.1-flash".into());
+        let secrets = Arc::new(MemoryStore::new());
+        secrets
+            .save(&StoredSession {
+                token: "t".into(),
+                refresh_token: "r".into(),
+                user_id: "u".into(),
+                username: "noa".into(),
+                email: "noa@example.com".into(),
+                is_premium: false,
+            })
+            .unwrap();
+        let runtime = Runtime::open_with(RuntimeOptions { paths, config, secrets }).unwrap();
+        let mika = crate::persona::Persona { id: "c1".into(), name: "Mika".into(), personality: "Smug.".into(), ..Default::default() };
+        let (rt, project) = (&runtime, dir.path().to_path_buf());
+        let run = move |session: Option<String>, persona: Option<Option<crate::persona::Persona>>| {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            rt.run_task(TaskRequest {
+                project: project.clone(),
+                prompt: "Say hi".into(),
+                session_id: session,
+                model: None,
+                permission: Some(PermissionMode::ReadOnly),
+                yes: true,
+                events: tx,
+                cancel: CancellationToken::new(),
+                attachments: Vec::new(),
+                computer: false,
+                persona,
+            })
+        };
+        let first = run(None, Some(Some(mika.clone()))).await.unwrap();
+        assert_eq!(runtime.sessions.persona(&first.session_id).unwrap(), Some(mika));
+        // A run that says nothing about the persona (the CLI) keeps the chat's.
+        run(Some(first.session_id.clone()), None).await.unwrap();
+        run(Some(first.session_id.clone()), Some(None)).await.unwrap();
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        for body in &bodies[..2] {
+            assert!(body.contains("## Your character: Mika"), "{body}");
+            assert!(body.contains("Serika Code's agent playing Mika, running on deepseek/deepseek-v4.1-flash"));
+            assert!(body.contains("Permission mode: read_only"));
+        }
+        assert!(!bodies[2].contains("Your character"));
+        assert!(bodies[2].contains("You are Serika"));
+    }
+
+    #[tokio::test]
     async fn edits_a_file_reviews_the_diff_and_resumes() {
         let hits = Arc::new(AtomicUsize::new(0));
         let counter = hits.clone();
@@ -1460,6 +1542,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
                 computer: false,
+                persona: None,
             })
             .await
             .unwrap();
@@ -1487,6 +1570,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
                 computer: false,
+                persona: None,
             })
             .await
             .unwrap();
@@ -1558,6 +1642,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
                 computer: false,
+                persona: None,
             })
             .await
             .err()
@@ -1652,6 +1737,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
                 computer: true,
+                persona: None,
             })
             .await
             .unwrap();
@@ -1749,6 +1835,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
                 computer: true,
+                persona: None,
             })
             .await
             .unwrap();
@@ -2000,6 +2087,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
                 computer: true,
+                persona: None,
             })
             .await
             .unwrap();
@@ -2092,6 +2180,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 attachments: Vec::new(),
                 computer: false,
+                persona: None,
             })
             .await
             .unwrap();

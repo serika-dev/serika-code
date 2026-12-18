@@ -144,12 +144,16 @@ void SpeechController::send(bool last) {
     // During a call the backend sends the text to the call, whatever the engine.
     const QString e = engine();
     const bool cloud = m_calling || e != QLatin1String("local");
+    // A serika.dev character the agent plays speaks with its own voice, when it has one.
+    const QVariantMap persona = m_ipc->persona();
+    const QString personaVoice = cloud && !m_calling ? str(persona, "voice") : QString();
     m_ipc->voiceCall(QStringLiteral("speech.say"),
                      {{QStringLiteral("id"), QStringLiteral("reply-%1").arg(m_serial)},
                       {QStringLiteral("text"), text},
                       {QStringLiteral("last"), last},
                       {QStringLiteral("engine"), e},
-                      {QStringLiteral("voice"), cloud ? fishVoice() : ui("speechLocalVoice", QString()).toString()},
+                      {QStringLiteral("voice"), !personaVoice.isEmpty() ? personaVoice : cloud ? fishVoice() : ui("speechLocalVoice", QString()).toString()},
+                      {QStringLiteral("character"), personaVoice.isEmpty() ? QString() : str(persona, "id")},
                       {QStringLiteral("model"), ui("speechFishModel", QStringLiteral("s3-pro")).toString()},
                       {QStringLiteral("rate"), ui("speechRate", 0).toInt()}});
 }

@@ -644,6 +644,16 @@ async fn handle(host: Arc<Host>, method: &str, params: Value) -> Result<Value, S
                 .map_err(|err| err.to_string())?;
             open_session(&host, &new_id)
         }
+        // serika.dev characters the agent can play: yours, favourites and public ones.
+        "persona.list" => {
+            let list = runtime.persona_list(&text(&params, "query")).await.map_err(|err| err.to_string())?;
+            Ok(json!({"characters": list}))
+        }
+        // One character in full (personality, greeting, voice), to send with chat.send.
+        "persona.get" => {
+            let persona = runtime.persona(&text(&params, "id")).await.map_err(|err| err.to_string())?;
+            Ok(serde_json::to_value(persona).map_err(|err| err.to_string())?)
+        }
         "chat.send" => {
             let run_id = spawn_chat(host, &params)?;
             Ok(json!({"accepted": true, "runId": run_id}))
@@ -1541,6 +1551,8 @@ fn spawn_chat(host: Arc<Host>, params: &Value) -> Result<String, String> {
     let yes = params.get("yes").and_then(|item| item.as_bool()).unwrap_or(false);
     // Serika Pilot, turned on for this chat in the message box.
     let computer = params.get("computer").and_then(|item| item.as_bool()).unwrap_or(false);
+    // The serika.dev character the agent plays: absent keeps the chat's, null or {} drops it.
+    let persona = params.get("persona").map(serika_runtime::persona::Persona::from_value);
     let prompt = if plan {
         format!(
             "[PLAN MODE] Inspect the relevant files and produce a clear, step-by-step engineering plan before making edits:\n\n{prompt}"
@@ -1617,6 +1629,7 @@ fn spawn_chat(host: Arc<Host>, params: &Value) -> Result<String, String> {
         cancel,
         attachments: files,
         computer,
+        persona,
     };
     let result_id = run_id.clone();
     tokio::spawn(async move {
@@ -2212,6 +2225,7 @@ fn open_session(host: &Host, id: &str) -> Result<Value, String> {
     Ok(json!({
         "id": id,
         "model": summary.model_id,
+        "persona": runtime.sessions.persona(id).ok().flatten().and_then(|p| serde_json::to_value(p).ok()),
         "project": summary.project_path,
         "folderMissing": folder_missing,
         "settings": settings(host),

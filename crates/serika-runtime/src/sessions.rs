@@ -202,6 +202,8 @@ impl SessionStore {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN snoozed_until INTEGER", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN seen_at INTEGER", []);
+        // The serika.dev character the agent plays in the chat (JSON, NULL for none).
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN persona TEXT", []);
         // Folders: pinned to the top of the sidebar, and an optional display name.
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN pinned_at INTEGER", []);
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN alias TEXT", []);
@@ -504,6 +506,23 @@ impl SessionStore {
             params![session_id, model],
         )?;
         Ok(())
+    }
+
+    /// The serika.dev character the agent plays in a chat; None drops it.
+    pub fn set_persona(&self, session_id: &str, persona: Option<&crate::persona::Persona>) -> Result<()> {
+        let value = persona.map(serde_json::to_string).transpose()?;
+        let conn = self.lock();
+        conn.execute("UPDATE sessions SET persona = ?2 WHERE id = ?1", params![session_id, value])?;
+        Ok(())
+    }
+
+    /// The character a chat's agent plays, if any.
+    pub fn persona(&self, session_id: &str) -> Result<Option<crate::persona::Persona>> {
+        let conn = self.lock();
+        let raw: Option<String> = conn
+            .query_row("SELECT persona FROM sessions WHERE id = ?1", params![session_id], |row| row.get(0))
+            .or_else(|err| if matches!(err, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(err) })?;
+        Ok(raw.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()).and_then(|v| crate::persona::Persona::from_value(&v)))
     }
 
     /// The newest message id in a chat.
@@ -907,16 +926,16 @@ impl SessionStore {
         }
         let end = turns.get(index + 1).map(|(id, at)| (*id, *at));
         let conn = self.lock();
-        let (project, title, model, permission): (String, String, String, String) = conn.query_row(
-            "SELECT project_path, title, model_id, permission FROM sessions WHERE id = ?1",
+        let (project, title, model, permission, persona): (String, String, String, String, Option<String>) = conn.query_row(
+            "SELECT project_path, title, model_id, permission, persona FROM sessions WHERE id = ?1",
             params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
         let now = now_secs();
         conn.execute(
-            "INSERT INTO sessions (id, project_path, title, model_id, permission, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![new_id, project, format!("{title} (fork)"), model, permission, now],
+            "INSERT INTO sessions (id, project_path, title, model_id, permission, created_at, updated_at, persona)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+            params![new_id, project, format!("{title} (fork)"), model, permission, now, persona],
         )?;
         let (end_id, end_at) = end.unwrap_or((i64::MAX, i64::MAX));
         conn.execute(
@@ -1088,6 +1107,20 @@ mod tests {
         let known: Vec<String> = store.projects().unwrap().into_iter().map(|(p, _)| p).collect();
         assert!(known.contains(&"C:/work/new-name".to_string()), "{known:?}");
         assert!(!known.contains(&"C:/work/old-name".to_string()), "{known:?}");
+    }
+
+    #[test]
+    fn a_chat_keeps_its_persona_until_it_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(&dir.path().join("sessions.db")).unwrap();
+        store.create("s1", dir.path(), "chat", "model", PermissionMode::Standard).unwrap();
+        assert_eq!(store.persona("s1").unwrap(), None);
+        let mika = crate::persona::Persona { id: "c1".into(), name: "Mika".into(), voice: "f1".into(), ..Default::default() };
+        store.set_persona("s1", Some(&mika)).unwrap();
+        assert_eq!(store.persona("s1").unwrap(), Some(mika));
+        store.set_persona("s1", None).unwrap();
+        assert_eq!(store.persona("s1").unwrap(), None);
+        assert_eq!(store.persona("missing").unwrap(), None);
     }
 
     #[test]
