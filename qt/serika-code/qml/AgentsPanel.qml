@@ -14,6 +14,7 @@ Item {
         id = id || ""
         if (id.indexOf("claude-code/") === 0) return "claude"
         if (id.indexOf("codex/") === 0) return "codex"
+        if (id.indexOf("antigravity/") === 0) return "antigravity"
         return "serika"
     }
     function elapsed(agent) {

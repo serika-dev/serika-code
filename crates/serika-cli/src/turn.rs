@@ -467,6 +467,9 @@ pub fn pretty_model(id: &str) -> String {
     if let Some(rest) = id.strip_prefix("codex/") {
         return format!("Codex {rest}");
     }
+    if let Some(rest) = id.strip_prefix("antigravity/") {
+        return format!("Antigravity {rest}");
+    }
     id.to_string()
 }
 

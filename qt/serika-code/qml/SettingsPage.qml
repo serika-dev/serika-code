@@ -18,7 +18,7 @@ Rectangle {
     readonly property var groups: [
         { title: t("SettingsWorkspace", "Workspace"), items: [
             { id: "general", label: t("General", "General"), icon: "sliders", sub: t("GeneralSub", "Language, model, sending") },
-            { id: "providers", label: t("Providers", "Providers"), icon: "cpu", sub: t("ProvidersSub", "Serika, Claude Code, Codex") },
+            { id: "providers", label: t("Providers", "Providers"), icon: "cpu", sub: t("ProvidersSub2", "Serika, Claude Code, Codex, Antigravity") },
             { id: "agent", label: t("Agent", "Agent"), icon: "zap", sub: t("AgentSub", "Permissions and limits") },
             { id: "browser", label: t("Browser", "Browser"), icon: "globe", sub: t("BrowserSub", "Let Serika browse the web") },
             { id: "voice", label: t("VoiceNav", "Voice"), icon: "mic", sub: t("VoiceSub", "Talk with Serika and Pilot: on this computer, or over Fish Audio") },

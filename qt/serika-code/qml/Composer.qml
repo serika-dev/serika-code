@@ -50,9 +50,11 @@ Rectangle {
         return null
     }
     readonly property var efforts: agentModel ? (agentModel.efforts || []) : []
-    readonly property string effortSetting: ipc.selectedProvider === "codex" ? "codex_effort" : "claude_effort"
+    readonly property string effortSetting: ipc.selectedProvider === "codex" ? "codex_effort"
+                                          : (ipc.selectedProvider === "antigravity" ? "antigravity_effort" : "claude_effort")
     readonly property string effort: {
-        const saved = ipc.settings[ipc.selectedProvider === "codex" ? "codexEffort" : "claudeEffort"] || ""
+        const saved = ipc.settings[ipc.selectedProvider === "codex" ? "codexEffort"
+                                   : (ipc.selectedProvider === "antigravity" ? "antigravityEffort" : "claudeEffort")] || ""
         return efforts.indexOf(saved) >= 0 ? saved : ""
     }
     function effortLabel(level) {

@@ -5,6 +5,17 @@ All notable changes to Serika Code are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Antigravity**, Google's coding agent, on your own Google sign-in, next to Claude Code and
+  Codex. Install the `agy` CLI and sign in once; Settings › Providers then shows your plan and
+  your Gemini and Claude/GPT limits (5-hour and weekly), and the model picker lists Antigravity's
+  models (Gemini Neon, Carbon, Helium and Hydrogen, the Orchestrators, Claude Opus and Sonnet) with
+  their thinking levels. Serika drives `agy acp` (the Agent Client Protocol, as T3 Code does), so
+  Antigravity answers as Serika (with your chat's character, if any), gets Serika's browser,
+  Pilot and your connectors for that chat only, and asks you in Serika before a command or other
+  change your permission mode does not allow by itself: Standard lets it edit files and asks
+  before commands, Read-only refuses changes, Full access lets it run, and deleting always asks.
+  Chats resume Antigravity's own session; when that cannot be resumed it gets the whole
+  conversation instead.
 - **Characters from serika.dev.** A new Character pill in the message box gives the agent a
   serika.dev character to play in a chat. Search your own characters, your favourites and public
   ones, or pick "None (Serika)". The agent then talks with that character's name, personality and

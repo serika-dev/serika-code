@@ -1273,6 +1273,8 @@ QString IpcClient::modelName(const QString &id) const {
         return QStringLiteral("Claude Code · ") + id.mid(12);
     if (id.startsWith(QLatin1String("codex/")))
         return QStringLiteral("Codex · ") + id.mid(6);
+    if (id.startsWith(QLatin1String("antigravity/")))
+        return QStringLiteral("Antigravity · ") + id.mid(12);
     return id.section(QLatin1Char('/'), -1);
 }
 
@@ -1326,6 +1328,8 @@ QString IpcClient::selectedProvider() const {
         return QStringLiteral("claude");
     if (m_selectedModel.startsWith(QLatin1String("codex/")))
         return QStringLiteral("codex");
+    if (m_selectedModel.startsWith(QLatin1String("antigravity/")))
+        return QStringLiteral("antigravity");
     return QStringLiteral("serika");
 }
 
@@ -3146,7 +3150,20 @@ void IpcClient::loadDemo() {
                     {QStringLiteral("detail"), s("Codex is not installed.")}, {QStringLiteral("install_hint"), s("npm install -g @openai/codex")},
                     {QStringLiteral("login_hint"), s("codex login")}, {QStringLiteral("docs_url"), s("https://developers.openai.com/codex/cli")},
                     {QStringLiteral("usage_url"), s("https://chatgpt.com/codex/settings/usage")},
-                    {QStringLiteral("models"), QVariantList{model("codex/default", "Codex", false, 1, "codex")}}}};
+                    {QStringLiteral("models"), QVariantList{model("codex/default", "Codex", false, 1, "codex")}}},
+        QVariantMap{{QStringLiteral("id"), s("antigravity")}, {QStringLiteral("name"), s("Antigravity")}, {QStringLiteral("installed"), true},
+                    {QStringLiteral("version"), s("1.6.1")}, {QStringLiteral("signed_in"), true}, {QStringLiteral("plan"), s("Google AI Pro")},
+                    {QStringLiteral("detail"), s("Signed in with Google.")}, {QStringLiteral("binary"), s("C:\\Users\\you\\AppData\\Local\\agy\\bin\\agy.exe")},
+                    {QStringLiteral("install_hint"), s("irm https://antigravity.google/cli/install.ps1 | iex")}, {QStringLiteral("login_hint"), s("agy")},
+                    {QStringLiteral("docs_url"), s("https://antigravity.google")}, {QStringLiteral("usage_url"), s("https://antigravity.google")},
+                    {QStringLiteral("usage"), QVariantMap{{QStringLiteral("updated_at"), now}, {QStringLiteral("limited"), false},
+                        {QStringLiteral("windows"), QVariantList{
+                            QVariantMap{{QStringLiteral("key"), s("gemini-5h")}, {QStringLiteral("label"), s("Gemini · 5-hour")}, {QStringLiteral("used"), 0.11}, {QStringLiteral("resets_at"), now + 4 * 3600}, {QStringLiteral("status"), s("allowed")}},
+                            QVariantMap{{QStringLiteral("key"), s("gemini-weekly")}, {QStringLiteral("label"), s("Gemini · Weekly")}, {QStringLiteral("used"), 0.24}, {QStringLiteral("resets_at"), now + 6 * 86400}, {QStringLiteral("status"), s("allowed")}},
+                            QVariantMap{{QStringLiteral("key"), s("3p-5h")}, {QStringLiteral("label"), s("Claude and GPT · 5-hour")}, {QStringLiteral("used"), 0.0}, {QStringLiteral("status"), s("allowed")}}}}}},
+                    {QStringLiteral("models_live"), true},
+                    {QStringLiteral("models"), QVariantList{model("antigravity/default", "Default", false, 1, "antigravity"), model("antigravity/gemini-4-neon", "Gemini Neon", false, 1, "antigravity"),
+                                                            model("antigravity/gemini-4-carbon", "Gemini Carbon", false, 1, "antigravity"), model("antigravity/claude-opus-5-5", "Claude Opus 5.5", false, 1, "antigravity")}}}};
     emit modelsChanged();
     emit providersChanged();
 

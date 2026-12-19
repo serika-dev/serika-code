@@ -1700,6 +1700,7 @@ impl<'a> Chat<'a> {
         let key = match agent {
             CliAgent::Claude => "claude_effort",
             CliAgent::Codex => "codex_effort",
+            CliAgent::Antigravity => "antigravity_effort",
         };
         if !arg.is_empty() {
             let value = arg.to_ascii_lowercase();
@@ -1882,7 +1883,7 @@ impl<'a> Chat<'a> {
             Ok(Err(err)) => lines.push(Line::styled("Serika", s_bold()).with(format!("  {err}"), s_muted())),
             Err(_) => lines.push(Line::styled("Serika", s_bold()).with("  no answer", s_muted())),
         }
-        for agent in [CliAgent::Claude, CliAgent::Codex] {
+        for agent in [CliAgent::Claude, CliAgent::Codex, CliAgent::Antigravity] {
             if let Some(usage) = agents::load_usage(&self.rt.paths.data_dir, agent.key()) {
                 lines.push(Line::new());
                 lines.push(Line::styled(agent.label(), s_bold()).with(format!("  updated {} ago", countdown(now_secs() - usage.updated_at)), s_muted()));
@@ -2040,6 +2041,7 @@ impl<'a> Chat<'a> {
         match CliAgent::from_model(model) {
             Some(CliAgent::Claude) => "Claude Code · your subscription".into(),
             Some(CliAgent::Codex) => "Codex · your subscription".into(),
+            Some(CliAgent::Antigravity) => "Antigravity · your Google sign-in".into(),
             None => match ProviderKind::from_model_id(model) {
                 ProviderKind::Local => "local".into(),
                 ProviderKind::Serika => "Serika Cloud".into(),
@@ -2062,7 +2064,7 @@ impl<'a> Chat<'a> {
     }
 
     fn learn_cached_names(&mut self) {
-        for agent in [CliAgent::Claude, CliAgent::Codex] {
+        for agent in [CliAgent::Claude, CliAgent::Codex, CliAgent::Antigravity] {
             for m in agents::cached_models(&self.rt.paths.data_dir, agent) {
                 let name = if m.name.starts_with("Default") { format!("{} (default)", agent.label()) } else { m.name.clone() };
                 self.names.insert(m.id, name);

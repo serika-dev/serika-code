@@ -81,6 +81,16 @@ ColumnLayout {
             Text { text: ""; }
         }
         SettingRow {
+            heading: "Antigravity"
+            help: {
+                for (var i = 0; i < ipc.providers.length; ++i)
+                    if (ipc.providers[i].id === "antigravity")
+                        return ipc.providers[i].installed ? (ipc.providers[i].version || section.t("Installed", "Installed")) : section.t("NotInstalledBadge", "Not installed")
+                return ""
+            }
+            Text { text: ""; }
+        }
+        SettingRow {
             heading: section.t("BrowserSection", "Agent browser")
             help: ipc.settings.browserDetected ? ipc.settings.browserDetected : section.t("BrowserMissing", "No browser found")
             Text { text: ""; }

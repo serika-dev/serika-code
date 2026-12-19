@@ -21,6 +21,7 @@ Item {
     function providerOf(id) {
         if (id.indexOf("claude-code/") === 0) return "claude"
         if (id.indexOf("codex/") === 0) return "codex"
+        if (id.indexOf("antigravity/") === 0) return "antigravity"
         return "serika"
     }
     readonly property real laneWidth: Math.min(width - 48, Theme.laneMax)

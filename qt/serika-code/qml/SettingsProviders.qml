@@ -13,7 +13,7 @@ ColumnLayout {
     Text {
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
-        text: section.t("ProvidersIntro", "Chat with Serika's cloud models, or use the Claude Code or Codex subscription you already pay for. Your Serika account is always required to sign in. Claude Code and Codex run on your own login and limits, in the folder of your project.")
+        text: section.t("ProvidersIntro2", "Chat with Serika's cloud models, or use the Claude Code, Codex or Antigravity subscription you already pay for. Your Serika account is always required to sign in. Claude Code, Codex and Antigravity run on your own login and limits, in the folder of your project.")
         color: Theme.textSecondary
         font.family: Theme.sans
         font.pixelSize: 14
@@ -89,6 +89,7 @@ ColumnLayout {
             readonly property var usage: p.usage || ({})
             readonly property var windows: usage.windows || []
             readonly property bool isClaude: p.id === "claude"
+            readonly property bool isAntigravity: p.id === "antigravity"
             readonly property var limit: Format.providerLimit(p)
             property bool advanced: false
 
@@ -248,6 +249,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                         text: card.isClaude ? section.t("ClaudeNoUsage", "Claude reports its limits while it works. Send a message, or read them now with a tiny request that uses a few tokens.")
+                                            : card.isAntigravity ? section.t("AntigravityNoUsage", "Antigravity's limits show here once Serika has read them. Check again to read them now.")
                                             : section.t("CodexNoUsage", "Codex shows its limits on the ChatGPT usage page.")
                         color: Theme.textDim
                         font.family: Theme.sans
@@ -263,6 +265,7 @@ ColumnLayout {
                             onClicked: ipc.probeClaudeUsage()
                         }
                         ChipButton {
+                            visible: !card.isAntigravity
                             text: section.t("ManageUsage", "Manage usage")
                             iconName: "external-link"
                             onClicked: Qt.openUrlExternally(card.p.usage_url)
@@ -372,13 +375,13 @@ ColumnLayout {
                 PathField {
                     width: parent.width
                     mono: true
-                    placeholder: card.isClaude ? "claude" : "codex"
-                    value: card.isClaude ? (ipc.settings.claudePath || "") : (ipc.settings.codexPath || "")
-                    onCommitted: (text) => { ipc.setSetting(card.isClaude ? "claude_path" : "codex_path", text); ipc.refreshProviders() }
+                    placeholder: card.isClaude ? "claude" : (card.isAntigravity ? "agy" : "codex")
+                    value: card.isClaude ? (ipc.settings.claudePath || "") : (card.isAntigravity ? (ipc.settings.antigravityPath || "") : (ipc.settings.codexPath || ""))
+                    onCommitted: (text) => { ipc.setSetting(card.isClaude ? "claude_path" : (card.isAntigravity ? "antigravity_path" : "codex_path"), text); ipc.refreshProviders() }
                 }
             }
             SettingRow {
-                visible: card.advanced
+                visible: card.advanced && !card.isAntigravity
                 heading: card.isClaude ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"
                 help: card.isClaude ? section.t("ClaudeDirHelp", "Use a separate folder to keep a second Claude account. Leave empty for your normal login.")
                                     : section.t("CodexHomeHelp", "Use a separate folder to keep a second Codex login. Leave empty for ~/.codex.")

@@ -1,7 +1,7 @@
 //! Subscription coding agents.
 //!
-//! Besides Serika's own models, a chat can run on Claude Code or Codex using the login the
-//! user already has with those tools (a Claude or ChatGPT subscription). Serika starts the
+//! Besides Serika's own models, a chat can run on Claude Code, Codex or Antigravity using the
+//! login the user already has with those tools (a Claude, ChatGPT or Google subscription). Serika starts the
 //! provider's CLI in the project folder, streams what it does into the same thread view,
 //! and keeps the conversation in Serika's history. Nothing is billed through Serika for
 //! these runs; the provider's own limits apply and are shown next to the account.
@@ -26,10 +26,13 @@ use crate::model::ChatModel;
 use crate::permissions::PermissionMode;
 use crate::Runtime;
 
+pub mod antigravity;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliAgent {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl CliAgent {
@@ -38,6 +41,8 @@ impl CliAgent {
             Some(Self::Claude)
         } else if id.starts_with("codex/") {
             Some(Self::Codex)
+        } else if id.starts_with("antigravity/") {
+            Some(Self::Antigravity)
         } else {
             None
         }
@@ -47,6 +52,7 @@ impl CliAgent {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -54,11 +60,15 @@ impl CliAgent {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
         }
     }
 
     fn binary_name(self) -> &'static str {
-        self.key()
+        match self {
+            Self::Antigravity => "agy",
+            other => other.key(),
+        }
     }
 
     /// The `--model` value, or none when the id selects the provider's own default.
@@ -76,6 +86,7 @@ impl CliAgent {
         match self {
             Self::Claude => "claude-code",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -89,6 +100,7 @@ impl CliAgent {
                 ("haiku", "Haiku", "Fastest for quick answers"),
             ],
             Self::Codex => &[("default", "Codex", "Your default Codex model")],
+            Self::Antigravity => &[("default", "Default", "Your current Antigravity model")],
         };
         rows.iter()
             .map(|(value, name, description)| AgentModel {
@@ -592,6 +604,7 @@ async fn provider_models(
         let live = match agent {
             CliAgent::Claude => discover_claude_models(binary, config).await,
             CliAgent::Codex => discover_codex_models(binary, config).await,
+            CliAgent::Antigravity => antigravity::discover_models(binary, data_dir).await,
         };
         match live {
             Ok(models) => {
@@ -689,6 +702,8 @@ pub fn find_cli(name: &str, configured: Option<&str>) -> Option<PathBuf> {
         let local = PathBuf::from(local);
         dirs.push(local.join("Programs").join("OpenAI").join("Codex").join("bin"));
         dirs.push(local.join("Programs").join("claude"));
+        // Antigravity's CLI installer
+        dirs.push(local.join("agy").join("bin"));
     }
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
@@ -813,6 +828,7 @@ fn cli_model_label(data_dir: &Path, agent: CliAgent, model: &str) -> String {
         CliAgent::Claude if name.is_empty() => "Claude (the model chosen in Claude Code)".into(),
         CliAgent::Claude if !name.starts_with("Claude") => format!("Claude {name}"),
         CliAgent::Codex if name.is_empty() => "Codex's default model".into(),
+        CliAgent::Antigravity if name.is_empty() => "Antigravity's default model".into(),
         _ => name,
     }
 }
@@ -913,15 +929,19 @@ pub fn parse_rate_limit(info: &Value, message: Option<String>) -> ProviderUsage 
     }
 }
 
-/// Serika's instructions on top of Claude Code's or Codex's own: who the agent is (and the
-/// character it plays, if any), and with Pilot on, how to use the computer. Claude Code reads it
-/// from `--append-system-prompt-file`, Codex as `developer_instructions`.
+/// Serika's instructions on top of the agent's own: who the agent is (and the character it
+/// plays, if any), and with Pilot on, how to use the computer. Claude Code reads it from
+/// `--append-system-prompt-file`, Codex as `developer_instructions`, and Antigravity as an
+/// addition to its system prompt.
 fn serika_note(label: &str, agent: CliAgent, persona: Option<&crate::persona::Persona>, computer: bool) -> String {
     let mut note = crate::protocol::identity_via(label, agent.label(), persona);
     if computer {
         note.push_str("\n\n");
         note.push_str(&crate::computer::instructions(crate::computer::CallStyle::Args));
-        note.push_str("\n\nHere the Pilot tools come from the serika MCP server (for example mcp__serika__computer_screenshot).");
+        note.push_str(match agent {
+            CliAgent::Antigravity => "\n\nHere the Pilot tools come from the serika MCP server (computer_screenshot, computer_click and the rest).",
+            _ => "\n\nHere the Pilot tools come from the serika MCP server (for example mcp__serika__computer_screenshot).",
+        });
     }
     note
 }
@@ -1117,11 +1137,12 @@ impl Runtime {
     pub async fn provider_statuses(&self, refresh: bool) -> Vec<ProviderStatus> {
         let data = self.paths.data_dir.clone();
         let config = self.live_config();
-        let (claude, codex) = tokio::join!(
+        let (claude, codex, antigravity) = tokio::join!(
             claude_status(&config, &data, refresh),
-            codex_status(&config, &data, refresh)
+            codex_status(&config, &data, refresh),
+            antigravity::status(&config, &data, refresh)
         );
-        vec![claude, codex]
+        vec![claude, codex, antigravity]
     }
 
     /// One tiny Claude request to read the subscription windows. It costs a few tokens.
@@ -1178,6 +1199,7 @@ impl Runtime {
         let effort = match agent {
             CliAgent::Claude => config.claude_effort.clone(),
             CliAgent::Codex => config.codex_effort.clone(),
+            CliAgent::Antigravity => config.antigravity_effort.clone(),
         }?;
         let models = load_models(&self.paths.data_dir, agent.key())?.models;
         let wanted = if agent.model_arg(model).is_none() {
@@ -1248,13 +1270,11 @@ impl Runtime {
         model: &str,
     ) -> Result<TaskOutcome> {
         let config = self.live_config();
-        let binary = find_cli(
-            agent.binary_name(),
-            match agent {
-                CliAgent::Claude => config.claude_path.as_deref(),
-                CliAgent::Codex => config.codex_path.as_deref(),
-            },
-        )
+        let binary = match agent {
+            CliAgent::Claude => find_cli(agent.binary_name(), config.claude_path.as_deref()),
+            CliAgent::Codex => find_cli(agent.binary_name(), config.codex_path.as_deref()),
+            CliAgent::Antigravity => antigravity::find_binary(&config),
+        }
         .ok_or_else(|| {
             Error::msg(format!(
                 "{} is not installed. Install it, then sign in once in a terminal.",
@@ -1281,7 +1301,7 @@ impl Runtime {
             .filter(|a| a.kind != crate::attachments::AttachmentKind::Text)
             .cloned()
             .collect();
-        let prompt_text = format!(
+        let base_prompt = format!(
             "{}{}",
             crate::attachments::with_files(request.prompt.trim(), &attachments),
             crate::attachments::path_note(&by_path)
@@ -1309,7 +1329,7 @@ impl Runtime {
                 );
             }
         }
-        let mut prompt_text = crate::handoff::wrap(&handoff, resume.is_none(), &prompt_text);
+        let mut prompt_text = crate::handoff::wrap(&handoff, resume.is_none(), &base_prompt);
 
         // Serika's own instructions on top of the program's: who the agent is, and with Pilot
         // on, how to use the computer.
@@ -1325,8 +1345,35 @@ impl Runtime {
             project: project.to_path_buf(),
             data_dir: self.paths.data_dir.clone(),
         });
+        if agent == CliAgent::Antigravity {
+            // When the saved Antigravity session cannot be resumed, it gets the whole conversation.
+            let fresh_prompt = resume.as_ref().map(|_| {
+                let all = crate::handoff::build(&stored, 0, turn_id, crate::handoff::BUDGET);
+                crate::handoff::wrap(&all, true, &base_prompt)
+            });
+            let prepared = antigravity::Prepared {
+                binary,
+                session_id: session_id.clone(),
+                resume,
+                prompt: prompt_text,
+                fresh_prompt,
+                note: serika_note,
+                model: model.to_string(),
+                effort,
+                permission,
+                images: attachments
+                    .iter()
+                    .filter(|a| a.kind == crate::attachments::AttachmentKind::Image)
+                    .map(|a| PathBuf::from(&a.path))
+                    .collect(),
+                attachment_dir,
+                connector_run,
+            };
+            return self.run_antigravity(request, project, &config, prepared).await;
+        }
         let mut command = command_for(&binary);
         match agent {
+            CliAgent::Antigravity => unreachable!("Antigravity runs over ACP above"),
             CliAgent::Claude => {
                 let mode = match permission {
                     PermissionMode::ReadOnly => "plan",
@@ -1513,6 +1560,7 @@ impl Runtime {
                     match agent {
                         CliAgent::Claude => self.handle_claude(&value, &mut state, request, &session_id),
                         CliAgent::Codex => self.handle_codex(&value, &mut state, request),
+                        CliAgent::Antigravity => {}
                     }
                 }
                 Ok(None) => break,

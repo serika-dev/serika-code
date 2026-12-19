@@ -22,8 +22,8 @@ review every change, in one app that feels as quick as your editor.
 
 - **Native and quick.** A Qt 6 desktop app and a Rust runtime. No browser in a window, no
   Electron. Lists, panels and dialogs open at once and move with smooth, springy animations.
-- **Every model in one place.** SerikaAI models, plus Claude Code and Codex on your own
-  subscriptions. Switch models in the middle of a chat and the new one gets the context.
+- **Every model in one place.** SerikaAI models, plus Claude Code, Codex and Antigravity on your
+  own subscriptions. Switch models in the middle of a chat and the new one gets the context.
 - **Built for real projects.** Edits across files, a terminal, a real browser, a Git panel,
   sub-agents, MCP servers and skills, all in the same window.
 
@@ -62,8 +62,8 @@ direction.
 <img src="docs/screenshots/browser.png" alt="The built-in browser with tabs, an address bar and a live page" width="900" />
 
 A real Chromium-based browser, streamed live into the app. The agent opens pages, reads them,
-clicks and types; you can watch, scroll and take over. Claude Code and Codex chats get the
-same browser through MCP.
+clicks and types; you can watch, scroll and take over. Claude Code, Codex and Antigravity chats
+get the same browser through MCP.
 
 ### Sub-agents
 
@@ -145,7 +145,8 @@ More in [docs/CLI.md](docs/CLI.md) and [docs/DESKTOP.md](docs/DESKTOP.md).
 
 - Permission modes decide what the agent may do without asking; they are not a sandbox. See
   [docs/SECURITY.md](docs/SECURITY.md).
-- Claude Code and Codex run on your own logins. Serika Code does not resell either.
+- Claude Code, Codex and Antigravity run on your own logins. Serika Code does not resell any of
+  them.
 - Sessions are stored locally in SQLite; credentials go to your operating system's
   credential store. On Linux without a Secret Service (gnome-keyring, KWallet), such as a
   server over SSH, they go to `~/.config/serika-code/credentials.json`, readable only by you,

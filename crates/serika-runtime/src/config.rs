@@ -129,6 +129,12 @@ pub struct Config {
     /// Reasoning effort for Codex runs (`model_reasoning_effort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_effort: Option<String>,
+    /// Antigravity CLI (`agy`) when it is not on PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_path: Option<String>,
+    /// Thinking level for Antigravity runs (`thought_level`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_effort: Option<String>,
     /// Chromium-based browser the agent drives (Edge, Chrome, Chromium, Brave).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_path: Option<String>,
@@ -170,6 +176,8 @@ impl Default for Config {
             codex_home: None,
             claude_effort: None,
             codex_effort: None,
+            antigravity_path: None,
+            antigravity_effort: None,
             browser_path: None,
             browser_enabled: true,
             browser_home: default_browser_home(),
@@ -303,6 +311,8 @@ impl Config {
             "codex_home" => self.codex_home = non_empty_value(value),
             "claude_effort" => self.claude_effort = effort_value(value)?,
             "codex_effort" => self.codex_effort = effort_value(value)?,
+            "antigravity_path" => self.antigravity_path = non_empty_value(value),
+            "antigravity_effort" => self.antigravity_effort = effort_value(value)?,
             "browser_path" => self.browser_path = non_empty_value(value),
             "browser_home" => self.browser_home = value.trim().to_string(),
             "browser_enabled" => {
